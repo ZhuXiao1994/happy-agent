@@ -29,6 +29,7 @@ func run(args []string) int {
 		single   string
 		modeArg  string
 		rootArg  string
+		provArg  string
 		showVer  bool
 		showHelp bool
 		dumpCfg  bool
@@ -42,6 +43,11 @@ func run(args []string) int {
 			showHelp = true
 		case a == "--dump-config":
 			dumpCfg = true
+		case a == "--provider" && i+1 < len(args):
+			i++
+			provArg = args[i]
+		case strings.HasPrefix(a, "--provider="):
+			provArg = strings.TrimPrefix(a, "--provider=")
 		case a == "--mode" && i+1 < len(args):
 			i++
 			modeArg = args[i]
@@ -88,6 +94,13 @@ func run(args []string) int {
 	}
 	if modeArg != "" {
 		cfg.Mode = modeArg
+	}
+	if provArg != "" {
+		cfg.DefaultProvider = provArg
+		if err := cfg.ResolveProvider(); err != nil {
+			fmt.Fprintf(os.Stderr, "provider 错误: %v\n", err)
+			return 1
+		}
 	}
 	if dumpCfg {
 		dump(cfg, root)
@@ -175,13 +188,55 @@ func banner(root string, cfg *config.Config) string {
 
 func dump(cfg *config.Config, root string) {
 	fmt.Printf("工作区: %s\n", root)
+	fmt.Printf("默认 provider: %s\n", firstNonEmpty(cfg.Provider.Name, cfg.DefaultProvider, "(顶层 provider)"))
 	fmt.Printf("provider.kind: %s\n", cfg.Provider.Kind)
 	fmt.Printf("provider.base_url: %s\n", cfg.Provider.BaseURL)
 	fmt.Printf("provider.model: %s\n", cfg.Provider.Model)
-	fmt.Printf("provider.api_key_env: %s (已设置: %v)\n", cfg.Provider.APIKeyEnv, cfg.Provider.APIKey != "")
+	fmt.Printf("provider.api_key_env: %s\n", cfg.Provider.APIKeyEnv)
+	fmt.Printf("api key: %s\n", maskKey(cfg.Provider.APIKey))
 	fmt.Printf("modes.mode: %s\n", cfg.Mode)
 	fmt.Printf("limits.max_turns: %d\n", cfg.MaxTurns)
 	fmt.Printf("limits.max_output: %d\n", cfg.MaxOutput)
+	if len(cfg.Providers) > 0 {
+		fmt.Print("已配置供应商: ")
+		names := make([]string, 0, len(cfg.Providers))
+		for n := range cfg.Providers {
+			names = append(names, n)
+		}
+		fmt.Println(strings.Join(names, ", "))
+	}
+}
+
+func firstNonEmpty(vals ...string) string {
+	for _, v := range vals {
+		if v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+// maskKey 只显示前 8 位，避免 dump 时泄露完整 key。
+func maskKey(k string) string {
+	if k == "" {
+		return "(未设置)"
+	}
+	if len(k) <= 12 {
+		return "****"
+	}
+	return k[:8] + "…" + k[len(k)-4:] + " (" + itoaInt(len(k)) + " 字符)"
+}
+
+func itoaInt(n int) string {
+	if n == 0 {
+		return "0"
+	}
+	var b []byte
+	for n > 0 {
+		b = append([]byte{byte('0' + n%10)}, b...)
+		n /= 10
+	}
+	return string(b)
 }
 
 func isGit(dir string) bool {

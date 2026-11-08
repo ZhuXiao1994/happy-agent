@@ -258,27 +258,27 @@ custom_template_file = ""     # 覆盖内置模板
 ```toml
 # ~/.happy/config.toml
 
-default_provider = "deepseek"
+default_provider = "commandcode"
+
+# 聚合网关（可直填 api_key；也可用 api_key_env 走环境变量）
+[providers.commandcode]
+kind = "openai"
+base_url = "https://api.commandcode.ai/provider/v1"
+model = "deepseek/deepseek-v4.1-flash"
+api_key = "<直接填写，或改用 api_key_env>"
 
 [providers.deepseek]
 kind = "openai"
 base_url = "https://api.deepseek.com/v1"
 model = "deepseek-chat"
-api_key_env = "DEEPSEEK_API_KEY"
+api_key_env = "DEEPSEEK_API_KEY"   # 推荐：key 不进配置文件
 context_window = 64000
 max_output = 8192
-
-[providers.deepseek-reasoner]
-kind = "openai"
-base_url = "https://api.deepseek.com/v1"
-model = "deepseek-reasoner"
-api_key_env = "DEEPSEEK_API_KEY"
 
 [providers.ollama]
 kind = "openai"
 base_url = "http://127.0.0.1:11434/v1"
 model = "qwen2.5-coder:14b"
-api_key_env = ""            # 本地不需要
 tool_mode = "prompt"
 context_window = 32768
 

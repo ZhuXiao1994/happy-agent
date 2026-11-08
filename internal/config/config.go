@@ -12,19 +12,25 @@ import (
 // Config 是合并后的最终配置。
 type Config struct {
 	Provider ProviderConfig
-	Mode     string // plan | default | yolo | goal
-	MaxTurns int
+	// Providers 是全部已配置的供应商（name -> 配置）。
+	Providers map[string]ProviderConfig
+	// DefaultProvider 是默认供应商名（为空则用 Provider）。
+	DefaultProvider string
+
+	Mode      string // plan | default | yolo | goal
+	MaxTurns  int
 	MaxOutput int
-	Profile  string
+	Profile   string
 }
 
 // ProviderConfig 是单个 provider 的配置。
 type ProviderConfig struct {
+	Name        string // 供应商名，如 "commandcode"
 	Kind        string // openai
 	BaseURL     string
 	Model       string
 	APIKeyEnv   string
-	APIKey      string // 合并后填充
+	APIKey      string // 直接填写（优先级低于 env）；合并后填充
 	ContextSize int
 	MaxOutput   int
 }
@@ -54,7 +60,59 @@ func Load(workspace string) (*Config, error) {
 		}
 	}
 	applyEnv(cfg, os.Getenv)
+	if err := cfg.ResolveProvider(); err != nil {
+		return nil, err
+	}
 	return cfg, nil
+}
+
+// resolveProvider 选中最终生效的 provider，并解析其 API key。
+// ResolveProvider 选中最终生效的 provider，并解析其 API key。
+func (c *Config) ResolveProvider() error {
+	name := c.DefaultProvider
+	if name == "" {
+		name = c.Provider.Name
+	}
+	if name != "" {
+		if p, ok := c.Providers[name]; ok {
+			// 用命名 provider 覆盖（字段为空则保留顶层值）
+			if p.BaseURL != "" || p.Model != "" || p.APIKey != "" || p.APIKeyEnv != "" {
+				merged := c.Provider
+				if p.Kind != "" {
+					merged.Kind = p.Kind
+				}
+				if p.BaseURL != "" {
+					merged.BaseURL = p.BaseURL
+				}
+				if p.Model != "" {
+					merged.Model = p.Model
+				}
+				if p.APIKeyEnv != "" {
+					merged.APIKeyEnv = p.APIKeyEnv
+				}
+				if p.APIKey != "" {
+					merged.APIKey = p.APIKey
+				}
+				if p.ContextSize > 0 {
+					merged.ContextSize = p.ContextSize
+				}
+				if p.MaxOutput > 0 {
+					merged.MaxOutput = p.MaxOutput
+				}
+				merged.Name = name
+				c.Provider = merged
+			}
+		} else {
+			return fmt.Errorf("default_provider %q 未在 [providers.%s] 中定义", name, name)
+		}
+	}
+	// API key 优先取环境变量，回退到直接填写值
+	if c.Provider.APIKeyEnv != "" {
+		if v := os.Getenv(c.Provider.APIKeyEnv); v != "" {
+			c.Provider.APIKey = v
+		}
+	}
+	return nil
 }
 
 func defaults() *Config {
@@ -67,6 +125,7 @@ func defaults() *Config {
 			ContextSize: 64000,
 			MaxOutput:   8192,
 		},
+		Providers: map[string]ProviderConfig{},
 		Mode:      "default",
 		MaxTurns:  200,
 		MaxOutput: 8192,
@@ -109,6 +168,57 @@ func applyFile(cfg *Config, path string) error {
 }
 
 func setKey(cfg *Config, section, key, val, path string, ln int) error {
+	// 顶层键
+	if section == "" {
+		switch key {
+		case "default_provider":
+			cfg.DefaultProvider = val
+			return nil
+		case "mode":
+			cfg.Mode = val
+			return nil
+		case "profile":
+			cfg.Profile = val
+			return nil
+		case "max_turns":
+			cfg.MaxTurns = atoiOr(cfg.MaxTurns, val)
+			return nil
+		case "max_output":
+			cfg.MaxOutput = atoiOr(cfg.MaxOutput, val)
+			return nil
+		}
+	}
+
+	// [providers.<name>] 段
+	if strings.HasPrefix(section, "providers.") {
+		name := strings.TrimPrefix(section, "providers.")
+		if name == "" {
+			return fmt.Errorf("%s:%d [providers.] 缺少供应商名", path, ln)
+		}
+		p := cfg.Providers[name]
+		p.Name = name
+		switch key {
+		case "kind":
+			p.Kind = val
+		case "base_url":
+			p.BaseURL = val
+		case "model":
+			p.Model = val
+		case "api_key_env":
+			p.APIKeyEnv = val
+		case "api_key":
+			p.APIKey = val
+		case "context_window":
+			p.ContextSize = atoiOr(p.ContextSize, val)
+		case "max_output":
+			p.MaxOutput = atoiOr(p.MaxOutput, val)
+		default:
+			return fmt.Errorf("%s:%d 未知配置项 %q（检查拼写）", path, ln, section+"."+key)
+		}
+		cfg.Providers[name] = p
+		return nil
+	}
+
 	full := key
 	if section != "" {
 		full = section + "." + key
@@ -122,6 +232,8 @@ func setKey(cfg *Config, section, key, val, path string, ln int) error {
 		cfg.Provider.Model = val
 	case "provider.api_key_env":
 		cfg.Provider.APIKeyEnv = val
+	case "provider.api_key":
+		cfg.Provider.APIKey = val
 	case "provider.context_window":
 		cfg.Provider.ContextSize = atoiOr(cfg.Provider.ContextSize, val)
 	case "modes.mode":
@@ -139,6 +251,9 @@ func setKey(cfg *Config, section, key, val, path string, ln int) error {
 }
 
 func applyEnv(cfg *Config, get Env) {
+	if v := get("HAPPY_PROVIDER"); v != "" {
+		cfg.DefaultProvider = v
+	}
 	if v := get("HAPPY_MODEL"); v != "" {
 		cfg.Provider.Model = v
 	}
@@ -147,9 +262,6 @@ func applyEnv(cfg *Config, get Env) {
 	}
 	if v := get("HAPPY_MODE"); v != "" {
 		cfg.Mode = v
-	}
-	if cfg.Provider.APIKeyEnv != "" {
-		cfg.Provider.APIKey = get(cfg.Provider.APIKeyEnv)
 	}
 }
 
