@@ -26,7 +26,12 @@ func TestE2E(t *testing.T) {
 		call := atomic.AddInt32(&n, 1)
 		w.Header().Set("Content-Type", "text/event-stream")
 		fl, _ := w.(http.Flusher)
-		write := func(s string) { fmt.Fprintf(w, "data: %s\n\n", s); if fl != nil { fl.Flush() } }
+		write := func(s string) {
+			fmt.Fprintf(w, "data: %s\n\n", s)
+			if fl != nil {
+				fl.Flush()
+			}
+		}
 
 		if call == 1 {
 			// 第一轮：调用 Grep 查找 "func main"

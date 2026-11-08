@@ -25,12 +25,12 @@ type liveSession struct {
 	rebuild func(mode string) *core.Session
 
 	// undo / store / loader 支撑 /undo 与 /sessions
-	undo   *undoStack
-	store  *session.Store
-	loader func(recs []session.Record) *core.Session
-	writer *session.Writer // 会话记录（REPL 路径必须落盘）
-	cancelTurn context.CancelCauseFunc // 当前 turn 的取消函数（Ctrl+C）
-	onTurnReady func() // 测试钩子：turn 可取消时回调
+	undo        *undoStack
+	store       *session.Store
+	loader      func(recs []session.Record) *core.Session
+	writer      *session.Writer         // 会话记录（REPL 路径必须落盘）
+	cancelTurn  context.CancelCauseFunc // 当前 turn 的取消函数（Ctrl+C）
+	onTurnReady func()                  // 测试钩子：turn 可取消时回调
 
 	// goal 模式（docs/14 §4）
 	goalObjective string

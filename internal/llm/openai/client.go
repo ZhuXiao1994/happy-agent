@@ -34,14 +34,16 @@ func New(baseURL, apiKey, model string) *Client {
 	}
 }
 
-func (c *Client) Name() string    { return "openai" }
-func (c *Client) Caps() llm.Caps  { return llm.Caps{SupportsTools: true, ContextWindow: 64000, MaxOutput: 8192} }
+func (c *Client) Name() string { return "openai" }
+func (c *Client) Caps() llm.Caps {
+	return llm.Caps{SupportsTools: true, ContextWindow: 64000, MaxOutput: 8192}
+}
 
 type wireMessage struct {
-	Role       string          `json:"role"`
-	Content    string          `json:"content,omitempty"`
-	ToolCalls  []wireToolCall  `json:"tool_calls,omitempty"`
-	ToolCallID string          `json:"tool_call_id,omitempty"`
+	Role       string         `json:"role"`
+	Content    string         `json:"content,omitempty"`
+	ToolCalls  []wireToolCall `json:"tool_calls,omitempty"`
+	ToolCallID string         `json:"tool_call_id,omitempty"`
 }
 
 type wireToolCall struct {
@@ -185,6 +187,7 @@ func (c *Client) Stream(ctx context.Context, req llm.Request) (<-chan llm.Delta,
 func parseSSE(ctx context.Context, r io.Reader, ch chan<- llm.Delta) {
 	sc := bufio.NewScanner(r)
 	sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
+	dirtyLines := 0
 	for sc.Scan() {
 		line := sc.Text()
 		if !strings.HasPrefix(line, "data:") {
@@ -196,12 +199,17 @@ func parseSSE(ctx context.Context, r io.Reader, ch chan<- llm.Delta) {
 		}
 		if payload == "[DONE]" {
 			ch <- llm.Delta{StopReason: llm.StopEnd}
+			warnDirty(ch, dirtyLines)
 			return
 		}
 		var sp wireStreamResp
 		if err := json.Unmarshal([]byte(payload), &sp); err != nil {
-			ch <- llm.Delta{Err: fmt.Errorf("sse decode: %w", err)}
-			return
+			// 容错策略（docs/06 §2.2）：
+			// 单条脏行不终止整个流——兼容网关/本地模型会插入心跳、非标准行。
+			// 但**不能静默**：记录数量，流结束时若有过脏行则告警，
+			// 以免把"finish_reason 丢失"误当成正常结束。
+			dirtyLines++
+			continue
 		}
 		if sp.Error != nil {
 			ch <- llm.Delta{Err: fmt.Errorf("provider error: %s (%s)", sp.Error.Message, sp.Error.Type)}
@@ -232,10 +240,21 @@ func parseSSE(ctx context.Context, r io.Reader, ch chan<- llm.Delta) {
 	}
 	if err := sc.Err(); err != nil {
 		ch <- llm.Delta{Err: fmt.Errorf("sse read: %w", err)}
+		return
+	}
+	warnDirty(ch, dirtyLines)
+
+}
+
+// warnDirty 在流结束（含 [DONE]）时告警脏行数量，避免静默丢失 finish_reason。
+func warnDirty(ch chan<- llm.Delta, dirty int) {
+	if dirty > 0 {
+		ch <- llm.Delta{Err: fmt.Errorf("sse: 跳过 %d 条无法解析的 data 行（可能丢失 finish_reason）", dirty)}
 	}
 }
 
-func mapFinish(s string) llm.StopReason {	switch s {
+func mapFinish(s string) llm.StopReason {
+	switch s {
 	case "stop":
 		return llm.StopEnd
 	case "length":

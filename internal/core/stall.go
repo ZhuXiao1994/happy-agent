@@ -3,8 +3,8 @@ package core
 // stallTracker 判定"是否有进展"（docs/02 T9, docs/11 §4.7）。
 // 只看有进展的信号，不把"尝试"当进展。
 type stallTracker struct {
-	idle     int  // 连续无工具层进展的轮次
-	attempts int  // 连续工具调用次数（无论成败）
+	idle     int // 连续无工具层进展的轮次
+	attempts int // 连续工具调用次数（无论成败）
 }
 
 const stallThreshold = 10

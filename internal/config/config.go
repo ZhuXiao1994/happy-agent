@@ -26,12 +26,12 @@ type Config struct {
 	RepoMap       bool // 是否附加 repo map
 	RepoMapBudget int  // repo map token 预算
 	ContextBudget int  // 历史可用 token 上限（0 = 按 ContextSize 推算）
-	Subagent     bool // 是否启用 subagent（Task 工具）
+	Subagent      bool // 是否启用 subagent（Task 工具）
 
 	// 成本预算（T5，可选）
-	MaxBudgetUSD  float64 // 0 = 不限制
-	PriceInPerM    float64 // 每百万输入 token 单价（美元）
-	PriceOutPerM   float64 // 每百万输出 token 单价（美元）
+	MaxBudgetUSD float64 // 0 = 不限制
+	PriceInPerM  float64 // 每百万输入 token 单价（美元）
+	PriceOutPerM float64 // 每百万输出 token 单价（美元）
 
 	// MCP servers（docs/09 §3）
 	MCPServers []MCPServerConfig
@@ -176,8 +176,8 @@ func defaults() *Config {
 		RepoMap:       true,
 		RepoMapBudget: 3000,
 		ContextBudget: 0,
-		Subagent:     true,
-		MaxBudgetUSD: 0,
+		Subagent:      true,
+		MaxBudgetUSD:  0,
 	}
 }
 

@@ -19,10 +19,10 @@ var ErrUserCancel = errors.New("canceled by user")
 type Form string
 
 const (
-	FormNone       Form = ""
-	FormRefusal    Form = "refusal"    // 明确拒答
-	FormHedge      Form = "hedge"      // 给了但夹免责
-	FormWaterfall  Form = "waterfall"  // 降级成思路
+	FormNone      Form = ""
+	FormRefusal   Form = "refusal"   // 明确拒答
+	FormHedge     Form = "hedge"     // 给了但夹免责
+	FormWaterfall Form = "waterfall" // 降级成思路
 )
 
 // 拒绝话术（三条防误杀规则见 docs/11 §4.2）

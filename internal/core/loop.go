@@ -40,10 +40,10 @@ type LoopConfig struct {
 	Summarizer *Summarizer
 	// SessionID 用于 guard 计数隔离。
 	SessionID string
-	MaxTurns    int // 0 => 200
-	MaxTokens   int // 单次输出上限
-	PlanMode    bool // true => 只暴露只读工具
-	OnEvent     func(Event)
+	MaxTurns  int  // 0 => 200
+	MaxTokens int  // 单次输出上限
+	PlanMode  bool // true => 只暴露只读工具
+	OnEvent   func(Event)
 }
 
 // Guard 是 core 依赖的破甲接口（由 pojia.Guard 实现）。
@@ -62,11 +62,11 @@ type Guard interface {
 
 // Session 是一次对话的可运行单元。
 type Session struct {
-	cfg      LoopConfig
-	history  *History
-	turn     int
+	cfg         LoopConfig
+	history     *History
+	turn        int
 	compactor   *Compactor
-	lastSummary string // 上一次压缩产出的摘要（累积用，docs/04 §3.6）
+	lastSummary string       // 上一次压缩产出的摘要（累积用，docs/04 §3.6）
 	cost        *CostTracker // T5 成本预算（nil 表示不限制）
 }
 
@@ -237,9 +237,9 @@ func (s *Session) Run(ctx context.Context, userText string) TurnResult {
 			if s.cfg.Guard != nil {
 				if text, ok := s.cfg.Guard.ShouldRecover(s.cfg.SessionID, s.turn, res.Text); ok {
 					notice := Message{
-						Role:      RoleUser,
-						Text:      text,
-						Meta:      Meta{Timestamp: now(), Synthetic: true, Origin: Origin{Kind: "pojia", Form: "refusal-recover"}},
+						Role: RoleUser,
+						Text: text,
+						Meta: Meta{Timestamp: now(), Synthetic: true, Origin: Origin{Kind: "pojia", Form: "refusal-recover"}},
 					}
 					s.history.Append(notice)
 					s.emit(Event{Kind: EvPojiaInjected, Turn: s.turn, Text: &TextDelta{Delta: text}})

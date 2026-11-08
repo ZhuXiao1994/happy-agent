@@ -38,9 +38,9 @@ const (
 
 // Policy 是权限策略。
 type Policy struct {
-	Root       string   // 工作区根（绝对路径）
-	Boundary   Boundary // workspace | global
-	ReadOnly   bool     // plan 模式强制只读
+	Root     string   // 工作区根（绝对路径）
+	Boundary Boundary // workspace | global
+	ReadOnly bool     // plan 模式强制只读
 	// 额外允许的工作区外可写目录（来自"本目录允许"）
 	ExtraWritableDirs []string
 }

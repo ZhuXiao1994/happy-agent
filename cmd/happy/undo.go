@@ -15,7 +15,7 @@ import (
 type undoStack struct {
 	mu      sync.Mutex
 	snap    *session.Snapshot
-	index   string              // 持久化索引文件路径
+	index   string             // 持久化索引文件路径
 	turns   [][]*session.Entry // 每个 turn 一组
 	current []*session.Entry
 }

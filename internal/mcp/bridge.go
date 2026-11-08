@@ -11,8 +11,8 @@ import (
 
 // Bridge 把 MCP 工具包装成 tools.Tool（docs/09 §4）。
 type Bridge struct {
-	client *Client
-	prefix string
+	client  *Client
+	prefix  string
 	descMax int
 }
 

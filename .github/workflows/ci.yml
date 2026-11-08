@@ -21,6 +21,18 @@ jobs:
       - name: Vet
         run: go vet ./...
 
+      # 格式门禁：曾累积 39 个未格式化文件而无人发现
+      - name: gofmt
+        shell: pwsh
+        run: |
+          $bad = gofmt -l cmd internal tools
+          if ($bad) {
+            Write-Host "FAIL: 以下文件未格式化（运行 gofmt -w 修复）："
+            $bad
+            exit 1
+          }
+          Write-Host "OK: 格式规范"
+
       - name: Test
         run: go test ./... -count=1
 

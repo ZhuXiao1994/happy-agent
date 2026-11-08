@@ -18,7 +18,7 @@ type Hook struct {
 	Snap *session.Snapshot
 	Root string
 
-	saved    map[string]bool // 同一文件在本次 turn 只快照一次
+	saved    map[string]bool   // 同一文件在本次 turn 只快照一次
 	observer func(path string) // 每次写入前通知（用于 undo 栈，docs/08 §3.4）
 }
 

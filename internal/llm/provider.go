@@ -36,20 +36,20 @@ type Usage struct {
 type StopReason string
 
 const (
-	StopNone         StopReason = ""
-	StopEnd          StopReason = "stop"
-	StopLength       StopReason = "length"       // 触发 max_tokens
-	StopToolCalls    StopReason = "tool_calls"   // 有待执行工具
+	StopNone          StopReason = ""
+	StopEnd           StopReason = "stop"
+	StopLength        StopReason = "length"     // 触发 max_tokens
+	StopToolCalls     StopReason = "tool_calls" // 有待执行工具
 	StopContentFilter StopReason = "content_filter"
 )
 
 // Delta 是一次流式增量。
 type Delta struct {
-	Text      string
-	ToolCall  *ToolCallDelta
-	Usage     *Usage
+	Text       string
+	ToolCall   *ToolCallDelta
+	Usage      *Usage
 	StopReason StopReason
-	Err       error
+	Err        error
 }
 
 // Caps 是模型能力表（docs/06 §3）。

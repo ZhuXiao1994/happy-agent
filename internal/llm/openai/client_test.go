@@ -1,12 +1,12 @@
 package openai
 
 import (
-	"errors"
-	"strings"
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 

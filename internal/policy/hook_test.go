@@ -13,11 +13,15 @@ import (
 
 type allowAll struct{}
 
-func (allowAll) Approve(ctx context.Context, req perm.ApprovalRequest) perm.Choice { return perm.ChoiceYes }
+func (allowAll) Approve(ctx context.Context, req perm.ApprovalRequest) perm.Choice {
+	return perm.ChoiceYes
+}
 
 type denyAll struct{}
 
-func (denyAll) Approve(ctx context.Context, req perm.ApprovalRequest) perm.Choice { return perm.ChoiceNo }
+func (denyAll) Approve(ctx context.Context, req perm.ApprovalRequest) perm.Choice {
+	return perm.ChoiceNo
+}
 
 func newHook(t *testing.T, mode perm.Mode, ap perm.Approver) (*Hook, string) {
 	t.Helper()

@@ -183,7 +183,9 @@ func TestBridgeExec(t *testing.T) {
 	defer c.Close()
 
 	b := NewBridge(c, "fs", 400)
-	var echo interface{ Exec(context.Context, json.RawMessage) interface{} }
+	var echo interface {
+		Exec(context.Context, json.RawMessage) interface{}
+	}
 	_ = echo
 	for _, tl := range b.Tools() {
 		if strings.HasSuffix(tl.Name(), "echo") {

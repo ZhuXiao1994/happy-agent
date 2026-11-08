@@ -8,11 +8,11 @@ import (
 
 // SubagentConfig 是 subagent 的配置（docs/04 §4）。
 type SubagentConfig struct {
-	Model       Model
-	Tools       ToolRunner // 应是只读工具集
-	System      string
-	MaxTurns    int
-	MaxTokens   int
+	Model         Model
+	Tools         ToolRunner // 应是只读工具集
+	System        string
+	MaxTurns      int
+	MaxTokens     int
 	ContextBudget int
 }
 
