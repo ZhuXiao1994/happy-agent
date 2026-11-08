@@ -78,7 +78,21 @@ func (g *Gate) CheckWrite(ctx context.Context, tool, path, preview string) error
 // CheckCommand 判定一条命令。
 func (g *Gate) CheckCommand(ctx context.Context, cmd string) error {
 	if g.Mode == ModePlan {
-		return fmt.Errorf("当前处于 plan 模式（只读），不执行会改变状态的命令")
+		// plan 模式放行只读命令：聚合查询（统计行数/大小/匹配数）用一条 shell
+		// 命令远快于逐个 Read，而理解类任务恰恰需要它（docs/14 §1.1③）。
+		if !IsReadOnlyCommand(cmd) {
+			return fmt.Errorf("当前处于 plan 模式（只读），不执行会改变状态的命令")
+		}
+		// 只读命令仍要过硬 Deny 检查与边界检查
+		if dec := AnalyzeCommand(cmd); dec.Decision == Deny {
+			return fmt.Errorf("权限拒绝：%s（危险命令）", dec.Reason)
+		}
+		for _, p := range ExtractPaths(cmd) {
+			if d := g.Guard.Read(p); d == Deny {
+				return fmt.Errorf("权限拒绝：命令参数 %q 在工作区外（当前边界为 workspace）", p)
+			}
+		}
+		return nil
 	}
 	dec := AnalyzeCommand(cmd)
 	switch dec.Decision {

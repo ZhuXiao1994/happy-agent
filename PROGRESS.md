@@ -887,6 +887,68 @@ go run ./tools/realrepo -repo github.com/google/uuid@v1.6.0 -all -bin ./happy.ex
    但 testify 是断言库、gin 是 Web 框架，根本没有这种函数。
    改为 `locate-real-file`——只依赖"文件确实存在"和"行数最多确实成立"，对任何仓库都适用。
 
+## 里程碑 24 · plan 模式开放只读 Bash —— 已达成
+
+### 发现：plan 模式根本没有 Bash
+
+在 386 文件的 sonic 上重测，agent 自己报告：
+
+> 「本会话没有可用的 shell 工具，无法跑 `wc -l`，以上行数是对 `Read` 的 offset 做二分探测得到的」
+
+查证：`SpecsReadOnly()` 用 `t.Parallel()` 判定只读性，而 `Bash.Parallel()` 返回 `false`
+（它确实能写文件）。于是 **plan 模式只暴露 Glob/Grep/Read**——
+但「理解代码库」类任务恰恰最需要 shell 做聚合查询。
+
+上一轮把提示词改得再鼓励用 Bash 也没用：**工具根本不存在**。
+
+### 修复：只读命令白名单
+
+新增 `perm.IsReadOnlyCommand()`，plan 模式放行只读命令。判定策略：
+
+| 检查 | 规则 |
+|---|---|
+| 重定向 | 任何 `>` 一律拒绝 |
+| 脚本块 | 内容含 `Remove-Item`/`Set-Content` 等一律拒绝 |
+| 管道/串联 | 按段切分，**每段都须只读**（`Get-ChildItem \| Measure-Object` 通过） |
+| 嵌套 | 跟踪 `()`/`{}` 深度，脚本块内的 `\|` 不算管道 |
+| 赋值前缀 | `L=(Get-Content ...)` 跳过 `L=` 看真正的命令 |
+| 多用途命令 | `git`/`go`/`npm` 必须匹配白名单子命令 |
+
+`Registry.SpecsReadOnly()` 现在也返回 Bash；每次调用的实际放行由 Gate 判定。
+
+### 验证
+
+**放行**（8 种真实聚合写法全部通过，含最复杂的 PowerShell 脚本块）：
+```
+Get-ChildItem -Recurse -Filter *.go | ForEach-Object { [PSCustomObject]@{N=$_.Name; L=(Get-Content $_.FullName | Measure-Object -Line).Lines} } | Sort-Object L -Descending | Select-Object -First 1
+find . -name "*.go" | xargs wc -l | sort -rn | head -5
+(Get-ChildItem -Recurse -Filter *.go).Count
+```
+
+**拒绝**（26 种混淆写法全部拦截）：重定向、藏在管道后的 `Remove-Item`、
+藏在脚本块里的 `New-Item`、`; ` / `&&` / `||` 串联、`git commit`、`git reset --hard` 等。
+
+plan 模式实测：写文件被拒（文件未创建），只读命令正常执行。
+
+### 效果
+
+sonic（386 文件）定位任务：
+
+| 版本 | Read 次数 | Bash 次数 | 结果 |
+|---|---|---|---|
+| 修复前 | 187 | 2（全被拒） | 479s |
+| 修复后 | **3** | 45 | 230s，答案正确 |
+
+`Read` 从 187 次降到 3 次。剩余耗时来自模型反复调试 PowerShell 转义语法
+（如 `Sort-Object` 表达式写错），属于执行难度而非权限问题。
+
+### 过程中的自身错误
+
+1. 用 PowerShell 的 `String.Replace` 改 Go 代码时，反引号转义不匹配导致**替换静默失效**，
+   而后续自检只看命令返回码，误以为成功。教训：改完必须验证产出内容本身。
+2. 一度把 Go 源码里的反引号写进原始字符串，导致编译失败，但测试跑的是旧二进制，
+   得出错误结论。
+
 ## 已知缺口（后续里程碑）
 
 - ~~会话持久化与 `--last`~~（第 4 周已完成）

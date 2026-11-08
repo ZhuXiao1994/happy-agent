@@ -103,10 +103,11 @@ const workflow = `<workflow>
 工具使用规则：
 - 编辑文件前必须先 Read 该文件。
 - 搜索代码用 Grep/Glob，不要逐个文件读来搜索。
-- 不要用 Bash 做 Read/Edit/Write/Glob/Grep 能做的事。
-  例外：需要对**大量文件**做统计或批处理时（行数、大小、去重、排序、计数），
-  用一次 Bash 完成比逐个 Read 快得多——这类聚合查询本身就是 shell 的强项。
-  判断标准：如果要处理的文件超过 5 个，优先考虑 Bash。
+- 不要用 Bash 做单个文件的 Read/Edit/Write。
+- **但是**：需要跨很多文件做"统计/排序/聚合"时，先想一下是不是一条命令就够。
+  例如"哪个文件最大/行数最多/有多少个文件/总行数/某个模式出现次数"——
+  这类问题用一条 Bash 命令（Get-ChildItem / Select-String / wc -l 等）比逐个 Read 快几十倍。
+  规则：预计要读的文件超过 5 个时，优先用 Bash 一次性求值。
 - 不要编造 API，调用前先确认它存在。
 - 除非用户明确要求，不要执行 git commit。
 </workflow>`

@@ -22,8 +22,11 @@ func (t *Bash) Name() string   { return "Bash" }
 func (t *Bash) Parallel() bool { return false }
 func (t *Bash) Describe() string {
 	return "Executes a shell command and returns its output. On Windows the shell is PowerShell; " +
-		"on Unix it is bash. Commands run in the project root. Avoid using this for file operations " +
-		"that Read/Edit/Write/Glob/Grep can do. Prefer non-interactive commands."
+		"on Unix it is bash. Commands run in the project root. " +
+		"Use Read/Edit/Write/Glob/Grep for single-file reads and edits. " +
+		"BUT for aggregate queries across many files (counting, sorting by size or line count, dedup, " +
+		"summing, finding largest/most-used), one shell command is far faster than reading files one by one. " +
+		"Prefer non-interactive commands."
 }
 func (t *Bash) Schema() json.RawMessage {
 	return json.RawMessage(`{

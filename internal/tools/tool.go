@@ -69,12 +69,16 @@ func (r *Registry) Specs() []ToolSpec {
 }
 
 // SpecsReadOnly 只返回只读工具（plan 模式用，docs/14 §1.1③）。
+//
+// Bash 也包含在内：plan 模式下它的每一次调用都会经过 perm 的
+// IsReadOnlyCommand 白名单，只有明确只读的命令（ls/wc/grep 等）才放行。
+// 这样理解类任务能用一条命令做聚合查询，而不必逐个 Read。
 func (r *Registry) SpecsReadOnly() []ToolSpec {
 	names := r.Names()
 	out := make([]ToolSpec, 0, len(names))
 	for _, n := range names {
 		t := r.tools[n]
-		if t.Parallel() {
+		if t.Parallel() || n == "Bash" {
 			out = append(out, ToolSpec{Name: t.Name(), Description: t.Describe(), Parameters: t.Schema()})
 		}
 	}
