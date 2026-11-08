@@ -6,6 +6,7 @@ package main
 // 真实 bug：/mode 切换后模型忘记了之前说过的话（rebuild 用了启动时的 restored 而非当前历史）。
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -38,7 +39,11 @@ func TestModeSwitchKeepsHistory(t *testing.T) {
 		t.Skipf("先 build: %v", err)
 	}
 
-	cmd := exec.Command(bin, "--root", t.TempDir(), "--yolo")
+	cmdCtx, cancel := context.WithTimeout(context.Background(), e2eTimeout)
+
+	defer cancel()
+
+	cmd := exec.CommandContext(cmdCtx, bin, "--root", t.TempDir(), "--yolo")
 	cmd.Env = append(os.Environ(),
 		"HAPPY_HOME="+t.TempDir(),
 		"HAPPY_BASE_URL="+srv.URL,

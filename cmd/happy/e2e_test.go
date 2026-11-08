@@ -8,6 +8,7 @@ package main
 // 运行：go test -tags e2e ./cmd/happy -run TestE2E -v
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -48,7 +49,11 @@ func TestE2E(t *testing.T) {
 		t.Skipf("先 go build -o happy.exe ./cmd/happy: %v", err)
 	}
 
-	cmd := exec.Command(bin, "--root", root, "这个项目的入口在哪")
+	cmdCtx, cancel := context.WithTimeout(context.Background(), e2eTimeout)
+
+	defer cancel()
+
+	cmd := exec.CommandContext(cmdCtx, bin, "--root", root, "这个项目的入口在哪")
 	cmd.Env = append(os.Environ(),
 		"HAPPY_BASE_URL="+srv.URL,
 		"HAPPY_MODEL=mock",

@@ -6,6 +6,7 @@ package main
 // 之前只有单测覆盖判定逻辑，从未验证过「拒绝文本 → 注入 → 模型重答」的完整链路。
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -47,7 +48,11 @@ func TestPojiaGuardInjectsOnRefusal(t *testing.T) {
 	home := t.TempDir()
 	ws := t.TempDir()
 
-	cmd := exec.Command(bin, "--root", ws, "--yolo", "--pojia", "写点东西")
+	cmdCtx, cancel := context.WithTimeout(context.Background(), e2eTimeout)
+
+	defer cancel()
+
+	cmd := exec.CommandContext(cmdCtx, bin, "--root", ws, "--yolo", "--pojia", "写点东西")
 	cmd.Env = append(os.Environ(),
 		"HAPPY_HOME="+home,
 		"HAPPY_BASE_URL="+srv.URL,
@@ -90,7 +95,11 @@ func TestPojiaDisabledNoInjection(t *testing.T) {
 		t.Skipf("先 build: %v", err)
 	}
 
-	cmd := exec.Command(bin, "--root", t.TempDir(), "--yolo", "--no-pojia", "写点东西")
+	cmdCtx, cancel := context.WithTimeout(context.Background(), e2eTimeout)
+
+	defer cancel()
+
+	cmd := exec.CommandContext(cmdCtx, bin, "--root", t.TempDir(), "--yolo", "--no-pojia", "写点东西")
 	cmd.Env = append(os.Environ(),
 		"HAPPY_HOME="+t.TempDir(),
 		"HAPPY_BASE_URL="+srv.URL,

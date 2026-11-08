@@ -281,6 +281,20 @@ func run(args []string) int {
 
 	runner := tools.AsRunnerWithHook(registry, hook)
 
+	// T5 成本预算（未配置时不启用）
+	var costTracker *core.CostTracker
+	if cfg.MaxBudgetUSD > 0 {
+		costTracker = &core.CostTracker{
+			InputPerMillion:  cfg.PriceInPerM,
+			OutputPerMillion: cfg.PriceOutPerM,
+			Budget:           cfg.MaxBudgetUSD,
+		}
+		if verbose {
+			fmt.Fprintf(os.Stderr, "[cost] 预算 $%.4f（输入 $%.4f/M，输出 $%.4f/M）\n",
+				cfg.MaxBudgetUSD, cfg.PriceInPerM, cfg.PriceOutPerM)
+		}
+	}
+
 	// 上下文预算：默认按模型窗口的 70% 给历史
 	budget := cfg.ContextBudget
 	if budget <= 0 {
@@ -334,6 +348,7 @@ func run(args []string) int {
 			MaxTurns:      cfg.MaxTurns,
 			MaxTokens:     cfg.MaxOutput,
 			ContextBudget: budget,
+			Cost:          costTracker,
 			Guard:         pojiaGuard,
 			SessionID:     sid,
 			PlanMode:      planMode,
@@ -393,6 +408,7 @@ func run(args []string) int {
 			MaxTurns:      cfg.MaxTurns,
 			MaxTokens:     cfg.MaxOutput,
 			ContextBudget: budget,
+			Cost:          costTracker,
 			Guard:         pojiaGuard,
 			SessionID:     sid,
 			PlanMode:      mode == "plan",
@@ -445,7 +461,7 @@ func run(args []string) int {
 		s := core.NewSession(core.LoopConfig{
 			Model: model, Tools: runner, System: withGoal,
 			MaxTurns: cfg.MaxTurns, MaxTokens: cfg.MaxOutput,
-			ContextBudget: budget, Guard: pojiaGuard, SessionID: sid,
+			ContextBudget: budget, Cost: costTracker, Guard: pojiaGuard, SessionID: sid,
 			OnEvent: sink,
 		})
 		restoreHistory(s, restored)
@@ -598,6 +614,7 @@ func dump(cfg *config.Config, root string) {
 	fmt.Printf("limits.max_turns: %d\n", cfg.MaxTurns)
 	fmt.Printf("limits.max_output: %d\n", cfg.MaxOutput)
 	fmt.Printf("context.budget: %d\n", cfg.ContextBudget)
+	fmt.Printf("limits.max_budget_usd: %.4f\n", cfg.MaxBudgetUSD)
 	fmt.Printf("context.repo_map: %v (budget %d)\n", cfg.RepoMap, cfg.RepoMapBudget)
 	fmt.Printf("context.subagent: %v\n", cfg.Subagent)
 	if len(cfg.Providers) > 0 {
@@ -681,7 +698,7 @@ func renderEvent(w *bufio.Writer, e core.Event) {
 		fmt.Fprintln(w)
 	case core.EvTurnFinished:
 		if e.Finished != nil && e.Finished.Reason != "completed" {
-			fmt.Fprintf(w, "\n[%s]\n", e.Finished.Reason)
+			fmt.Fprintf(w, "\n[%s]\n", reasonText(e.Finished))
 		}
 	case core.EvPojiaInjected:
 		preview := ""
@@ -726,4 +743,26 @@ func printHelp() {
   项目   <工作区>/.happy/settings.toml
   环境   HAPPY_MODEL / HAPPY_BASE_URL / HAPPY_MODE
 `)
+}
+
+// reasonText 把终止原因翻译成中文（单次任务模式用）。
+func reasonText(r *core.TurnResult) string {
+	switch r.Reason {
+	case "max-turns":
+		return "已到轮次上限，停止"
+	case "no-progress":
+		return "连续无进展，停止"
+	case "canceled":
+		return "已取消"
+	case "aborted":
+		return "用户中止，任务已停止"
+	case "blocked":
+		return "目标受阻，已停止"
+	case "budget-exceeded":
+		return "成本预算已用完，停止"
+	case "error":
+		return fmt.Sprintf("错误: %v", r.Err)
+	default:
+		return r.Reason
+	}
 }

@@ -1,6 +1,9 @@
 package core
 
-import "context"
+import (
+	"context"
+	"fmt"
+)
 
 // ToolRunner 是 core 依赖的工具执行接口（由 tools.Registry 适配）。
 type ToolRunner interface {
@@ -31,6 +34,8 @@ type LoopConfig struct {
 	RequestHook func(req ModelRequest)
 	// Guard 是可选的破甲 guard（docs/11 §6）。为 nil 时不启用。
 	Guard Guard
+	// Cost 是成本预算跟踪器（nil 表示不限制，文档标为可选）。
+	Cost *CostTracker
 	// Summarizer 是第二级压缩用的模型（nil 则只做 MicroCompact）。
 	Summarizer *Summarizer
 	// SessionID 用于 guard 计数隔离。
@@ -62,6 +67,7 @@ type Session struct {
 	turn     int
 	compactor   *Compactor
 	lastSummary string // 上一次压缩产出的摘要（累积用，docs/04 §3.6）
+	cost        *CostTracker // T5 成本预算（nil 表示不限制）
 }
 
 // NewSession 创建会话。
@@ -72,7 +78,7 @@ func NewSession(cfg LoopConfig) *Session {
 	if cfg.OnEvent == nil {
 		cfg.OnEvent = func(Event) {}
 	}
-	return &Session{cfg: cfg, history: NewHistory(), compactor: NewCompactor()}
+	return &Session{cfg: cfg, history: NewHistory(), compactor: NewCompactor(), cost: cfg.Cost}
 }
 
 // History 暴露只读历史（测试用）。
@@ -151,6 +157,14 @@ func (s *Session) Run(ctx context.Context, userText string) TurnResult {
 
 		if turnsRun >= s.cfg.MaxTurns {
 			r := TurnResult{Reason: "max-turns", TurnsRun: turnsRun}
+			s.emit(Event{Kind: EvTurnFinished, Finished: &r})
+			return r
+		}
+
+		// T5：累计成本超预算则停止（默认关闭，Budget<=0 时不生效）
+		if s.cost != nil && s.cost.Exceeded() {
+			r := TurnResult{Reason: "budget-exceeded", TurnsRun: turnsRun}
+			r.Final = fmt.Sprintf("（已达成本预算上限 $%.4f，停止）", s.cost.Budget)
 			s.emit(Event{Kind: EvTurnFinished, Finished: &r})
 			return r
 		}
@@ -324,6 +338,9 @@ func (s *Session) callModel(ctx context.Context, req ModelRequest, turn int) (Ch
 		}
 		if d.HasUsage {
 			res.Usage = Usage{InputTokens: d.UsageIn, OutputTokens: d.UsageOut}
+			if s.cost != nil {
+				s.cost.Add(d.UsageIn, d.UsageOut)
+			}
 			s.emit(Event{Kind: EvUsage, Turn: turn, Usage: &UsageInfo{InputTokens: d.UsageIn, OutputTokens: d.UsageOut}})
 		}
 		if d.Stop != "" {

@@ -9,6 +9,7 @@ package main
 // 运行：go test -tags e2e ./cmd/happy -run TestDrill -v
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -111,7 +112,9 @@ func runHappy(t *testing.T, workspace, task, baseURL string) string {
 	if _, err := os.Stat(bin); err != nil {
 		t.Skipf("先 go build -o happy.exe ./cmd/happy: %v", err)
 	}
-	cmd := exec.Command(bin, "--root", workspace, "--yolo", task)
+	cmdCtx, cancel := context.WithTimeout(context.Background(), e2eTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(cmdCtx, bin, "--root", workspace, "--yolo", task)
 	cmd.Env = append(os.Environ(),
 		"HAPPY_HOME="+t.TempDir(),
 		"HAPPY_BASE_URL="+baseURL,

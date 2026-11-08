@@ -28,6 +28,11 @@ type Config struct {
 	ContextBudget int  // 历史可用 token 上限（0 = 按 ContextSize 推算）
 	Subagent     bool // 是否启用 subagent（Task 工具）
 
+	// 成本预算（T5，可选）
+	MaxBudgetUSD  float64 // 0 = 不限制
+	PriceInPerM    float64 // 每百万输入 token 单价（美元）
+	PriceOutPerM   float64 // 每百万输出 token 单价（美元）
+
 	// MCP servers（docs/09 §3）
 	MCPServers []MCPServerConfig
 }
@@ -172,6 +177,7 @@ func defaults() *Config {
 		RepoMapBudget: 3000,
 		ContextBudget: 0,
 		Subagent:     true,
+		MaxBudgetUSD: 0,
 	}
 }
 
@@ -316,6 +322,12 @@ func setKey(cfg *Config, section, key, val, path string, ln int) error {
 		cfg.Mode = val
 	case "limits.max_turns":
 		cfg.MaxTurns = atoiOr(cfg.MaxTurns, val)
+	case "limits.max_budget_usd":
+		cfg.MaxBudgetUSD = atofOr(cfg.MaxBudgetUSD, val)
+	case "limits.price_in_per_m":
+		cfg.PriceInPerM = atofOr(cfg.PriceInPerM, val)
+	case "limits.price_out_per_m":
+		cfg.PriceOutPerM = atofOr(cfg.PriceOutPerM, val)
 	case "limits.max_output":
 		cfg.MaxOutput = atoiOr(cfg.MaxOutput, val)
 	case "profile":
@@ -347,6 +359,13 @@ func applyEnv(cfg *Config, get Env) {
 	if v := get("HAPPY_MODE"); v != "" {
 		cfg.Mode = v
 	}
+}
+
+func atofOr(def float64, s string) float64 {
+	if v, err := strconv.ParseFloat(s, 64); err == nil {
+		return v
+	}
+	return def
 }
 
 func atoiOr(def int, s string) int {

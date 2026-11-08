@@ -9,6 +9,7 @@ package main
 // 运行：go test -tags e2e ./cmd/happy -run TestREPLPersists -v
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -46,7 +47,11 @@ func TestREPLPersists(t *testing.T) {
 	home := t.TempDir()
 	workspace := t.TempDir()
 
-	cmd := exec.Command(bin, "--root", workspace, "--yolo")
+	cmdCtx, cancel := context.WithTimeout(context.Background(), e2eTimeout)
+
+	defer cancel()
+
+	cmd := exec.CommandContext(cmdCtx, bin, "--root", workspace, "--yolo")
 	cmd.Env = append(os.Environ(),
 		"HAPPY_HOME="+home,
 		"HAPPY_BASE_URL="+srv.URL,

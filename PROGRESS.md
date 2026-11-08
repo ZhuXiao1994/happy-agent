@@ -627,6 +627,48 @@ happy.exe --dump-config
 
 > 这个缺陷的价值最高：它让此前所有 e2e 测试的可信度都成了问题。
 
+## 里程碑 18 · 补全 T5 成本预算 + e2e 超时加固 —— 已达成
+
+### T5：成本预算（此前是文档标注的唯一未实现终止条件）
+
+新增 `core.CostTracker`：
+- 按 `InputPerMillion` / `OutputPerMillion` 单价累计成本
+- `Budget <= 0` 时不限制（保持文档「可选，默认关闭」的语义）
+- 超预算时循环返回 `TurnResult.Reason = "budget-exceeded"`
+
+配置：
+
+```toml
+[limits]
+max_budget_usd = 0.0005
+price_in_per_m = 0.27
+price_out_per_m = 1.10
+```
+
+实测（预算设 1e-7 美元）：执行完 `Read` 后立即 `[budget-exceeded]` 并停止，耗时 2 秒。
+
+单测 5 项：成本计算、无预算永不超、超预算停止、未超预算继续、默认关闭。
+
+同时补齐 UI 文案：REPL 与单次任务路径原先只认识 3 种终止原因，
+`aborted` / `blocked` / `budget-exceeded` 都会显示成原始英文串。现已全部翻译。
+
+### e2e 超时加固
+
+**起因**：一次 `go test -tags e2e` 卡满 600 秒后超时，**但无法定位是哪个测试**。
+排查后确认是环境性偶发（连跑 5 次均 21 秒通过，并发与串行都正常），但暴露了真实的可维护性缺陷：
+
+`drill_test.go` / `e2e_test.go` / `mode_switch_test.go` / `pojia_e2e_test.go` /
+`repl_persist_test.go` 里共 6 处用 `exec.Command` 启动子进程且**无超时**——
+子进程一挂，整个测试套挂住，且报错信息无法定位。
+
+修复：新增 `e2ehelper_test.go`，统一 `exec.CommandContext` + 90 秒超时，
+超时时明确打印「哪个测试的 args 挂住」及已产生的输出。
+
+### 顺带核查
+
+逐一验证了所有环境变量（上一轮修的是 `HAPPY_BASE_URL`/`HAPPY_MODEL`）：
+`HAPPY_MODE` → `modes.mode: plan` ✅、`HAPPY_PROVIDER` → 默认 provider 切换 ✅。
+
 ## 已知缺口（后续里程碑）
 
 - ~~会话持久化与 `--last`~~（第 4 周已完成）

@@ -187,7 +187,7 @@ func (s *Session) Run(ctx context.Context) error {
 | **T2** | 用户按 Ctrl+C | 取消当前 turn，保留已完成的工作 | `canceled` | ✅ 已实现 |
 | **T3** | 轮次达到 `MaxTurns`（默认 **200**） | 停并提示 | `max-turns` | ✅ 已实现 |
 | **T4** | 连续 N 次工具调用全部失败 | 停并提示"卡住了" | `no-progress` | ⚠️ **已并入 T9**（见下） |
-| **T5** | 累计 token 成本超预算 | 停并提示 | — | ❌ 未实现（文档标"可选，默认关闭"） |
+| **T5** | 累计成本超预算（`limits.max_budget_usd`，默认 0=不限） | 停并提示 | `budget-exceeded` | ✅ 已实现（默认关闭） |
 | **T6** | 不可恢复错误（401、上下文无法压缩、磁盘满） | 立即停，返回错误 | `error` | ✅ 已实现 |
 | **T7** | 用户拒绝权限且明确选择"停止" | **立即终止整个 turn** | `aborted` | ✅ 已实现 |
 | **T8** | 模型输出 stop_reason = `max_tokens` | 注入"继续"，让模型接着说完 | （不改变 reason） | ✅ 已实现 |

@@ -130,6 +130,16 @@ func (r *REPL) EventSink() func(core.Event) {
 					fmt.Fprintln(r.out, style.FG(style.Warn, "\n[连续无进展，停止]"))
 				case "canceled":
 					fmt.Fprintln(r.out, style.FG(style.Warn, "\n[已取消]"))
+				case "aborted":
+					fmt.Fprintln(r.out, style.FG(style.Warn, "\n[用户中止，任务已停止]"))
+				case "blocked":
+					fmt.Fprintln(r.out, style.FG(style.Warn, "\n[目标受阻，已停止]"))
+				case "budget-exceeded":
+					final := ""
+					if e.Finished.Final != "" {
+						final = " " + e.Finished.Final
+					}
+					fmt.Fprintln(r.out, style.FG(style.Warn, "\n[成本预算已用完，停止]"+final))
 				case "error":
 					fmt.Fprintf(r.out, "\n%s\n", style.FG(style.Error, fmt.Sprintf("[错误: %v]", e.Finished.Err)))
 				}
