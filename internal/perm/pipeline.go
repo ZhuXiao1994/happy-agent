@@ -115,6 +115,12 @@ func (g *Gate) CheckCommand(ctx context.Context, cmd string) error {
 			// yolo 跳过常规确认，但危险命令与越界已在上面拦截
 			return nil
 		}
+		// 只读命令无副作用，不必确认。
+		// 否则非交互场景（DenyApprover）下连 `Get-Location` 都会被拒，
+		// agent 连环境都探测不了。
+		if IsReadOnlyCommand(cmd) {
+			return nil
+		}
 		return g.ask(ctx, "Bash", cmd, dec.Reason, cmd, "medium")
 	}
 	return nil

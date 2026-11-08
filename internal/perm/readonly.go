@@ -315,7 +315,10 @@ func isReadOnlySubcommand(sub string) bool {
 		"uniq", "cut", "awk", "sed", "tr", "column", "nl",
 		"grep", "egrep", "fgrep", "findstr", "select-string", "sls", "rg",
 		"basename", "dirname", "realpath", "pwd", "printenv", "env",
-		"echo", "write-output", "write-host", "printf",
+		"get-location", "gl", "pushd", "popd", "set-location", "cd", "chdir",
+		"get-command", "gcm", "get-help", "help", "man",
+		"get-host", "get-process", "gps", "get-date", "get-random",
+		"write-output", "echo", "write-host", "printf",
 		"test-path", "get-item", "gi", "get-itemproperty",
 		"stat", "file", "du", "df", "md5sum", "sha256sum", "certutil",
 		"which", "command", "type.exe":

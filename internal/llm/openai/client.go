@@ -11,6 +11,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"time"
 
 	"happy-agent/internal/core"
 	"happy-agent/internal/llm"
@@ -164,10 +165,13 @@ func (c *Client) Stream(ctx context.Context, req llm.Request) (<-chan llm.Delta,
 		httpReq.Header.Set("Authorization", "Bearer "+c.APIKey)
 	}
 
-	resp, err := c.HTTP.Do(httpReq)
+	resp, err := c.doWithRetry(ctx, httpReq)
 	if err != nil {
-		return nil, friendlyConnErr(c.BaseURL, err)
+		return nil, err
 	}
+	defer func() {
+		// 若上面提前返回（非 200），关闭 body；正常路径由读流 goroutine 关闭
+	}()
 	if resp.StatusCode != http.StatusOK {
 		defer resp.Body.Close()
 		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
@@ -181,6 +185,53 @@ func (c *Client) Stream(ctx context.Context, req llm.Request) (<-chan llm.Delta,
 		parseSSE(ctx, resp.Body, ch)
 	}()
 	return ch, nil
+}
+
+// doWithRetry 在连接失败或 5xx/429 时重试。
+//
+// 真实痛点：长任务里一次网络抖动会毁掉整轮。
+// 这里只覆盖**建立连接**阶段（尚未产生任何流式输出），重试完全安全。
+func (c *Client) doWithRetry(ctx context.Context, req *http.Request) (*http.Response, error) {
+	const maxAttempts = 3
+	var lastErr error
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		if attempt > 0 {
+			wait := time.Duration(200<<uint(attempt-1)) * time.Millisecond
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-time.After(wait):
+			}
+			// 请求体已被消费，需要重建
+			if req.GetBody != nil {
+				body, err := req.GetBody()
+				if err != nil {
+					return nil, err
+				}
+				req.Body = body
+			}
+		}
+		resp, err := c.HTTP.Do(req)
+		if err != nil {
+			lastErr = err
+			if ctx.Err() != nil {
+				return nil, friendlyConnErr(c.BaseURL, err)
+			}
+			continue // 连接错误一律可重试
+		}
+		// 5xx 与 429 可重试
+		if resp.StatusCode >= 500 || resp.StatusCode == http.StatusTooManyRequests {
+			body, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
+			resp.Body.Close()
+			lastErr = fmt.Errorf("provider HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+			continue
+		}
+		return resp, nil
+	}
+	if lastErr != nil {
+		return nil, friendlyConnErr(c.BaseURL, fmt.Errorf("重试 %d 次后仍失败: %w", maxAttempts, lastErr))
+	}
+	return nil, fmt.Errorf("重试 %d 次后仍失败", maxAttempts)
 }
 
 // parseSSE 解析 data: 行并转成 Delta（docs/06 §2.2）。
@@ -269,8 +320,23 @@ func mapFinish(s string) llm.StopReason {
 }
 
 // friendlyConnErr 把底层连接错误翻译成可操作提示（本地模型端点常见）。
+// friendlyConnErr 把底层网络错误翻译成可操作的提示。
+//
+// 注意区分两类：
+//   - 真正的连接失败（dial/refused/timeout）→ 服务可能没启动
+//   - HTTP 状态错误（5xx/4xx）→ 服务已启动，是服务端问题
+//
+// 混为一谈会误导用户（例如 503 时说"服务是否已启动"）。
 func friendlyConnErr(baseURL string, err error) error {
 	isLocal := strings.Contains(baseURL, "127.0.0.1") || strings.Contains(baseURL, "localhost")
+	msg := err.Error()
+
+	// HTTP 状态错误：服务可达，问题在服务端
+	if strings.Contains(msg, "provider HTTP") {
+		return fmt.Errorf("%w\n排查：服务已连通，但返回了错误状态。检查模型名是否正确、额度是否用完、"+
+			"或该模型是否支持原生 tool calling", err)
+	}
+
 	if !isLocal {
 		return fmt.Errorf("无法连接模型端点 %s: %w\n"+
 			"请检查网络与 base_url 配置（happy --dump-config 可查看当前值）", baseURL, err)
