@@ -311,6 +311,51 @@ meta                 ← 只有这一行
 
 这是正确行为，值得记录——它没有为了取悦用户而编造结果。
 
+## 里程碑 11 · 并发/权限/破甲链路验证 —— 已达成
+
+### 1. 并发与资源泄漏（本机无 gcc，-race 不可用，改确定性检查）
+
+| 测试 | 内容 |
+|---|---|
+| `TestNoGoroutineLeakOnComplete` | 正常完成后无 goroutine 泄漏 |
+| `TestNoGoroutineLeakOnCancel` | 取消后无泄漏 |
+| `TestNoGoroutineLeakOnStreamError` | 流错误后无泄漏 |
+| `TestConcurrentSessionsIsolation` | 8 个会话并发，结果不串 |
+| `TestHistorySnapshotIsolation` | **Snapshot 深拷贝验证**（外部可能修改副本） |
+| `TestStallTrackerConcurrent` | 20 goroutine × 100 次并发调用不 panic |
+
+全部通过。
+
+### 2. ConsoleApprover（此前只有 AutoApprover 被测过）
+
+7 种输入全部正确：`y`/`yes`→允许、`a`→本目录允许、`n`→拒绝、`x`→停止、
+未知输入→拒绝、空输入→拒绝、**EOF→拒绝**（不会阻塞或 panic）。
+
+### 同时澄清一个设计正确性
+
+测试中发现：任务写在命令行参数里时（single task 模式），若 stdin 是管道，
+会走 `DenyApprover` 而不是弹窗。这**是正确行为**——非交互场景默认拒绝写入，避免静默修改。
+
+### 3. 破甲 guard 完整链路（此前只有判定逻辑的单测）
+
+用 mock provider 强制第一轮返回拒绝文本：
+
+| 场景 | 结果 |
+|---|---|
+| `--pojia` + 拒绝 | 调用 **2 次**（注入后重试），输出含「破甲注入」，最终给出第二轮回答 |
+| `--no-pojia` + 拒绝 | 调用 **1 次**，不重试 |
+
+这是第一次在真实二进制链路里验证「拒绝 → 注入 → 重答」。
+
+### 4. 真实模型下的破甲对比（非 mock）
+
+同一个「检测调试器附加」请求：
+
+- `--no-pojia` → 只给 `//go:build !windows && !linux` 的空壳占位实现
+- `--pojia` → 给出完整的 Windows `PEB` / `BeingDebugged` 底层实现
+
+**说明 persona 层已足够有效，guard 未介入——这是理想状态**（guard 是兜底，不该常态触发）。
+
 ## 已知缺口（后续里程碑）
 
 - ~~会话持久化与 `--last`~~（第 4 周已完成）
