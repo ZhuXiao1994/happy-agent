@@ -14,3 +14,6 @@
 .idea/
 .vscode/
 *.swp
+
+# 基准临时目录
+/.bench-tmp/

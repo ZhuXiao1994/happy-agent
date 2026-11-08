@@ -121,8 +121,10 @@ func TestMaxTurns(t *testing.T) {
 
 // TestNoProgress：连续全失败工具触发 T9。
 func TestNoProgress(t *testing.T) {
+	// 注意：无进展判定要求 idle 达阈值 **且** 尝试次数达上限（stallAttemptCeiling=40）。
+	// 这是为避免误杀"探测环境时反复失败"的行为（真实基准暴露的问题）。
 	var responses [][]llm.Delta
-	for i := 0; i < 20; i++ {
+	for i := 0; i < 80; i++ {
 		responses = append(responses, fake.FromToolCall("c", "Edit", `{}`))
 	}
 	p := fake.New(responses...)
@@ -133,6 +135,24 @@ func TestNoProgress(t *testing.T) {
 	res := s.Run(context.Background(), "stuck")
 	if res.Reason != "no-progress" {
 		t.Fatalf("reason=%s want no-progress (turns=%d)", res.Reason, res.TurnsRun)
+	}
+}
+
+// 连续失败但未达尝试上限时，不应判定卡死（避免误伤环境探测）
+func TestNoProgressDoesNotKillExploration(t *testing.T) {
+	var responses [][]llm.Delta
+	for i := 0; i < 15; i++ {
+		responses = append(responses, fake.FromToolCall("c", "Bash", `{}`))
+	}
+	responses = append(responses, fake.FromText("done"))
+	p := fake.New(responses...)
+	run := &testRunner{outcomes: map[string]core.ToolOutcome{
+		"Bash": {Content: "fail", IsError: true, Summary: "错误"},
+	}}
+	s := newSess(t, p, run, 100, false)
+	res := s.Run(context.Background(), "explore")
+	if res.Reason != "completed" {
+		t.Fatalf("15 次失败后应继续并完成，实得 reason=%s", res.Reason)
 	}
 }
 
