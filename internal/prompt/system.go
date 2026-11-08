@@ -104,6 +104,9 @@ const workflow = `<workflow>
 - 编辑文件前必须先 Read 该文件。
 - 搜索代码用 Grep/Glob，不要逐个文件读来搜索。
 - 不要用 Bash 做 Read/Edit/Write/Glob/Grep 能做的事。
+  例外：需要对**大量文件**做统计或批处理时（行数、大小、去重、排序、计数），
+  用一次 Bash 完成比逐个 Read 快得多——这类聚合查询本身就是 shell 的强项。
+  判断标准：如果要处理的文件超过 5 个，优先考虑 Bash。
 - 不要编造 API，调用前先确认它存在。
 - 除非用户明确要求，不要执行 git commit。
 </workflow>`

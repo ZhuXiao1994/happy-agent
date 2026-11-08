@@ -144,6 +144,8 @@ func runTask(bin, work string, t Task) (string, error) {
 		"NO_COLOR=1",
 		"GOCACHE="+cache,
 		"GOTMPDIR="+tmp,
+		"GOFLAGS=-mod=mod",
+		"GOPROXY=off",
 	)
 	out, err := cmd.CombinedOutput()
 	return string(out), err
@@ -205,16 +207,16 @@ func countFiles(dir, suffix string) int {
 }
 
 // tasks 返回真实仓库上的验收任务。
+//
+// 注意：不同仓库形态差异很大（库/框架/断言工具/编解码），
+// 用同一套"找解析入口"的任务会失配（例如断言库里没有"解析入口"）。
+// 因此任务只依赖"可自验证"的判据：文件定位真实存在、构建不被破坏。
 func tasks() []Task {
 	return []Task{
 		{
 			Name: "understand", Mode: "plan",
 			Ask: "这个库提供了哪些主要的导出类型和函数？按功能分组说明，列出文件位置。只回答，不要改文件。",
 			Check: func(dir, out string) (bool, string) {
-				// 通用判据（不假定具体库的符号）：
-				// ① 回答要足够长（说明真的读了代码而非一两句敷衍）
-				// ② 要提到 .go 文件（说明定位到了具体位置）
-				// ③ 要提到至少 5 个导出标识符（首字母大写且非 Go 关键字）
 				if len([]rune(out)) < 500 {
 					return false, fmt.Sprintf("回答过短（%d 字符）", len([]rune(out)))
 				}
@@ -228,20 +230,30 @@ func tasks() []Task {
 			},
 		},
 		{
-			Name: "find-symbol", Mode: "plan",
-			Ask: "找到负责把字符串解析成 UUID 的函数，给出函数名、所在文件的完整路径和行号。只回答。",
+			Name: "locate-real-file", Mode: "plan",
+			// 关键：只要求"给出一个真实存在的文件+行号"，不假定具体语义。
+			// 这样对库、框架、断言工具都成立，且可机械验证。
+			Ask: "找这个仓库里行数最多的那个 .go 源文件，告诉我它的相对路径和总行数，" +
+				"并引用其中任意一个函数的定义所在行号（格式：文件:行号）。只回答，不要改文件。",
 			Check: func(dir, out string) (bool, string) {
-				if !strings.Contains(out, "Parse") {
-					return false, "未指出 Parse 函数"
+				loc := findFileLinePattern(out)
+				if loc == "" {
+					return false, "未给出 文件:行号 形式的位置"
 				}
-				return true, "指出 Parse"
+				if !fileExistsIn(dir, loc) {
+					return false, "给出的文件不存在: " + loc
+				}
+				// 额外校验：它报的"行数最多"是否属实
+				if !isLargestFile(dir, loc) {
+					return false, "报的文件不是行数最多的: " + loc
+				}
+				return true, "正确定位最大文件 " + loc
 			},
 		},
 		{
 			Name: "build-clean", Mode: "plan",
 			Ask: "运行 go build ./... 和 go vet ./...，报告结果。不要修改任何文件。",
 			Check: func(dir, out string) (bool, string) {
-				// 只验证仓库仍可构建（agent 不应破坏它）
 				if !buildOK(dir) {
 					return false, "构建被破坏"
 				}
@@ -251,13 +263,55 @@ func tasks() []Task {
 	}
 }
 
+// isLargestFile 校验 loc 指向的文件是否真的是仓库里 .go 行数最多的。
+func isLargestFile(dir, loc string) bool {
+	file := loc
+	if i := strings.LastIndex(loc, ":"); i > 0 {
+		file = loc[:i]
+	}
+	// 允许只写 basename：拼出实际路径
+	abs := filepath.Join(dir, filepath.FromSlash(file))
+	if _, err := os.Stat(abs); err != nil {
+		base := filepath.Base(filepath.FromSlash(file))
+		filepath.Walk(dir, func(p string, info os.FileInfo, err error) error {
+			if err == nil && !info.IsDir() && info.Name() == base {
+				abs = p
+			}
+			return nil
+		})
+	}
+
+	maxLines, maxFile := 0, ""
+	filepath.Walk(dir, func(p string, info os.FileInfo, err error) error {
+		if err != nil || info.IsDir() || !strings.HasSuffix(p, ".go") {
+			return nil
+		}
+		data, e := os.ReadFile(p)
+		if e != nil {
+			return nil
+		}
+		n := strings.Count(string(data), "\n") + 1
+		if n > maxLines {
+			maxLines, maxFile = n, p
+		}
+		return nil
+	})
+	a, _ := filepath.Abs(abs)
+	b, _ := filepath.Abs(maxFile)
+	return a == b
+}
+
 func buildOK(dir string) bool {
 	absDir, _ := filepath.Abs(dir)
 	cmd := exec.Command("go", "build", "./...")
 	cmd.Dir = absDir
+	// 关键：用离线模式。真实仓库常有未预热的依赖，
+	// 联网解析在沙箱子进程里会被拒绝，导致误判"构建被破坏"。
 	cmd.Env = append(os.Environ(),
 		"GOCACHE="+filepath.Join(filepath.Dir(absDir), ".gocache"),
 		"GOTMPDIR="+filepath.Join(filepath.Dir(absDir), ".gotmp"),
+		"GOFLAGS=-mod=mod",
+		"GOPROXY=off",
 	)
 	return cmd.Run() == nil
 }
