@@ -596,6 +596,37 @@ Unix 绝对路径、Windows 绝对路径、重定向写）全部被拦；工作�
 - **T4 已并入 T9**（第 7 轮修复误杀环境探测时的设计演进）
 - **T5（成本预算）未实现**（文档本就标"可选，默认关闭"）
 
+### 🔴 缺陷 3（最严重）：环境变量覆盖完全无效，e2e 一直在打真实 API
+
+修完 T7/T8 后跑 e2e，`TestE2E` 开始**间歇性失败**（3 次里 2 次失败）。
+失败信息是「应先调工具再回答，实际 0 次」——**mock server 一次都没收到请求**。
+
+追查发现：
+
+```
+$env:HAPPY_BASE_URL = "http://127.0.0.1:9999/v1"
+$env:HAPPY_MODEL = "mock"
+happy.exe --dump-config
+→ provider.base_url: https://api.commandcode.ai/provider/v1   ← 没生效
+→ provider.model: deepseek/deepseek-v4.1-flash                ← 没生效
+```
+
+根因：`Load()` 里 `applyEnv()` 在 `ResolveProvider()` **之前**执行，
+而 `ResolveProvider` 会用命名 provider（`[providers.cc]`）的配置整个覆盖 `cfg.Provider`，
+把环境变量写进去的值冲掉。
+
+**后果**：
+- `HAPPY_BASE_URL` / `HAPPY_MODEL` 对用户完全无效（文档 `08` §4.1 承诺它们是第 4 级、优先级最高）
+- **所有 e2e 测试都在打真实 API**：烧钱、不可控、结果随模型输出波动
+- 之前 e2e "通过"时，其实验证的是真实模型行为，不是 mock 链路
+
+修复：把 `applyProviderEnvOverrides()` 移到 `ResolveProvider()` **之后**执行。
+回归测试 `TestEnvOverridesProviderConfig` / `TestNoEnvUsesConfig`。
+
+修复后 e2e 连跑 3 次全通过。
+
+> 这个缺陷的价值最高：它让此前所有 e2e 测试的可信度都成了问题。
+
 ## 已知缺口（后续里程碑）
 
 - ~~会话持久化与 `--last`~~（第 4 周已完成）

@@ -78,11 +78,29 @@ func Load(workspace string) (*Config, error) {
 			return nil, err
 		}
 	}
+	// 顺序很重要：先应用环境变量里的 provider 选择，再解析 provider，
+	// 最后再应用一次 model/base_url 覆盖——否则命名 provider 的配置会盖掉环境变量。
 	applyEnv(cfg, os.Getenv)
 	if err := cfg.ResolveProvider(); err != nil {
 		return nil, err
 	}
+	// 环境变量优先级最高（docs/08 §4.1 第 4 级），必须在 ResolveProvider 之后再应用
+	applyProviderEnvOverrides(cfg, os.Getenv)
 	return cfg, nil
+}
+
+// applyProviderEnvOverrides 让 HAPPY_MODEL / HAPPY_BASE_URL 覆盖配置文件，
+// 这在测试与临时切换端点时是必需的。
+func applyProviderEnvOverrides(c *Config, get Env) {
+	if v := get("HAPPY_MODEL"); v != "" {
+		c.Provider.Model = v
+	}
+	if v := get("HAPPY_BASE_URL"); v != "" {
+		c.Provider.BaseURL = v
+	}
+	if v := get("HAPPY_API_KEY"); v != "" {
+		c.Provider.APIKey = v
+	}
 }
 
 // resolveProvider 选中最终生效的 provider，并解析其 API key。

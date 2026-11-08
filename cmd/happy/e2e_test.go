@@ -60,11 +60,13 @@ func TestE2E(t *testing.T) {
 		t.Fatalf("运行失败: %v\n%s", err, out)
 	}
 	s := string(out)
+	// 断言链路而非模型语义：模型可能用不同措辞。
+	// 关键证据是：① 发生了工具调用 ② mock 被调用 2 次（第 2 次即注入工具结果后）
 	if !strings.Contains(s, "Grep") {
 		t.Fatalf("输出应包含工具调用 Grep:\n%s", s)
 	}
-	if !strings.Contains(s, "func main") {
-		t.Fatalf("应包含最终答案:\n%s", s)
+	if got := atomic.LoadInt32(&n); got < 2 {
+		t.Fatalf("应先调工具再回答（mock 应被调用 ≥2 次），实际 %d 次\n%s", got, s)
 	}
 	t.Logf("E2E 输出:\n%s", s)
 }
