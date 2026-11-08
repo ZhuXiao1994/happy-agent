@@ -20,20 +20,25 @@ type ToolOutcome struct {
 
 // LoopConfig 是主循环的配置。
 type LoopConfig struct {
-	Model       Model
-	Tools       ToolRunner
-	System      string
-	MaxTurns    int  // 0 => 200
-	MaxTokens   int  // 单次输出上限
+	Model  Model
+	Tools  ToolRunner
+	System string
+	// ContextBudget 是历史可用的 token 上限（0 表示不压缩）。
+	ContextBudget int
+	// RequestHook 在每次请求前被调用，可用于测试或统计。
+	RequestHook func(req ModelRequest)
+	MaxTurns    int // 0 => 200
+	MaxTokens   int // 单次输出上限
 	PlanMode    bool // true => 只暴露只读工具
 	OnEvent     func(Event)
 }
 
 // Session 是一次对话的可运行单元。
 type Session struct {
-	cfg     LoopConfig
-	history *History
-	turn    int
+	cfg      LoopConfig
+	history  *History
+	turn     int
+	compactor *Compactor
 }
 
 // NewSession 创建会话。
@@ -44,11 +49,34 @@ func NewSession(cfg LoopConfig) *Session {
 	if cfg.OnEvent == nil {
 		cfg.OnEvent = func(Event) {}
 	}
-	return &Session{cfg: cfg, history: NewHistory()}
+	return &Session{cfg: cfg, history: NewHistory(), compactor: NewCompactor()}
 }
 
 // History 暴露只读历史（测试用）。
 func (s *Session) History() *History { return s.history }
+
+// ensureBudget 在请求前做上下文压缩（docs/04 §3.1）。
+// 返回发往模型的消息列表。
+func (s *Session) ensureBudget() ([]Message, bool) {
+	msgs := s.history.Snapshot()
+	if s.cfg.ContextBudget <= 0 {
+		return msgs, false
+	}
+	if !s.compactor.NeedsCompact(msgs, s.cfg.ContextBudget) {
+		return msgs, false
+	}
+	before := tokensOf(msgs)
+	// 第一级：MicroCompact（不花钱）
+	compacted, changed := s.compactor.MicroCompact(msgs, int(float64(s.cfg.ContextBudget)*0.6))
+	if changed {
+		compacted = Sanitize(compacted)
+		s.history.ReplaceAll(compacted)
+		s.emit(Event{Kind: EvUsage, Turn: s.turn, Usage: &UsageInfo{
+			InputTokens: tokensOf(compacted), OutputTokens: before,
+		}})
+	}
+	return s.history.Snapshot(), changed
+}
 
 // Run 处理一条用户消息，推进主循环直到自然完成或触发终止条件（docs/02 §3-4）。
 func (s *Session) Run(ctx context.Context, userText string) TurnResult {
@@ -75,6 +103,9 @@ func (s *Session) Run(ctx context.Context, userText string) TurnResult {
 		s.turn++
 		turnsRun++
 
+		// 上下文预算检查 + 压缩
+		msgs, _ := s.ensureBudget()
+
 		specs := s.cfg.Tools.Specs()
 		if s.cfg.PlanMode {
 			specs = s.cfg.Tools.SpecsReadOnly()
@@ -83,10 +114,13 @@ func (s *Session) Run(ctx context.Context, userText string) TurnResult {
 		req := ModelRequest{
 			Model:       s.cfg.Model.Name(),
 			System:      s.cfg.System,
-			Messages:    s.history.Snapshot(),
+			Messages:    msgs,
 			Tools:       specs,
 			MaxTokens:   s.cfg.MaxTokens,
 			Temperature: 0,
+		}
+		if s.cfg.RequestHook != nil {
+			s.cfg.RequestHook(req)
 		}
 
 		res, err := s.callModel(ctx, req, s.turn)

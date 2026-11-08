@@ -21,6 +21,11 @@ type Config struct {
 	MaxTurns  int
 	MaxOutput int
 	Profile   string
+
+	// 上下文
+	RepoMap       bool // 是否附加 repo map
+	RepoMapBudget int  // repo map token 预算
+	ContextBudget int  // 历史可用 token 上限（0 = 按 ContextSize 推算）
 }
 
 // ProviderConfig 是单个 provider 的配置。
@@ -130,6 +135,10 @@ func defaults() *Config {
 		MaxTurns:  200,
 		MaxOutput: 8192,
 		Profile:   "coding",
+
+		RepoMap:       true,
+		RepoMapBudget: 3000,
+		ContextBudget: 0,
 	}
 }
 
@@ -244,6 +253,12 @@ func setKey(cfg *Config, section, key, val, path string, ln int) error {
 		cfg.MaxOutput = atoiOr(cfg.MaxOutput, val)
 	case "profile":
 		cfg.Profile = val
+	case "context.repo_map":
+		cfg.RepoMap = val == "true" || val == "1"
+	case "context.repo_map_budget_tokens":
+		cfg.RepoMapBudget = atoiOr(cfg.RepoMapBudget, val)
+	case "context.budget":
+		cfg.ContextBudget = atoiOr(cfg.ContextBudget, val)
 	default:
 		return fmt.Errorf("%s:%d 未知配置项 %q（检查拼写）", path, ln, full)
 	}

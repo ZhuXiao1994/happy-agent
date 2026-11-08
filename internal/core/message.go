@@ -31,6 +31,7 @@ type Meta struct {
 	Duration     time.Duration
 	CacheHit     bool
 	Synthetic    bool // true = 由 harness 生成（注入、摘要）
+	Dropped      bool // true = 已被上下文压缩裁剪
 	Origin       Origin
 }
 

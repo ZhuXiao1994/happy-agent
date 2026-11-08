@@ -1,0 +1,277 @@
+package session
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+)
+
+// Record 是 JSONL 中的一行（docs/08 §1.3）。
+type Record struct {
+	T        string        `json:"t"`
+	ID       string        `json:"id,omitempty"`
+	Text     string        `json:"text,omitempty"`
+	ToolCall []ToolCallRec `json:"toolCalls,omitempty"`
+	CallID   string        `json:"callId,omitempty"`
+	Content  string        `json:"content,omitempty"`
+	IsError  bool          `json:"isError,omitempty"`
+	Reason   string        `json:"reason,omitempty"`
+	At       string        `json:"at,omitempty"`
+	Model    string        `json:"model,omitempty"`
+	Cwd      string        `json:"cwd,omitempty"`
+}
+
+// ToolCallRec 是记录中的工具调用。
+type ToolCallRec struct {
+	ID   string          `json:"id"`
+	Name string          `json:"name"`
+	Args json.RawMessage `json:"args"`
+}
+
+// IndexEntry 是 index.json 的一条（docs/08 §1.4）。
+type IndexEntry struct {
+	ID        string `json:"id"`
+	File      string `json:"file"`
+	CreatedAt string `json:"createdAt"`
+	UpdatedAt string `json:"updatedAt"`
+	Turns     int    `json:"turns"`
+	Title     string `json:"title"`
+	Model     string `json:"model"`
+}
+
+// Meta 是项目级元数据。
+type Meta struct {
+	Workspace   string `json:"workspace"`
+	LastSession string `json:"lastSession,omitempty"`
+}
+
+// Store 管理一个工作区的会话存储。
+type Store struct {
+	Dir string // <HAPPY_HOME>/projects/<hash>
+}
+
+// NewStore 为工作区创建存储。
+func NewStore(happyHome, workspace string) *Store {
+	sum := sha256.Sum256([]byte(strings.ToLower(workspace)))
+	h := hex.EncodeToString(sum[:8])
+	return &Store{Dir: filepath.Join(happyHome, "projects", h)}
+}
+
+func (s *Store) sessionsDir() string { return filepath.Join(s.Dir, "sessions") }
+func (s *Store) metaPath() string    { return filepath.Join(s.Dir, "meta.json") }
+func (s *Store) indexPath() string   { return filepath.Join(s.sessionsDir(), "index.json") }
+
+// Ensure 创建目录结构。
+func (s *Store) Ensure(workspace string) error {
+	if err := os.MkdirAll(s.sessionsDir(), 0o755); err != nil {
+		return fmt.Errorf("创建会话目录失败: %w", err)
+	}
+	if _, err := os.Stat(s.metaPath()); os.IsNotExist(err) {
+		return s.writeMeta(Meta{Workspace: workspace})
+	}
+	return nil
+}
+
+// Writer 追加写一个会话。
+type Writer struct {
+	store *Store
+	id    string
+	file  *os.File
+	entry IndexEntry
+}
+
+// NewSession 创建新会话。
+func (s *Store) NewSession(workspace, model string) (*Writer, error) {
+	if err := s.Ensure(workspace); err != nil {
+		return nil, err
+	}
+	now := time.Now()
+	id := fmt.Sprintf("%s-%s", now.Format("20060102-150405"), randSuffix())
+	name := id + ".jsonl"
+	f, err := os.OpenFile(filepath.Join(s.sessionsDir(), name), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	if err != nil {
+		return nil, err
+	}
+	w := &Writer{
+		store: s,
+		id:    id,
+		file:  f,
+		entry: IndexEntry{
+			ID: id, File: name, CreatedAt: now.Format(time.RFC3339),
+			UpdatedAt: now.Format(time.RFC3339), Model: model,
+		},
+	}
+	_ = w.Append(Record{T: "meta", Model: model, Cwd: workspace, At: now.Format(time.RFC3339)})
+	return w, nil
+}
+
+// ID 返回会话 id。
+func (w *Writer) ID() string { return w.id }
+
+// Append 追加一条记录并落盘。
+func (w *Writer) Append(r Record) error {
+	r.At = time.Now().Format(time.RFC3339)
+	b, err := json.Marshal(r)
+	if err != nil {
+		return err
+	}
+	if _, err := w.file.Write(append(b, '\n')); err != nil {
+		return err
+	}
+	return nil
+}
+
+// NoteTurn 更新索引中的轮次与标题。
+func (w *Writer) NoteTurn(title string) {
+	w.entry.Turns++
+	if w.entry.Title == "" && title != "" {
+		w.entry.Title = truncateRunes(title, 40)
+	}
+	w.entry.UpdatedAt = time.Now().Format(time.RFC3339)
+}
+
+// Close 关闭并更新索引。
+func (w *Writer) Close() error {
+	if w.file != nil {
+		w.file.Close()
+	}
+	return w.store.upsertIndex(w.entry)
+}
+
+// List 返回会话索引（按更新时间倒序）。
+func (s *Store) List() ([]IndexEntry, error) {
+	data, err := os.ReadFile(s.indexPath())
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	var entries []IndexEntry
+	if err := json.Unmarshal(data, &entries); err != nil {
+		return nil, nil // 索引损坏：当作空
+	}
+	sort.Slice(entries, func(i, j int) bool { return entries[i].UpdatedAt > entries[j].UpdatedAt })
+	return entries, nil
+}
+
+func (s *Store) upsertIndex(e IndexEntry) error {
+	entries, _ := s.List()
+	found := false
+	for i := range entries {
+		if entries[i].ID == e.ID {
+			entries[i] = e
+			found = true
+			break
+		}
+	}
+	if !found {
+		entries = append(entries, e)
+	}
+	return writeJSONAtomic(s.indexPath(), entries)
+}
+
+// ReadMeta 读取项目元数据。
+func (s *Store) ReadMeta() Meta {
+	var m Meta
+	data, err := os.ReadFile(s.metaPath())
+	if err == nil {
+		json.Unmarshal(data, &m)
+	}
+	return m
+}
+
+func (s *Store) writeMeta(m Meta) error {
+	return writeJSONAtomic(s.metaPath(), m)
+}
+
+// SetLast 记录上次活跃会话。
+func (s *Store) SetLast(id string) error {
+	m := s.ReadMeta()
+	m.LastSession = id
+	return s.writeMeta(m)
+}
+
+// LoadRecords 读取一个会话的全部记录。
+func (s *Store) LoadRecords(entry IndexEntry) ([]Record, error) {
+	data, err := os.ReadFile(filepath.Join(s.sessionsDir(), entry.File))
+	if err != nil {
+		return nil, err
+	}
+	lines := strings.Split(string(data), "\n")
+	var out []Record
+	for _, l := range lines {
+		l = strings.TrimSpace(l)
+		if l == "" {
+			continue
+		}
+		var r Record
+		if err := json.Unmarshal([]byte(l), &r); err != nil {
+			continue // 跳过损坏行（docs/08 §1.5）
+		}
+		out = append(out, r)
+	}
+	return out, nil
+}
+
+// FindByPrefix 按 id 前缀查找会话。
+func (s *Store) FindByPrefix(prefix string) (*IndexEntry, error) {
+	entries, err := s.List()
+	if err != nil {
+		return nil, err
+	}
+	for i := range entries {
+		if strings.HasPrefix(entries[i].ID, prefix) {
+			return &entries[i], nil
+		}
+	}
+	return nil, fmt.Errorf("找不到会话 %q", prefix)
+}
+
+// LastEntry 返回上次活跃会话。
+func (s *Store) LastEntry() (*IndexEntry, error) {
+	m := s.ReadMeta()
+	if m.LastSession == "" {
+		return nil, fmt.Errorf("没有可恢复的会话")
+	}
+	entries, _ := s.List()
+	for i := range entries {
+		if entries[i].ID == m.LastSession {
+			return &entries[i], nil
+		}
+	}
+	return nil, fmt.Errorf("上次会话 %q 已不存在", m.LastSession)
+}
+
+func writeJSONAtomic(path string, v any) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	b, err := json.MarshalIndent(v, "", "  ")
+	if err != nil {
+		return err
+	}
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, b, 0o644); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
+}
+
+func truncateRunes(s string, n int) string {
+	r := []rune(s)
+	if len(r) <= n {
+		return s
+	}
+	return string(r[:n])
+}
+
+func randSuffix() string {
+	return fmt.Sprintf("%04x", time.Now().UnixNano()&0xffff)
+}

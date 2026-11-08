@@ -19,6 +19,7 @@ import (
 	"happy-agent/internal/perm"
 	"happy-agent/internal/policy"
 	"happy-agent/internal/prompt"
+	"happy-agent/internal/repomap"
 	"happy-agent/internal/session"
 	"happy-agent/internal/tools"
 	"happy-agent/internal/tui"
@@ -36,6 +37,8 @@ func run(args []string) int {
 		provArg     string
 		boundaryArg string = "workspace"
 		yoloArg     bool
+		verbose     bool
+		lastArg     bool
 		showVer     bool
 		showHelp    bool
 		dumpCfg     bool
@@ -51,6 +54,10 @@ func run(args []string) int {
 			dumpCfg = true
 		case a == "--yolo":
 			yoloArg = true
+		case a == "--verbose":
+			verbose = true
+		case a == "--last":
+			lastArg = true
 		case a == "--boundary" && i+1 < len(args):
 			i++
 			boundaryArg = args[i]
@@ -71,10 +78,6 @@ func run(args []string) int {
 			rootArg = args[i]
 		case strings.HasPrefix(a, "--root="):
 			rootArg = strings.TrimPrefix(a, "--root=")
-		case a == "--last":
-			// 会话持久化在后续里程碑实现；此处提示
-			fmt.Fprintln(os.Stderr, "--last: 会话持久化尚未实现（后续里程碑）")
-			return 2
 		case strings.HasPrefix(a, "-"):
 			fmt.Fprintf(os.Stderr, "未知参数: %s\n", a)
 			return 2
@@ -164,6 +167,8 @@ func run(args []string) int {
 	gate := perm.NewGate(guard, approver, perm.Mode(cfg.Mode))
 	hook := policy.NewHook(gate, snap, root)
 
+	planMode := cfg.Mode == "plan"
+
 	system := prompt.Build(prompt.Env{
 		CWD:     root,
 		OS:      runtime.GOOS,
@@ -172,11 +177,50 @@ func run(args []string) int {
 		GitInfo: gitInfo(root),
 	})
 
-	planMode := cfg.Mode == "plan"
+	// repo map：附加到 system prompt（docs/04 §2）
+	if !planMode && cfg.RepoMap {
+		if rm, err := repomap.Build(root); err == nil {
+			if text := rm.Render(cfg.RepoMapBudget); text != "" {
+				system += "\n\n" + text
+				if verbose {
+					f, s := rm.Stats()
+					fmt.Fprintf(os.Stderr, "[repomap] %d 文件, %d 符号\n", f, s)
+				}
+			}
+		}
+	}
 
 	ctx := context.Background()
 
 	runner := tools.AsRunnerWithHook(registry, hook)
+
+	// 上下文预算：默认按模型窗口的 70% 给历史
+	budget := cfg.ContextBudget
+	if budget <= 0 {
+		budget = cfg.Provider.ContextSize * 70 / 100
+	}
+
+	// 会话持久化
+	store := session.NewStore(happyHome(), root)
+	_ = store.Ensure(root)
+
+	var restored []session.Record
+	if lastArg {
+		entry, err := store.LastEntry()
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "%v\n", err)
+			return 2
+		}
+		rec, err := store.LoadRecords(*entry)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "加载会话失败: %v\n", err)
+			return 2
+		}
+		restored = rec
+		if verbose {
+			fmt.Fprintf(os.Stderr, "[session] 恢复 %s（%d 条记录）\n", entry.ID, len(rec))
+		}
+	}
 
 	if single != "" {
 		// 单次任务
@@ -184,16 +228,36 @@ func run(args []string) int {
 		w := bufio.NewWriter(out)
 		sink := func(e core.Event) { renderEvent(w, e) }
 		sess := core.NewSession(core.LoopConfig{
-			Model:     model,
-			Tools:     runner,
-			System:    system,
-			MaxTurns:  cfg.MaxTurns,
-			MaxTokens: cfg.MaxOutput,
-			PlanMode:  planMode,
-			OnEvent:   sink,
+			Model:         model,
+			Tools:         runner,
+			System:        system,
+			MaxTurns:      cfg.MaxTurns,
+			MaxTokens:     cfg.MaxOutput,
+			ContextBudget: budget,
+			PlanMode:      planMode,
+			OnEvent:       sink,
 		})
+		restoreHistory(sess, restored)
+
+		writer, wErr := store.NewSession(root, cfg.Provider.Model)
+		if wErr != nil {
+			if verbose {
+				fmt.Fprintf(os.Stderr, "[session] 无法记录会话: %v\n", wErr)
+			}
+			writer = nil
+		} else {
+			_ = writer.Append(session.Record{T: "user", Text: single})
+		}
+
 		res := sess.Run(ctx, single)
 		w.Flush()
+
+		if writer != nil {
+			writer.NoteTurn(single)
+			_ = writer.Append(session.Record{T: "assistant", Text: res.Final, Reason: res.Reason})
+			_ = writer.Close()
+			_ = store.SetLast(writer.ID())
+		}
 		if res.Reason == "error" {
 			return 1
 		}
@@ -204,23 +268,56 @@ func run(args []string) int {
 	repl := tui.New(nil, banner(root, cfg))
 	sink := repl.EventSink()
 	sess := core.NewSession(core.LoopConfig{
-		Model:     model,
-		Tools:     runner,
-		System:    system,
-		MaxTurns:  cfg.MaxTurns,
-		MaxTokens: cfg.MaxOutput,
-		PlanMode:  planMode,
-		OnEvent:   sink,
+		Model:         model,
+		Tools:         runner,
+		System:        system,
+		MaxTurns:      cfg.MaxTurns,
+		MaxTokens:     cfg.MaxOutput,
+		ContextBudget: budget,
+		PlanMode:      planMode,
+		OnEvent:       sink,
 	})
+	restoreHistory(sess, restored)
+
+	writer, wErr := store.NewSession(root, cfg.Provider.Model)
+	if wErr != nil {
+		if verbose {
+			fmt.Fprintf(os.Stderr, "[session] 无法记录会话: %v\n", wErr)
+		}
+		writer = nil
+	}
 	repl.Run = func(c context.Context, text string) core.TurnResult {
 		hook.ResetTurn()
-		return sess.Run(c, text)
+		res := sess.Run(c, text)
+		if writer != nil {
+			_ = writer.Append(session.Record{T: "user", Text: text})
+			writer.NoteTurn(text)
+			_ = writer.Append(session.Record{T: "assistant", Text: res.Final, Reason: res.Reason})
+			_ = store.SetLast(writer.ID())
+		}
+		return res
 	}
 	if err := repl.Loop(ctx); err != nil {
 		fmt.Fprintf(os.Stderr, "REPL 错误: %v\n", err)
 		return 1
 	}
 	return 0
+}
+
+// restoreHistory 把磁盘上的会话记录回灌到内存历史。
+func restoreHistory(sess *core.Session, recs []session.Record) {
+	for _, r := range recs {
+		switch r.T {
+		case "user":
+			if r.Text != "" {
+				sess.History().Append(core.Message{Role: core.RoleUser, Text: r.Text})
+			}
+		case "assistant":
+			if r.Text != "" {
+				sess.History().Append(core.Message{Role: core.RoleAssistant, Text: r.Text})
+			}
+		}
+	}
 }
 
 // happyHome 返回 happy 数据目录。

@@ -61,11 +61,35 @@
 1. **Bash 完全绕过权限检查**：hook 先提取 `path`，Bash 无该参数直接短路返回，命令分析从未执行。由 `TestHookYoloDeniesDangerousCommand` 捕获。
 2. **管道危险命令漏检**：拆分 `curl ... | sh` 后两侧分开，正则看不到管道组合。改为先整体判定再拆分判定。
 
+## 里程碑 3 · 第 4 周：上下文工程 + 会话持久化 —— 已达成
+
+### 已实现
+
+| 包 | 内容 |
+|---|---|
+| `internal/core/compact.go` | 三级压缩：① 丢弃旧 Read 结果 ② 折叠旧 Bash 输出 ③ 丢弃最旧消息兜底；`Sanitize` 修复消息序列 |
+| `internal/repomap` | 符号地图（Go/Py/TS/JS/Rust/Java 正则提取）、按预算渲染、跳过 node_modules 等 |
+| `internal/session/store.go` | JSONL 会话 + `index.json` 索引 + `meta.json`（lastSession）、损坏行跳过 |
+| `cmd/happy` | `--last` 恢复、`--verbose`（显示 repomap/会话信息）、上下文预算接入 |
+
+### 验证证据
+
+- 77 项测试全绿（新增 compact 9 + repomap 4 + store 5）
+- **sanitize 独立测试 5 项**：孤立 tool、悬空 tool_call、合法对保留、多结果、连续 assistant 合并
+- **真实 e2e**：`--last` 在第二个进程里正确恢复上一轮对话（agent 答出上次提问）
+- JSONL/index/meta 落盘格式与 `docs/08` §1.3-1.4 一致
+- repomap 在本仓库实测：47 文件 / 418 符号
+
+### 开发中发现并修复的真实 bug
+
+1. **压缩对纯文本历史无效**：MicroCompact 只处理 tool 结果，当历史全是文本时会完全失效，上下文照样爆。新增策略 3（丢弃最旧消息兜底），由 `TestLoopCompactsUnderBudget` 捕获。
+2. **存储初始化失败导致 nil 解引用 panic**：`NewSession` 返回 nil 时未检查，直接 `writer.Append` 崩溃。已改为传播错误 + 安全降级。
+
 ## 已知缺口（后续里程碑）
 
-- 会话持久化与 `--last` 尚未实现（当前提示"后续里程碑"）
+- ~~会话持久化与 `--last`~~（第 4 周已完成）
 - ~~写工具 Edit / Write / Bash 与权限系统~~（第 3 周已完成）
 - 完整 TUI（viewport / 卡片 / 权限弹窗 / 绿色主题 / 欢迎页）未实现
-- repo map、上下文压缩、subagent（第 4 周）
+- ~~repo map、上下文压缩~~（第 4 周已完成）；subagent 待做
 - 破甲栈、MCP（第 5 周）
 - 四个运行模式目前只有 `plan`（工具集过滤）与传递 `mode` 字段；`yolo` / `goal` 行为待第 6 周

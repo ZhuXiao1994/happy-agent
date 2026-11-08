@@ -56,6 +56,12 @@ func (h *History) Reset() {
 	h.tokens = 0
 }
 
+// ReplaceAll 用新消息序列整体替换历史（压缩用）。
+func (h *History) ReplaceAll(msgs []Message) {
+	h.msgs = msgs
+	h.tokens = tokensOf(msgs)
+}
+
 // SetEstRatio 更新估算校准系数（用 provider 返回的 usage 校准，docs/04 §1.1）。
 func (h *History) SetEstRatio(r float64) {
 	if r > 0.3 && r < 3.0 {
