@@ -4,6 +4,7 @@ import (
 	"context"
 	"sync"
 	"testing"
+	"time"
 
 	"happy-agent/internal/core"
 )
@@ -45,30 +46,44 @@ func TestCancelTurnStopsRunningTurn(t *testing.T) {
 // 取消后会话仍可正常使用。
 func TestSessionUsableAfterCancel(t *testing.T) {
 	ready := make(chan struct{})
-	var once sync.Once // Run 会被调用两次，只通知第一次
+	var readyOnce sync.Once
+	cancelled := make(chan struct{})
 	callCount := 0
 	m := &slowModel{onStream: func(ctx context.Context) []core.ModelDelta {
 		callCount++
 		if callCount == 1 {
-			<-ctx.Done()
+			// 只有第一次调用阻塞等取消；后续调用立即返回
+			select {
+			case <-ctx.Done():
+			case <-time.After(3 * time.Second): // 防死锁超时
+			}
 			return []core.ModelDelta{{Err: ctx.Err()}}
 		}
 		return []core.ModelDelta{{Text: "ok"}, {Stop: "stop"}}
 	}}
 
 	live := &liveSession{
-		mode:        "default",
-		onTurnReady: func() { once.Do(func() { close(ready) }) },
+		// 只在第一次 turn 就绪时通知；第二次不再触发
+		onTurnReady: func() { readyOnce.Do(func() { close(ready) }) },
 		sess: core.NewSession(core.LoopConfig{
 			Model: m, Tools: &noopRunner{}, MaxTurns: 5,
 		}),
 	}
+	live.mode = "default"
 
 	go func() {
 		<-ready
-		live.CancelTurn()
+		if live.CancelTurn() {
+			close(cancelled)
+		}
 	}()
+
 	res1 := live.Run(context.Background(), "第一次")
+	select {
+	case <-cancelled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("取消信号未送达")
+	}
 	if res1.Reason != "canceled" {
 		t.Fatalf("第一次应被取消，实得 %s", res1.Reason)
 	}

@@ -59,6 +59,9 @@ func run(args []string) int {
 			dumpCfg = true
 		case a == "--yolo":
 			yoloArg = true
+		case a == "--plan":
+			// 与 --yolo 对称的便捷别名，等价于 --mode plan
+			modeArg = "plan"
 		case a == "--verbose":
 			verbose = true
 		case a == "--doctor":
@@ -733,6 +736,8 @@ func printHelp() {
   happy                 进入交互模式
   happy "任务"          单次任务后退出
   happy --mode <m>      指定模式: plan | default | yolo | goal
+  happy --plan          等价于 --mode plan（只读）
+  happy --yolo          跳过权限确认（越界写与危险命令仍拦截）
   happy --root <path>   指定工作区根
   happy --dump-config   打印合并后的配置
   happy --help          本帮助

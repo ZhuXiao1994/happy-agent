@@ -61,7 +61,8 @@ type UsageInfo struct {
 
 // TurnResult 描述一轮结束的原因。
 type TurnResult struct {
-	Reason   string // "completed" | "max-turns" | "no-progress" | "canceled" | "error"
+	Reason string // "completed" | "max-turns" | "no-progress" | "canceled" |
+	// "error" | "aborted" | "budget-exceeded" | "blocked"（docs/02 §4）
 	Final    string
 	Err      error
 	TurnsRun int
