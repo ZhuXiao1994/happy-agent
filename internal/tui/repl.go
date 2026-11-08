@@ -141,6 +141,12 @@ func (r *REPL) EventSink() func(core.Event) {
 					}
 					fmt.Fprintln(r.out, style.FG(style.Warn, "\n[成本预算已用完，停止]"+final))
 				case "error":
+					// 先展示已经收到的部分内容（如流中断前的回答），再报错，
+					// 否则用户会以为模型什么都没说。
+					if e.Finished.Final != "" {
+						fmt.Fprintf(r.out, "\n%s\n", style.FG(style.Warn,
+							"[回答不完整，以下是已收到的部分]"))
+					}
 					fmt.Fprintf(r.out, "\n%s\n", style.FG(style.Error, fmt.Sprintf("[错误: %v]", e.Finished.Err)))
 				}
 			}

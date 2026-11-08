@@ -701,7 +701,10 @@ func renderEvent(w *bufio.Writer, e core.Event) {
 		fmt.Fprintln(w)
 	case core.EvTurnFinished:
 		if e.Finished != nil && e.Finished.Reason != "completed" {
-			fmt.Fprintf(w, "\n[%s]\n", reasonText(e.Finished))
+			// reasonText 可能返回空串（例如 error 已由 EvError 打印过）
+			if msg := reasonText(e.Finished); msg != "" {
+				fmt.Fprintf(w, "\n[%s]\n", msg)
+			}
 		}
 	case core.EvPojiaInjected:
 		preview := ""
@@ -766,7 +769,11 @@ func reasonText(r *core.TurnResult) string {
 	case "budget-exceeded":
 		return "成本预算已用完，停止"
 	case "error":
-		return fmt.Sprintf("错误: %v", r.Err)
+		// 错误本身已由 EvError 打印过，这里只补充"内容不完整"的说明，避免重复。
+		if r.Final != "" {
+			return fmt.Sprintf("上面是已收到的部分回答（%d 字符），不完整", len([]rune(r.Final)))
+		}
+		return "" // 不重复打印错误
 	default:
 		return r.Reason
 	}

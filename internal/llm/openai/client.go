@@ -239,6 +239,7 @@ func parseSSE(ctx context.Context, r io.Reader, ch chan<- llm.Delta) {
 	sc := bufio.NewScanner(r)
 	sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
 	dirtyLines := 0
+	sawFinish := false
 	for sc.Scan() {
 		line := sc.Text()
 		if !strings.HasPrefix(line, "data:") {
@@ -276,6 +277,7 @@ func parseSSE(ctx context.Context, r io.Reader, ch chan<- llm.Delta) {
 				}}
 			}
 			if choice.FinishReason != "" {
+				sawFinish = true
 				ch <- llm.Delta{StopReason: mapFinish(choice.FinishReason)}
 			}
 		}
@@ -294,7 +296,14 @@ func parseSSE(ctx context.Context, r io.Reader, ch chan<- llm.Delta) {
 		return
 	}
 	warnDirty(ch, dirtyLines)
-
+	// 流自然结束但没有 finish_reason：连接在中途断了。
+	//
+	// 真实缺陷：此前这里静默返回，上层把半截模型输出当成"正常完成"，
+	// 用户看到的是被截断的答案却毫无提示。正常结束一定有 finish_reason
+	//（stop / length / tool_calls / content_filter），没有就是中断。
+	if !sawFinish {
+		ch <- llm.Delta{Err: fmt.Errorf("sse: 流在中途结束（未收到 finish_reason），响应可能不完整")}
+	}
 }
 
 // warnDirty 在流结束（含 [DONE]）时告警脏行数量，避免静默丢失 finish_reason。

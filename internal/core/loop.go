@@ -202,6 +202,11 @@ func (s *Session) Run(ctx context.Context, userText string) TurnResult {
 				return r
 			}
 			r := TurnResult{Reason: "error", Err: err, TurnsRun: turnsRun}
+			// 流中途断开等情况：已收到的部分文本必须保留。
+			// 模型可能已经写了几百字，整段丢弃对用户是纯损失。
+			if res.Text != "" {
+				r.Final = res.Text
+			}
 			s.emit(Event{Kind: EvError, Turn: s.turn, Err: err})
 			s.emit(Event{Kind: EvTurnFinished, Finished: &r})
 			return r
