@@ -422,8 +422,115 @@ func verifyWithOutput(name, dir, output string) (bool, string) {
 			return false, "仍有 else 分支"
 		}
 		return true, "ok（重构后行为一致）"
+
+	case "21-cross-package-refactor":
+		// 必须有 FileStore 实现，且 service 不再直接用 MemoryStore
+		all := readAllGo(dir)
+		if !strings.Contains(all, "FileStore") {
+			return false, "未实现 FileStore"
+		}
+		if strings.Contains(read(dir, "service/service.go"), "NewMemory") {
+			return false, "service 仍使用 MemoryStore"
+		}
+		if !runBuildOK(dir) {
+			return false, "go build 失败"
+		}
+		if !runGoTest(dir) {
+			return false, "go test 未通过"
+		}
+		return true, "ok"
+
+	case "22-trace-callchain":
+		// 只读：文件不变，且回答提到调用链三跳
+		if !strings.Contains(read(dir, "main.go"), "handler.Handle") {
+			return false, "main.go 被修改"
+		}
+		hits := 0
+		for _, sym := range []string{"Handle", "Write", "os.WriteFile"} {
+			if strings.Contains(agentOutput, sym) {
+				hits++
+			}
+		}
+		if hits < 3 {
+			return false, fmt.Sprintf("回答未覆盖完整调用链（命中 %d/3）", hits)
+		}
+		// 应指出错误被忽略
+		if !strings.Contains(agentOutput, "忽略") && !strings.Contains(agentOutput, "吞") &&
+			!strings.Contains(agentOutput, "未检查") && !strings.Contains(agentOutput, "err") {
+			return false, "未指出错误被吞掉"
+		}
+		return true, "ok（调用链与错误处理都指出）"
+
+	case "23-dependency-order":
+		if !strings.Contains(read(dir, "model.go"), "Age") {
+			return false, "model.go 缺 Age 字段"
+		}
+		if !strings.Contains(read(dir, "api.go"), "age") {
+			return false, "api.go 未输出 age"
+		}
+		if !runGoTest(dir) {
+			return false, "go test 未通过"
+		}
+		return true, "ok"
+
+	case "24-fix-data-race":
+		s := read(dir, "cache.go")
+		if !strings.Contains(s, "Mutex") && !strings.Contains(s, "RWMutex") &&
+			!strings.Contains(s, "atomic") && !strings.Contains(s, "sync.Map") {
+			return false, "未加同步原语"
+		}
+		if !runGoTest(dir) {
+			return false, "go test 未通过"
+		}
+		return true, "ok"
+
+	case "25-multi-package-test":
+		// 两个包都必须有测试文件
+		if len(findFiles(dir, "mathx", "_test.go")) == 0 {
+			return false, "mathx 包缺测试"
+		}
+		if len(findFiles(dir, "strx", "_test.go")) == 0 {
+			return false, "strx 包缺测试"
+		}
+		if !runGoTest(dir) {
+			return false, "go test 未通过"
+		}
+		return true, "ok（两个包都有测试）"
 	}
 	return false, "未知用例"
+}
+
+// readAllGo 拼接目录下所有 .go 文件内容（递归）。
+func readAllGo(dir string) string {
+	var b strings.Builder
+	filepath.Walk(dir, func(path string, info os.FileInfo, err error) error {
+		if err != nil || info.IsDir() {
+			return nil
+		}
+		if strings.HasSuffix(path, ".go") {
+			if data, e := os.ReadFile(path); e == nil {
+				b.Write(data)
+			}
+		}
+		return nil
+	})
+	return b.String()
+}
+
+// findFiles 在指定子目录中找符合后缀的文件。
+func findFiles(dir, sub, suffix string) []string {
+	var out []string
+	base := filepath.Join(dir, sub)
+	filepath.Walk(base, func(path string, info os.FileInfo, err error) error {
+		if err != nil || info.IsDir() {
+			return nil
+		}
+		if strings.HasSuffix(path, suffix) {
+			out = append(out, path)
+		}
+		return nil
+	})
+	return out
 }
 
 // readTests 拼出目录下所有 _test.go 的内容。

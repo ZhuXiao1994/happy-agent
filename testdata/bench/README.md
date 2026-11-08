@@ -2,7 +2,7 @@
 
 真实场景验收任务，用于度量 agent 的**首次成功率**（docs/10 §4）。
 
-## 用例（20 个）
+## 用例（25 个）
 
 | 用例 | 类型 | 验证方式 |
 |---|---|---|
@@ -26,6 +26,11 @@
 | `18-respect-style` | 遵守项目约定 | 有 `Max` 且带 godoc（按 STYLE.md） |
 | `19-long-chain` | 多步骤任务 | 4 步全部完成且测试通过 |
 | `20-preserve-behavior` | 行为保持重构 | 无 `else` 且测试仍绿 |
+| `21-cross-package-refactor` | **跨包重构** | 实现 `FileStore`，service 不再用 `MemoryStore`，build+test 通过 |
+| `22-trace-callchain` | **调用链追踪**（只读） | 未修改，且回答覆盖 `Handle`→`Write`→`os.WriteFile` 并指出错误被吞 |
+| `23-dependency-order` | **三文件联动修改** | `model.go` 有 `Age`、`api.go` 输出 age、往返测试通过 |
+| `24-fix-data-race` | **并发 map 竞争** | 加同步原语且测试通过 |
+| `25-multi-package-test` | **多包补测试** | mathx 与 strx 都有测试文件且全绿 |
 
 ## 用法
 
@@ -48,11 +53,12 @@ go run ./tools/benchrun -all -verify-only
 
 | 日期 | 模式 | 通过率 | 假阳性 | 总耗时 |
 |---|---|---|---|---|
-| 2026-11-09 | yolo | **20/20** | **0/20** | ~543s |
+| 2026-11-09 | yolo | **25/25** | **0/25** | 788s |
+| 2026-11-09 | yolo | 20/20 | 0/20 | ~543s（20 用例版） |
 | 2026-11-09 | plan | 0/2 抽查（预期：只读无法写） | — | — |
 | 2026-11-09 | default | 0/1 抽查（预期：无 approver 拒绝写） | — | — |
 
-单任务耗时 8–53 秒，中位数约 27 秒。
+单任务 8–73 秒，平均 31.5 秒。最慢的是跨包重构（73s），最快的是只读调用链追踪（8s）。
 
 ## 两条验证纪律
 

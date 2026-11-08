@@ -23,7 +23,7 @@ func main() {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		panic(err)
 	}
-	for _, c := range cases() {
+	for _, c := range append(cases(), extraCases()...) {
 		target := filepath.Join(dir, c.Name)
 		os.RemoveAll(target)
 		if err := os.MkdirAll(target, 0o755); err != nil {
