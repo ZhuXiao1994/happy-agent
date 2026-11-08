@@ -73,30 +73,33 @@ func (c *Compactor) MicroCompact(msgs []Message, targetTokens int) ([]Message, b
 	}
 
 	// 策略 2：折叠旧的 Bash 输出
+	// 维护增量 token 计数，避免每轮调用 tokensOf（否则是 O(n²)）。
+	curTokens := tokensOf(out)
 	for i := 0; i < keepFrom; i++ {
-		if tokensOf(out) <= targetTokens {
+		if curTokens <= targetTokens {
 			break
 		}
 		m := &out[i]
 		if m.Role == RoleTool && m.ToolResult != nil && !m.ToolResult.IsError && !m.Meta.Synthetic {
 			lines := strings.Split(m.ToolResult.Content, "\n")
 			if len(lines) > 30 {
+				before := estimateMessage(*m, 1.0)
 				m.ToolResult.Content = strings.Join(lines[:5], "\n") + "\n...\n" + strings.Join(lines[len(lines)-10:], "\n")
 				m.Meta.Synthetic = true
+				curTokens += estimateMessage(*m, 1.0) - before
 				changed = true
 			}
 		}
 	}
 
 	// 策略 3：仍超预算则丢弃最旧的消息（保底，防止无 tool 结果时压缩失效）
-	if tokensOf(out) > targetTokens && keepFrom > 0 {
-		trimmed := tokensOf(out[:keepFrom])
-		for i := 0; i < keepFrom && tokensOf(out) > targetTokens; i++ {
+	if curTokens > targetTokens && keepFrom > 0 {
+		for i := 0; i < keepFrom && curTokens > targetTokens; i++ {
 			// 不删 user 消息，避免丢失任务意图；优先删较早的 assistant 与 tool
 			if out[i].Role == RoleUser {
 				continue
 			}
-			trimmed -= estimateMessage(out[i], 1.0)
+			before := estimateMessage(out[i], 1.0)
 			out[i].Text = ""
 			if out[i].ToolResult != nil {
 				out[i].ToolResult.Content = "[已省略]"
@@ -104,9 +107,9 @@ func (c *Compactor) MicroCompact(msgs []Message, targetTokens int) ([]Message, b
 			}
 			out[i].Meta.Synthetic = true
 			out[i].Meta.Dropped = true
+			curTokens += estimateMessage(out[i], 1.0) - before
 			changed = true
 		}
-		_ = trimmed
 	}
 
 	// 移除被标记为丢弃且已空的消息

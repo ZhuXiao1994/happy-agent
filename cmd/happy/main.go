@@ -381,9 +381,10 @@ func run(args []string) int {
 		undo: undo, store: store,
 	}
 
-	// 记录型 session 工厂：每次 Run 前重建，以便模式切换生效
-	var makeSess func(mode string, sink func(core.Event)) *core.Session
-	makeSess = func(mode string, sink func(core.Event)) *core.Session {
+	// session 工厂：模式切换时重建，但必须**继承当前对话历史**，
+	// 否则切换模式会丢失上下文（真实 bug：切 /mode plan 后模型忘记之前说过的话）。
+	var makeSess func(mode string, sink func(core.Event), carry []core.Message) *core.Session
+	makeSess = func(mode string, sink func(core.Event), carry []core.Message) *core.Session {
 		s := core.NewSession(core.LoopConfig{
 			Model:         model,
 			Tools:         runner,
@@ -396,15 +397,29 @@ func run(args []string) int {
 			PlanMode:      mode == "plan",
 			OnEvent:       sink,
 		})
-		restoreHistory(s, restored)
+		// carry 为空时回落到启动时恢复的历史（--last 场景）
+		if len(carry) > 0 {
+			for _, m := range carry {
+				s.History().Append(m)
+			}
+		} else {
+			restoreHistory(s, restored)
+		}
 		return s
 	}
 
 	repl := tui.New(live, "")
 	sink := repl.EventSink()
-	sess := makeSess(cfg.Mode, sink)
+	sess := makeSess(cfg.Mode, sink, nil)
 	live.sess = sess
-	live.rebuild = func(mode string) *core.Session { return makeSess(mode, sink) }
+	// 切换模式时把当前历史带过去
+	live.rebuild = func(mode string) *core.Session {
+		var carry []core.Message
+		if live.sess != nil {
+			carry = live.sess.History().Snapshot()
+		}
+		return makeSess(mode, sink, carry)
+	}
 	// goal 模式：判据变化时重建 session 的 system prompt（docs/14 §4.2）
 	live.onGoalSet = func(obj string) {
 		if obj == "" {
@@ -424,7 +439,9 @@ func run(args []string) int {
 		live.mu.Unlock()
 	}
 	live.loader = func(recs []session.Record) *core.Session {
-		s := makeSess(live.Mode(), sink)
+		// /resume：用磁盘记录恢复，不继承当前历史
+		s := makeSess(live.Mode(), sink, nil)
+		s.History().Reset()
 		restoreHistory(s, recs)
 		return s
 	}

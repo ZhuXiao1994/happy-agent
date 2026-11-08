@@ -84,17 +84,30 @@ func estimateMessage(m Message, ratio float64) int {
 	return n
 }
 
+// estimateText 估算文本 token 数：英文 ~4 字符/token，CJK 按 1.5 倍计。
+// 快速路径：纯 ASCII 时直接用字节长度，免逐 rune 遍历（热路径，每轮都会调）。
 func estimateText(s string) int {
 	if s == "" {
 		return 0
 	}
-	ascii, runes := 0, 0
-	for _, r := range s {
-		runes++
-		if r < 128 {
-			ascii++
+	ascii := true
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 0x80 {
+			ascii = false
+			break
 		}
 	}
-	nonASCII := runes - ascii
-	return ascii/4 + int(float64(nonASCII)*1.5)
+	if ascii {
+		return len(s) / 4
+	}
+	// 混合内容：逐 rune 统计
+	n := 0
+	for _, r := range s {
+		if r < 128 {
+			n += 1
+		} else {
+			n += 6 // 以 1/4 为单位累加：ASCII 1，CJK 6（=1.5*4）
+		}
+	}
+	return n / 4
 }
