@@ -17,3 +17,7 @@
 
 # 基准临时目录
 /.bench-tmp/
+
+# 基准 fixture 里的构建缓存
+/testdata/bench/**/.gocache/
+/testdata/bench/**/.gotmp/

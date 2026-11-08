@@ -184,6 +184,43 @@
 首轮 8/8 全过时我判断「基准太简单」，于是补了 `09-refactor-interface` 和 `10-debug-logic`（并发 bug），
 后者立即暴露了上面的 #1。**100% 通过率本身就是需要怀疑的信号。**
 
+## 里程碑 8 · 基准扩展到 20 个用例 + 假阳性检测 —— 已达成
+
+### 基线
+
+| 模式 | 通过率 | 假阳性 | 总耗时 |
+|---|---|---|---|
+| `yolo` | **20/20** | **0/20** | ~543s |
+| `plan` / `default` | 抽查全失败（预期） | — | — |
+
+单任务耗时 8–53 秒，中位数约 27 秒。
+
+### 新增 10 个用例
+
+`11-large-refactor`（错误包装）、`12-unknown-codebase`（陌生代码理解）、
+`13-failing-build`（修编译错误）、`14-add-test`（写测试）、`15-remove-dead-code`（删死代码）、
+`16-fix-nil-deref`（修 nil panic）、`17-multiple-bugs`（3 个 bug）、`18-respect-style`（遵守项目约定）、
+`19-long-chain`（4 步任务）、`20-preserve-behavior`（行为保持重构）。
+
+### 本轮引入的关键机制：假阳性检测
+
+`benchrun -verify-only`：**不跑 agent，直接对原始 fixture 跑 verify，期望全部 FAIL。**
+
+第一次跑出 **2/20 PASS** —— `05-understand` 和 `12-unknown-codebase` 两个只读用例，
+verify 只检查「文件未被修改」，而 fixture 本来就没被改过，所以不做任何事也会通过。
+
+修复：只读用例必须同时检查**回答内容**是否覆盖关键信息（命中 ≥3 个符号 / 覆盖三问）。
+修复后 `-verify-only` → **0/20**，证明所有用例都真的需要 agent 工作才能通过。
+
+> 这是比"通过率 100%"更有意义的指标。没有假阳性检测，20/20 可能只是 verify 太宽松。
+
+### 本轮修复的 4 个 fixture 缺陷
+
+1. **`13-failing-build` 能编译**：`Missing()` 已定义在 `c.go`，任务不成立。改为真正缺失。
+2. **`11` 和 `15` package 冲突**：同目录混用 `package bench` 和 `package main`，build 直接失败（`found packages bench and main`）。库代码移到 `pkg/` 子目录。
+3. **`05`/`12` verify 太宽松**：见上。
+4. **`benchrun` 的 Verify 分散**：gen.go 里的 Verify 闭包引用了 benchrun 的 helper 但从不被调用，导致编译失败。统一移到 benchrun。
+
 ## 已知缺口（后续里程碑）
 
 - ~~会话持久化与 `--last`~~（第 4 周已完成）

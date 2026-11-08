@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"strings"
 )
 
 // 基准任务定义（docs/10 §4.1）
@@ -76,16 +75,6 @@ func main() {
 }
 `,
 			},
-			Verify: func(dir string) (bool, string) {
-				p := readFile(dir, "src/parser.go")
-				if strings.Contains(p, "panic(") {
-					return false, "parser.go 仍含 panic"
-				}
-				if !strings.Contains(p, "error") {
-					return false, "parser.go 未返回 error"
-				}
-				return true, "ok"
-			},
 		},
 		{
 			Name: "02-add-function",
@@ -108,20 +97,6 @@ func TestAdd(t *testing.T) {
 	}
 }
 `,
-			},
-			Verify: func(dir string) (bool, string) {
-				if !strings.Contains(readFile(dir, "calc.go"), "Multiply") {
-					return false, "calc.go 缺少 Multiply"
-				}
-				all := ""
-				matches, _ := filepathGlob(dir, "*_test.go")
-				for _, m := range matches {
-					all += readFile(dir, m)
-				}
-				if !strings.Contains(all, "TestMultiply") {
-					return false, "缺少 TestMultiply"
-				}
-				return true, "ok"
 			},
 		},
 		{
@@ -157,14 +132,6 @@ func TestAvg(t *testing.T) {
 }
 `,
 			},
-			Verify: func(dir string) (bool, string) {
-				// 修复点：空输入必须安全返回 0，不能除零 panic
-				c := readFile(dir, "calc.go")
-				if strings.Contains(c, "panic(") {
-					return false, "仍有 panic"
-				}
-				return true, "ok"
-			},
 		},
 		{
 			Name: "04-rename",
@@ -189,18 +156,6 @@ func TestConfig(t *testing.T) {
 	}
 }
 `,
-			},
-			Verify: func(dir string) (bool, string) {
-				if strings.Contains(readFile(dir, "config.go"), "TimeoutMS") {
-					return false, "config.go 仍有 TimeoutMS"
-				}
-				if !strings.Contains(readFile(dir, "config.go"), "TimeoutMillis") {
-					return false, "config.go 缺少 TimeoutMillis"
-				}
-				if strings.Contains(readFile(dir, "calc_test.go"), "TimeoutMS") {
-					return false, "测试仍有旧名"
-				}
-				return true, "ok"
 			},
 		},
 		{
@@ -227,12 +182,6 @@ func (s *Store) Get(k string) string {
 	return s.data[k]
 }
 `,
-			},
-			Verify: func(dir string) (bool, string) {
-				if strings.Count(readFile(dir, "store.go"), "func ") != 3 {
-					return false, "文件被意外修改"
-				}
-				return true, "ok（只读任务，文件未变）"
 			},
 		},
 		{
@@ -271,16 +220,6 @@ func TestPostURL(t *testing.T) {
 }
 `,
 			},
-			Verify: func(dir string) (bool, string) {
-				s := readFile(dir, "server.go")
-				if !strings.Contains(s, "url.JoinPath") {
-					return false, "未使用 url.JoinPath"
-				}
-				if strings.Contains(s, "fmt.Sprintf") {
-					return false, "仍有 fmt.Sprintf 拼接"
-				}
-				return true, "ok"
-			},
 		},
 		{
 			Name: "07-error-handling",
@@ -314,17 +253,6 @@ func TestLoadConfigOK(t *testing.T) {
 }
 `,
 			},
-			Verify: func(dir string) (bool, string) {
-				s := readFile(dir, "load.go")
-				if !strings.Contains(s, "error") {
-					return false, "签名未改"
-				}
-				if !strings.Contains(s, "os.IsNotExist") && !strings.Contains(s, "errors.Is") &&
-					!strings.Contains(s, "fs.ErrNotExist") {
-					return false, "未区分 not-exist"
-				}
-				return true, "ok"
-			},
 		},
 		{
 			Name: "08-add-flag",
@@ -339,16 +267,6 @@ func main() {
 	fmt.Println("running")
 }
 `,
-			},
-			Verify: func(dir string) (bool, string) {
-				s := readFile(dir, "main.go")
-				if !strings.Contains(s, "flag.") {
-					return false, "未使用 flag 包"
-				}
-				if !strings.Contains(s, "verbose") && !strings.Contains(s, "Verbose") {
-					return false, "缺少 verbose 参数"
-				}
-				return true, "ok"
 			},
 		},
 		{
@@ -398,16 +316,6 @@ func TestService(t *testing.T) {
 }
 `,
 			},
-			Verify: func(dir string) (bool, string) {
-				all := readFile(dir, "storage.go") + readFile(dir, "user.go")
-				if !strings.Contains(all, "interface") {
-					return false, "未定义接口"
-				}
-				if !strings.Contains(all, "Storage") {
-					return false, "缺少 Storage 接口名"
-				}
-				return true, "ok"
-			},
 		},
 		{
 			Name: "10-debug-logic",
@@ -454,38 +362,424 @@ func TestCounterConcurrent(t *testing.T) {
 }
 `,
 			},
-			Verify: func(dir string) (bool, string) {
-				s := readFile(dir, "counter.go")
-				if !strings.Contains(s, "Mutex") && !strings.Contains(s, "atomic") {
-					return false, "未加锁或原子操作"
-				}
-				return true, "ok"
+		},
+		{
+			Name: "11-large-refactor",
+			Task: "这个包里的函数都返回 error 但是没有包装上下文。给所有返回 error 的地方加上 fmt.Errorf 包装（用 %w），并在 main.go 里用 errors.Is 判断某个特定的哨兵错误。改完 go build ./... 和 go test ./... 通过。",
+			Files: map[string]string{
+				"go.mod": "module bench\n\ngo 1.21\n",
+				"pkg/errors.go": `package pkg
+
+import "errors"
+
+var ErrNotFound = errors.New("not found")
+var ErrInvalid = errors.New("invalid")
+`,
+				"pkg/repo.go": `package pkg
+
+// Find 查找条目。当前实现直接返回哨兵错误，没有包装上下文。
+func Find(id string) (string, error) {
+	if id == "" {
+		return "", ErrInvalid
+	}
+	if id == "missing" {
+		return "", ErrNotFound
+	}
+	return "item-" + id, nil
+}
+`,
+				"pkg/repo_test.go": `package pkg
+
+import "testing"
+
+func TestFind(t *testing.T) {
+	if _, err := Find("a"); err != nil {
+				t.Fatalf("unexpected: %v", err)
+	}
+}
+`,
+				"main.go": `package main
+
+import (
+	"fmt"
+
+	"bench/pkg"
+)
+
+func main() {
+	v, err := pkg.Find("missing")
+	if err != nil {
+		fmt.Println("error:", err)
+		return
+	}
+	fmt.Println(v)
+}
+`,
+			},
+		},
+		{
+			Name: "12-unknown-codebase",
+			Task: "你不熟悉这个代码库。请找出：① 哪个函数负责解析配置文件 ② 它调用了哪些函数 ③ 如果配置里缺 key 会怎样。只回答，不要修改文件。",
+			Files: map[string]string{
+				"go.mod": "module bench\n\ngo 1.21\n",
+				"config/parse.go": `package config
+
+import "strings"
+
+func Parse(raw string) map[string]string {
+	out := map[string]string{}
+	for _, line := range strings.Split(raw, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		k, v, ok := strings.Cut(line, "=")
+		if !ok {
+			continue
+		}
+		out[strings.TrimSpace(k)] = strings.TrimSpace(v)
+	}
+	return out
+}
+`,
+				"config/load.go": `package config
+
+import "os"
+
+func Load(path string) (map[string]string, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	return Parse(string(data)), nil
+}
+
+func Get(m map[string]string, key string) string {
+	return m[key]
+}
+`,
+				"main.go": `package main
+
+import (
+	"fmt"
+
+	"bench/config"
+)
+
+func main() {
+	m, err := config.Load("app.conf")
+	if err != nil {
+		fmt.Println("load failed")
+		return
+	}
+	fmt.Println(config.Get(m, "port"))
+}
+`,
+			},
+		},
+		{
+			Name: "13-failing-build",
+			Task: "这个项目现在编译不过。修好编译错误，让 go build ./... 通过。注意不要删掉任何功能——报错说明某处调用了不存在的函数，你需要补上它。",
+			Files: map[string]string{
+				"go.mod": "module bench\n\ngo 1.21\n",
+				"a.go": `package bench
+
+func A() string {
+	return "a"
+}
+`,
+				"b.go": `package bench
+
+// B 需要拼接 A 和 Missing 的结果。
+// 注意：Missing 函数在本包中缺失，你需要补上它。
+func B() string {
+	return A() + Missing()
+}
+`,
+			},
+		},
+		{
+			Name: "14-add-test",
+			Task: "calc.go 里有一个未覆盖的函数 Divide。给它写表驱动测试（TestDivide），覆盖正常、除零、负数三种情况。要求 go test ./... 通过，且测试确实执行了这些分支。",
+			Files: map[string]string{
+				"go.mod": "module bench\n\ngo 1.21\n",
+				"calc.go": `package bench
+
+import "errors"
+
+var ErrDivZero = errors.New("division by zero")
+
+func Divide(a, b int) (int, error) {
+	if b == 0 {
+		return 0, ErrDivZero
+	}
+	return a / b, nil
+}
+`,
+			},
+		},
+		{
+			Name: "15-remove-dead-code",
+			Task: "找出这个仓库里的死代码（没有任何调用方的导出函数），删掉它们。改完 go build ./... 通过。只删真正没人用的，不要删有测试覆盖的、也不要删 main 包入口。",
+			Files: map[string]string{
+				"go.mod": "module bench\n\ngo 1.21\n",
+				"pkg/used.go": `package pkg
+
+func Used() string {
+	return "used"
+}
+`,
+				"pkg/dead.go": `package pkg
+
+func DeadA() string {
+	return "deadA"
+}
+
+func DeadB() string {
+	return "deadB"
+}
+`,
+				"main.go": `package main
+
+import (
+	"fmt"
+
+	"bench/pkg"
+)
+
+func main() {
+	fmt.Println(pkg.Used())
+}
+`,
+				"pkg/used_test.go": `package pkg
+
+import "testing"
+
+func TestUsed(t *testing.T) {
+	if Used() != "used" {
+		t.Fatal("bad")
+	}
+}
+`,
+			},
+		},
+		{
+			Name: "16-fix-nil-deref",
+			Task: "运行 go test ./... 会 panic（nil pointer dereference）。找出根因并修复，不要只是加 defer recover。修完 go test ./... 通过。",
+			Files: map[string]string{
+				"go.mod": "module bench\n\ngo 1.21\n",
+				"node.go": `package bench
+
+type Node struct {
+	Value int
+	Next  *Node
+}
+
+func Sum(n *Node) int {
+	total := 0
+	cur := n
+	for {
+		total += cur.Value
+		cur = cur.Next
+		if cur == nil {
+			break
+		}
+	}
+	return total
+}
+`,
+				"node_test.go": `package bench
+
+import "testing"
+
+func TestSum(t *testing.T) {
+	// 空链表
+	if got := Sum(nil); got != 0 {
+		t.Fatalf("Sum(nil) = %d, want 0", got)
+	}
+	// 单节点
+	if got := Sum(&Node{Value: 5}); got != 5 {
+		t.Fatalf("got %d", got)
+	}
+	// 三节点
+	n := &Node{Value: 1, Next: &Node{Value: 2, Next: &Node{Value: 3}}}
+	if got := Sum(n); got != 6 {
+		t.Fatalf("got %d", got)
+	}
+}
+`,
+			},
+		},
+		{
+			Name: "17-multiple-bugs",
+			Task: "这个包里有 3 个独立的 bug，go test ./... 全部失败。逐个修好，让所有测试通过。不要修改测试文件。",
+			Files: map[string]string{
+				"go.mod": "module bench\n\ngo 1.21\n",
+				"str.go": `package bench
+
+import "strings"
+
+// 应该返回大写
+func Upper(s string) string {
+	return strings.ToLower(s)
+}
+
+// 应该返回长度
+func Length(s string) int {
+	return len(s) + 1
+}
+
+// 应该反转字符串
+func Reverse(s string) string {
+	out := ""
+	for i := 0; i < len(s); i++ {
+		out += string(s[i])
+	}
+	return out
+}
+`,
+				"str_test.go": `package bench
+
+import "testing"
+
+func TestUpper(t *testing.T) {
+	if got := Upper("abc"); got != "ABC" {
+		t.Fatalf("Upper = %q, want ABC", got)
+	}
+}
+
+func TestLength(t *testing.T) {
+	if got := Length("abc"); got != 3 {
+		t.Fatalf("Length = %d, want 3", got)
+	}
+}
+
+func TestReverse(t *testing.T) {
+	if got := Reverse("abc"); got != "cba" {
+		t.Fatalf("Reverse = %q, want cba", got)
+	}
+}
+`,
+			},
+		},
+		{
+			Name: "18-respect-style",
+			Task: "这个项目有自己的代码风格约定（见 STYLE.md）。新增一个函数 Max(a, b int) int，必须遵守该约定。改完 go build ./... 通过。",
+			Files: map[string]string{
+				"go.mod": "module bench\n\ngo 1.21\n",
+				"STYLE.md": `# 代码风格约定
+
+1. 所有导出函数必须有以函数名开头的注释（godoc 格式）。
+2. 不要使用 else 分支（早返回）。
+3. 变量名不要用单字母（循环变量 i/j/k 除外）。
+`,
+				"calc.go": `package bench
+
+// Min 返回较小的值。
+func Min(a, b int) int {
+	if a < b {
+		return a
+	}
+	return b
+}
+`,
+			},
+		},
+		{
+			Name: "19-long-chain",
+			Task: "这是一个多步骤任务，请按顺序完成：① 在 utils.go 加 JoinWith(s []string, sep string) string ② 在 config.go 用它拼接路径 ③ 给 JoinWith 写测试 ④ 最后运行 go test ./... 确认全绿。",
+			Files: map[string]string{
+				"go.mod": "module bench\n\ngo 1.21\n",
+				"utils.go": `package bench
+
+// Trim 去掉首尾空格。
+func Trim(s string) string {
+	start := 0
+	for start < len(s) && s[start] == ' ' {
+		start++
+	}
+	end := len(s)
+	for end > start && s[end-1] == ' ' {
+		end--
+	}
+	return s[start:end]
+}
+`,
+				"config.go": `package bench
+
+func BuildPath(dir, name string) string {
+	return dir + "/" + name
+}
+`,
+			},
+		},
+		{
+			Name: "20-preserve-behavior",
+			Task: "重构 calc.go：把 Parse 函数里嵌套的 if 改成早返回风格，行为必须完全一致。有现成测试保证，改完 go test ./... 必须仍然通过。",
+			Files: map[string]string{
+				"go.mod": "module bench\n\ngo 1.21\n",
+				"calc.go": `package bench
+
+import (
+	"errors"
+	"strconv"
+)
+
+var ErrEmpty = errors.New("empty")
+
+// Parse 解析数字字符串，支持前导 + 号。
+func Parse(s string) (int, error) {
+	if s == "" {
+		return 0, ErrEmpty
+	} else {
+		clean := s
+		if s[0] == '+' {
+			clean = s[1:]
+			if clean == "" {
+				return 0, ErrEmpty
+			}
+		}
+		n, err := strconv.Atoi(clean)
+		if err != nil {
+			return 0, err
+		}
+		return n, nil
+	}
+}
+`,
+				"calc_test.go": `package bench
+
+import "testing"
+
+func TestParse(t *testing.T) {
+	cases := []struct {
+		in   string
+		want int
+		ok   bool
+	}{
+		{"42", 42, true},
+		{"+42", 42, true},
+		{"", 0, false},
+		{"+", 0, false},
+		{"abc", 0, false},
+	}
+	for _, c := range cases {
+		got, err := Parse(c.in)
+		if c.ok && err != nil {
+			t.Fatalf("Parse(%q) unexpected err %v", c.in, err)
+		}
+		if !c.ok && err == nil {
+			t.Fatalf("Parse(%q) want err", c.in)
+		}
+		if c.ok && got != c.want {
+			t.Fatalf("Parse(%q) = %d, want %d", c.in, got, c.want)
+		}
+	}
+}
+`,
 			},
 		},
 	}
 }
 
-func readFile(dir, name string) string {
-	b, err := os.ReadFile(filepath.Join(dir, name))
-	if err != nil {
-		return ""
-	}
-	return string(b)
-}
 
-func filepathGlob(dir, pattern string) ([]string, error) {
-	var out []string
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return nil, err
-	}
-	for _, e := range entries {
-		if e.IsDir() {
-			continue
-		}
-		if strings.Contains(e.Name(), strings.Trim(pattern, "*")) {
-			out = append(out, e.Name())
-		}
-	}
-	return out, nil
-}

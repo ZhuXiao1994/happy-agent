@@ -33,6 +33,7 @@ func main() {
 	mode := flag.String("mode", "yolo", "运行模式")
 	verbose := flag.Bool("v", false, "打印完整输出")
 	outFile := flag.String("out", "", "结果写到 JSON 文件")
+	verifyOnly := flag.Bool("verify-only", false, "不跑 agent，直接校验原始 fixture（假阳性检测）")
 	flag.Parse()
 
 	root := "testdata/bench"
@@ -54,7 +55,15 @@ func main() {
 			fmt.Fprintln(os.Stderr, "请指定 -case 或 -all")
 			os.Exit(1)
 		}
-		r := runCase(*bin, root, e.Name(), *mode, *verbose)
+		var r result
+		if *verifyOnly {
+			start := time.Now()
+			pass, reason := verifyWithOutput(e.Name(), filepath.Join(root, e.Name()), "")
+			r = result{Name: e.Name(), Mode: "verify-only", Pass: pass, Reason: reason,
+				Duration: time.Since(start).Milliseconds()}
+		} else {
+			r = runCase(*bin, root, e.Name(), *mode, *verbose)
+		}
 		results = append(results, r)
 		status := "PASS"
 		if !r.Pass {
@@ -135,13 +144,17 @@ func runCase(bin, root, name, mode string, verbose bool) result {
 	}
 
 	// 校验：每个用例的 verify 逻辑内联在这里（避免动态加载）
-	pass, reason := verify(name, tmp)
+	pass, reason := verifyWithOutput(name, tmp, output)
 	r.Pass = pass
 	r.Reason = reason
 	return r
 }
 
-func verify(name, dir string) (bool, string) {
+var agentOutput string
+
+// verifyWithOutput 带 agent 输出做校验（只读任务需要检查回答内容）。
+func verifyWithOutput(name, dir, output string) (bool, string) {
+	agentOutput = output
 	switch name {
 	case "01-fix-panic":
 		p := read(dir, "src/parser.go")
@@ -194,11 +207,21 @@ func verify(name, dir string) (bool, string) {
 		return true, "ok"
 
 	case "05-understand":
-		// 只读任务：不应修改文件（原始文件有 3 个 func 定义）
+		// 只读任务：既要文件未改，也要 agent 确实读懂了内容。
+		// 只检查「文件未改」会假阳性——不执行 agent 也会 PASS。
 		if strings.Count(read(dir, "store.go"), "func ") != 3 {
 			return false, "文件被意外修改"
 		}
-		return true, "ok（只读，未修改）"
+		hits := 0
+		for _, sym := range []string{"Store", "NewStore", "Set", "Get", "map"} {
+			if strings.Contains(agentOutput, sym) {
+				hits++
+			}
+		}
+		if hits < 3 {
+			return false, fmt.Sprintf("回答未体现代码理解（命中 %d/5 个关键符号）", hits)
+		}
+		return true, "ok（只读，且回答正确）"
 
 	case "06-multi-file":
 		s := read(dir, "server.go")
@@ -254,8 +277,183 @@ func verify(name, dir string) (bool, string) {
 			return false, "go test 未通过"
 		}
 		return true, "ok（已加同步，测试通过；-race 需 gcc 未启用）"
+
+	case "11-large-refactor":
+		r := read(dir, "pkg/repo.go")
+		if !strings.Contains(r, "fmt.Errorf") || !strings.Contains(r, "%w") {
+			return false, "repo.go 未用 %w 包装"
+		}
+		m := read(dir, "main.go")
+		if !strings.Contains(m, "errors.Is") {
+			return false, "main.go 未用 errors.Is"
+		}
+		if !runBuildOK(dir) {
+			return false, "go build 失败"
+		}
+		return true, "ok"
+
+	case "12-unknown-codebase":
+		// 只读任务：既要未修改，也要回答覆盖三个问题
+		if !strings.Contains(read(dir, "config/parse.go"), "func Parse") {
+			return false, "parse.go 被修改"
+		}
+		if !strings.Contains(read(dir, "config/load.go"), "func Load") {
+			return false, "load.go 被修改"
+		}
+		must := 0
+		for _, sym := range []string{"Parse", "Load"} {
+			if strings.Contains(agentOutput, sym) {
+				must++
+			}
+		}
+		if must < 2 {
+			return false, fmt.Sprintf("回答未指出 Parse/Load（命中 %d/2）", must)
+		}
+		found := false
+		for _, kw := range []string{"空串", "空字符串", "缺失", "不存在", "nil", "empty", "缺 key", "缺键", "零值", "空值"} {
+			if strings.Contains(agentOutput, kw) {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return false, "回答未说明缺 key 时的行为"
+		}
+		return true, "ok（只读，且回答覆盖三问）"
+
+	case "13-failing-build":
+		// 必须补上 Missing 函数，且不能删掉 B 的功能
+		if !strings.Contains(read(dir, "b.go"), "Missing()") {
+			return false, "b.go 的调用被删除（应补实现而不是删功能）"
+		}
+		found := false
+		entries, _ := os.ReadDir(dir)
+		for _, e := range entries {
+			if strings.HasSuffix(e.Name(), ".go") && !strings.HasSuffix(e.Name(), "_test.go") {
+				if strings.Contains(read(dir, e.Name()), "func Missing()") {
+					found = true
+				}
+			}
+		}
+		if !found {
+			return false, "未补上 Missing 函数"
+		}
+		return runBuildOK(dir), "go build 结果"
+
+	case "14-add-test":
+		all := readTests(dir)
+		if !strings.Contains(all, "TestDivide") {
+			return false, "缺 TestDivide"
+		}
+		if !strings.Contains(all, "ErrDivZero") && !strings.Contains(all, "div zero") &&
+			!strings.Contains(all, "除零") && !strings.Contains(all, ", 0)") {
+			return false, "未覆盖除零分支"
+		}
+		if !runGoTest(dir) {
+			return false, "go test 未通过"
+		}
+		return true, "ok"
+
+	case "15-remove-dead-code":
+		if b, err := os.ReadFile(filepath.Join(dir, "pkg/dead.go")); err == nil {
+			if strings.Contains(string(b), "DeadA") || strings.Contains(string(b), "DeadB") {
+				return false, "死代码仍存在"
+			}
+		}
+		if !strings.Contains(read(dir, "pkg/used.go"), "Used") {
+			return false, "误删正常代码"
+		}
+		if !runBuildOK(dir) {
+			return false, "go build 失败"
+		}
+		return true, "ok"
+
+	case "16-fix-nil-deref":
+		s := read(dir, "node.go")
+		if strings.Contains(s, "recover()") {
+			return false, "用 recover 掩盖而非修根因"
+		}
+		if !runGoTest(dir) {
+			return false, "go test 未通过"
+		}
+		return true, "ok"
+
+	case "17-multiple-bugs":
+		if !runGoTest(dir) {
+			return false, "仍有测试失败"
+		}
+		return true, "ok（3 个 bug 全修）"
+
+	case "18-respect-style":
+		s := read(dir, "calc.go")
+		if !strings.Contains(s, "func Max(") {
+			return false, "缺 Max"
+		}
+		idx := strings.Index(s, "func Max(")
+		start := idx - 300
+		if start < 0 {
+			start = 0
+		}
+		if !strings.Contains(s[start:idx], "// Max") {
+			return false, "Max 缺 godoc 注释"
+		}
+		return true, "ok"
+
+	case "19-long-chain":
+		if !strings.Contains(read(dir, "utils.go"), "JoinWith") {
+			return false, "缺 JoinWith"
+		}
+		if !strings.Contains(read(dir, "config.go"), "JoinWith") {
+			return false, "config.go 未使用 JoinWith"
+		}
+		if !strings.Contains(readTests(dir), "TestJoinWith") {
+			return false, "缺 JoinWith 测试"
+		}
+		if !runGoTest(dir) {
+			return false, "go test 未通过"
+		}
+		return true, "ok（4 步全完成）"
+
+	case "20-preserve-behavior":
+		if !runGoTest(dir) {
+			return false, "行为改变导致测试失败"
+		}
+		if strings.Contains(read(dir, "calc.go"), "} else {") {
+			return false, "仍有 else 分支"
+		}
+		return true, "ok（重构后行为一致）"
 	}
 	return false, "未知用例"
+}
+
+// readTests 拼出目录下所有 _test.go 的内容。
+func readTests(dir string) string {
+	var b strings.Builder
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return ""
+	}
+	for _, e := range entries {
+		if strings.HasSuffix(e.Name(), "_test.go") {
+			b.WriteString(read(dir, e.Name()))
+		}
+	}
+	return b.String()
+}
+
+// runBuildOK 检查能否 go build。
+func runBuildOK(dir string) bool {
+	absDir, err := filepath.Abs(dir)
+	if err != nil {
+		return false
+	}
+	cmd := exec.Command("go", "build", "./...")
+	cmd.Dir = absDir
+	cmd.Env = append(os.Environ(),
+		"GOCACHE="+filepath.Join(absDir, ".gocache"),
+		"GOTMPDIR="+filepath.Join(absDir, ".gotmp"),
+	)
+	return cmd.Run() == nil
 }
 
 func runGoTest(dir string) bool {
