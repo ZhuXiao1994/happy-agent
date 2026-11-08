@@ -200,3 +200,71 @@ func TestGate_ApprovedWrite(t *testing.T) {
 		t.Fatalf("批准后应允许: %v", err)
 	}
 }
+
+// TestS20_BashCannotBypassBoundary 验证 Bash 不能绕过 workspace 边界。
+//
+// 真实漏洞（由 agent 自己发现）：Read 读 ../README.md 被拒，但
+// Bash 的 Get-Content ../README.md 却成功——边界只作用于文件工具。
+func TestS20_BashCannotBypassBoundary(t *testing.T) {
+	root := t.TempDir()
+	g, err := NewGuard(Policy{Root: root, Boundary: BoundaryWorkspace})
+	if err != nil {
+		t.Fatal(err)
+	}
+	gate := NewGate(g, allowAll{}, ModeYolo) // yolo 也必须拦住
+
+	cases := []string{
+		`Get-Content ../README.md`,
+		`cat ../secret.txt`,
+		`type ..\config.txt`,
+		`Get-Content /etc/passwd`,
+		`cat C:\Windows\win.ini`,
+		`echo hi > ../out.txt`,
+	}
+	for _, c := range cases {
+		if err := gate.CheckCommand(context.Background(), c); err == nil {
+			t.Errorf("越界命令未被拦截: %s", c)
+		}
+	}
+}
+
+// 工作区内的路径应放行。
+func TestBashAllowsInsidePath(t *testing.T) {
+	root := t.TempDir()
+	os.WriteFile(filepath.Join(root, "a.txt"), []byte("x"), 0o644)
+	g, _ := NewGuard(Policy{Root: root, Boundary: BoundaryWorkspace})
+	gate := NewGate(g, allowAll{}, ModeYolo)
+
+	for _, c := range []string{`Get-Content a.txt`, `cat a.txt`, `go test ./...`} {
+		if err := gate.CheckCommand(context.Background(), c); err != nil {
+			t.Errorf("工作区内命令不应被拦: %s => %v", c, err)
+		}
+	}
+}
+
+// global 边界下，越界读应放行。
+func TestBashGlobalAllowsOutsideRead(t *testing.T) {
+	root := t.TempDir()
+	g, _ := NewGuard(Policy{Root: root, Boundary: BoundaryGlobal})
+	gate := NewGate(g, allowAll{}, ModeYolo)
+	if err := gate.CheckCommand(context.Background(), `cat ../anywhere.txt`); err != nil {
+		t.Errorf("global 边界下越界读应放行: %v", err)
+	}
+}
+
+// ExtractPaths 的基本提取能力。
+func TestExtractPaths(t *testing.T) {
+	got := ExtractPaths(`cat a.txt && type ..\b.txt --flag /etc/passwd`)
+	found := map[string]bool{}
+	for _, p := range got {
+		found[p] = true
+	}
+	for _, want := range []string{"a.txt", `..\b.txt`, "/etc/passwd"} {
+		if !found[want] {
+			t.Errorf("应提取出 %q，实得 %v", want, got)
+		}
+	}
+	if found["--flag"] {
+		t.Error("不应把 flag 当路径")
+	}
+}

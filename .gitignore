@@ -21,3 +21,10 @@
 # 基准 fixture 里的构建缓存
 /testdata/bench/**/.gocache/
 /testdata/bench/**/.gotmp/
+
+# 本地测试数据目录
+/.happy-*/
+/happy.exe~
+/.audit-sb/
+/.r14-*/
+/.drill-*/

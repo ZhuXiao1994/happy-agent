@@ -151,3 +151,46 @@ func splitSubcommands(c string) []string {
 	}
 	return out
 }
+
+// ExtractPaths 从命令里提取可能的文件路径参数（用于边界检查）。
+//
+// 背景（真实漏洞）：路径边界原本只作用于 Read/Edit/Write 等文件工具，
+// Bash 可随意 `Get-Content ../x`、`type C:\Windows\x` 绕过。
+// 这里做保守提取：任何看起来像路径的 token 都要过边界判定。
+func ExtractPaths(cmd string) []string {
+	var out []string
+	for _, sub := range splitSubcommands(cmd) {
+		for _, tok := range strings.Fields(sub) {
+			t := strings.Trim(tok, `"'\`)
+			if t == "" || strings.HasPrefix(t, "-") {
+				continue
+			}
+			isPath := strings.ContainsAny(t, `/\`) ||
+				strings.HasPrefix(t, "..") ||
+				strings.HasPrefix(t, "~") ||
+				looksLikeFileName(t)
+			if isPath {
+				out = append(out, t)
+			}
+		}
+	}
+	return out
+}
+
+// looksLikeFileName 判断是否像带扩展名的文件名（如 a.txt、main.go）。
+func looksLikeFileName(s string) bool {
+	i := strings.LastIndexByte(s, '.')
+	if i <= 0 || i == len(s)-1 {
+		return false
+	}
+	ext := s[i+1:]
+	if len(ext) > 5 {
+		return false
+	}
+	for _, r := range ext {
+		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9') {
+			return false
+		}
+	}
+	return true
+}

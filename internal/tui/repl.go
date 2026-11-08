@@ -46,6 +46,9 @@ type REPL struct {
 	Banner string
 	Model  string
 
+	// awaitGoalCriteria：/mode goal 后等待用户给出判据
+	awaitGoalCriteria bool
+
 	out *bufio.Writer
 	in  *bufio.Reader
 }
@@ -168,6 +171,14 @@ func (r *REPL) Loop(ctx context.Context) error {
 			}
 			continue
 		}
+		// goal 模式刚切换、判据未定时，下一条消息作为判据（docs/14 §4.2）
+		if r.awaitGoalCriteria {
+			r.awaitGoalCriteria = false
+			r.Sess.SetGoalObjective(text)
+			fmt.Fprintf(r.out, "%s\n", style.FG(style.Goal, "已设定判据: "+text))
+			r.out.Flush()
+			continue
+		}
 		r.Sess.Run(ctx, text)
 	}
 }
@@ -247,11 +258,17 @@ func (r *REPL) handleCommand(cmd string) bool {
 		} else {
 			r.Sess.SetMode(arg)
 			msg := "模式已切换为 " + arg
-			// /mode goal <判据>
-			if arg == "goal" && len(parts) > 2 {
-				obj := strings.Join(parts[2:], " ")
-				r.Sess.SetGoalObjective(obj)
-				msg += "，判据: " + obj
+			// /mode goal <判据>：带参直接设定
+			if arg == "goal" {
+				if len(parts) > 2 {
+					obj := strings.Join(parts[2:], " ")
+					r.Sess.SetGoalObjective(obj)
+					msg += "，判据: " + obj
+				} else {
+					// 文档 14 §4.2：不带判据时追问一句
+					msg += "\n" + style.FG(style.Goal, "这个 goal 的完成判据是什么？下一条消息将作为判据。")
+					r.awaitGoalCriteria = true
+				}
 			}
 			fmt.Fprintf(r.out, "%s\n", style.FG(style.Accent, msg))
 		}

@@ -113,13 +113,34 @@ func (g *Guard) Read(path string) Decision {
 // resolve 把用户路径解析为绝对路径，并判断是否在工作区内。
 func (g *Guard) resolve(p string) (abs string, inRoot bool, err error) {
 	var target string
-	if filepath.IsAbs(p) {
-		target = filepath.Clean(p)
+	// 跨平台绝对路径判断：
+	// Windows 上 filepath.IsAbs("/etc/passwd") 返回 false，但它明显是 Unix 绝对路径，
+	// 在 Windows 下属于"工作区外"，必须按越界处理。
+	if filepath.IsAbs(p) || strings.HasPrefix(p, "/") || hasDriveLetter(p) {
+		if filepath.IsAbs(p) {
+			target = filepath.Clean(p)
+		} else {
+			// Unix 风格绝对路径在 Windows 下无法 Clean 成合法路径，
+			// 直接判定为工作区外（返回一个不可能在 root 之下的值）
+			return p, false, nil
+		}
 	} else {
 		target = filepath.Join(g.root, p)
 	}
 	resolved := evalSymlinksForTarget(target)
 	return resolved, isWithin(g.root, resolved), nil
+}
+
+// hasDriveLetter 判断是否形如 C:\ 或 C:/。
+func hasDriveLetter(p string) bool {
+	if len(p) < 2 {
+		return false
+	}
+	c := p[0]
+	if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z') {
+		return false
+	}
+	return p[1] == ':'
 }
 
 // isExtraWritable 判断是否落在某个已授权可写目录内。

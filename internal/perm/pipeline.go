@@ -83,9 +83,21 @@ func (g *Gate) CheckCommand(ctx context.Context, cmd string) error {
 	switch dec.Decision {
 	case Deny:
 		return fmt.Errorf("权限拒绝：%s（危险命令）", dec.Reason)
+	}
+
+	// 路径边界检查：命令里的路径同样受边界约束
+	// （真实漏洞：Bash 曾可 `Get-Content ../x` 绕过 workspace 边界）
+	for _, p := range ExtractPaths(cmd) {
+		d := g.Guard.Read(p)
+		if d == Deny {
+			return fmt.Errorf("权限拒绝：命令参数 %q 在工作区外（当前边界为 workspace）", p)
+		}
+	}
+
+	switch dec.Decision {
 	case Ask:
 		if g.Mode == ModeYolo {
-			// yolo 跳过常规确认，但危险命令已在上面 Deny
+			// yolo 跳过常规确认，但危险命令与越界已在上面拦截
 			return nil
 		}
 		return g.ask(ctx, "Bash", cmd, dec.Reason, cmd, "medium")
