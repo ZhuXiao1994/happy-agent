@@ -15,7 +15,9 @@ import (
 
 // runDoctor 检查环境（docs/10 §2 第 6 周）。
 func runDoctor(cfg *config.Config, root string) int {
-	style.Init(false)
+	// 尊重 NO_COLOR / TERM=dumb（no-color.org 标准）。
+	// 原实现硬编码 false，导致在任何环境下都输出 ANSI 转义码。
+	style.Init(!tui.ColorEnabled())
 	ok := 0
 	warn := 0
 	fail := 0
@@ -108,8 +110,10 @@ func runDoctor(cfg *config.Config, root string) int {
 	}
 
 	// 终端
+	// NO_COLOR / TERM=dumb 是用户主动选择，属于正常状态，不该报 warn
+	//（warn 的语义是"可能有问题，建议处理"）。
 	if noColor() {
-		line("warn", "terminal", "无颜色支持（NO_COLOR 或 TERM=dumb）")
+		line("ok", "terminal", "纯文本输出（NO_COLOR 或 TERM=dumb）")
 	} else {
 		line("ok", "terminal", "支持颜色")
 	}

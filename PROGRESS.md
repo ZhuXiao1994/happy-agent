@@ -1116,6 +1116,54 @@ r := TurnResult{Reason: "error", Err: err, TurnsRun: turnsRun}  // Final 为空
 
 内容保留、原因明确、程度可量化。
 
+## 里程碑 28 · 静默失败排查（续）—— 修 NO_COLOR + warn 语义
+
+延续上一轮"找静默失败"的思路，逐项检查了：
+
+| 检查项 | 结论 |
+|---|---|
+| 工具输出截断 | ✅ 有 `[省略 N 行]` 标注 |
+| `Write` 失败 | ✅ 返回 `IsError: true` |
+| `Edit` 多匹配 | ✅ 拒绝并提示"出现 N 次，不唯一"（不猜） |
+| `--doctor` 自检 | 见下 |
+
+### 🔴 `NO_COLOR` 完全无效
+
+实测 `NO_COLOR=1 happy --doctor` 仍输出 **44 个 ANSI 转义序列**。
+
+根因：`doctor.go` 硬编码 `style.Init(false)`，绕过了环境变量判断。
+（`repl.go` 用的是 `style.Init(noColorEnv())`，是对的。）
+
+修复：doctor 改用 `style.Init(!tui.ColorEnabled())`。
+
+验证三种环境：
+
+| 环境 | ANSI 数 |
+|---|---|
+| 默认 | 44 ✓ |
+| `NO_COLOR=1` | 0 ✓ |
+| `TERM=dumb` | 0 ✓ |
+
+> 排查中还走过一次弯路：PowerShell 的 `Out-String` 会吞掉转义码，
+> 导致误判"没颜色了"。改用文件重定向读原始字节才确认真实行为。
+
+### 🟠 warn 语义误用
+
+`--doctor` 把 `NO_COLOR` / `TERM=dumb` 标记为 **warn**，但这是用户**主动选择**的
+纯文本输出，不是问题。warn 的语义应该是"可能有问题，建议处理"。
+
+改为 `ok terminal 纯文本输出（NO_COLOR 或 TERM=dumb）`，warn 数从 2 降到 1。
+
+### 一处自我纠正
+
+一度以为 doctor 提示的 `DEEPSEEK_API_KEY` 是错的（本项目实际用 commandcode）。
+查证后确认这是**内置默认配置**的 provider 对应的变量名，提示正确——是我判断错了。
+
+### 新增测试
+
+`TestColorEnabledRespectsEnv`：覆盖 `NO_COLOR` 任意非空值、`TERM=dumb`、
+`TERM=xterm-256color` 三种情况。
+
 ## 已知缺口（后续里程碑）
 
 - ~~会话持久化与 `--last`~~（第 4 周已完成）
