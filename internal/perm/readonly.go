@@ -32,9 +32,29 @@ func IsReadOnlyCommand(cmd string) bool {
 }
 
 // hasRedirect 检测输出重定向（> 和 >>）。
+//
+// 注意排除 PowerShell 的比较运算符 -gt / -ge 等（它们含 'g' 后跟 't'，
+// 本身没有 '>'），以及字符串里的 '>'。
 func hasRedirect(cmd string) bool {
+	inSingle, inDouble := false, false
 	for i := 0; i < len(cmd); i++ {
-		if cmd[i] == '>' {
+		c := cmd[i]
+		switch c {
+		case '\'':
+			if !inDouble {
+				inSingle = !inSingle
+			}
+			continue
+		case '"':
+			if !inSingle {
+				inDouble = !inDouble
+			}
+			continue
+		}
+		if inSingle || inDouble {
+			continue
+		}
+		if c == '>' {
 			return true
 		}
 	}
@@ -152,36 +172,75 @@ func segmentVerb(seg string) string {
 
 // isReadOnlySegment 判断一段（可能含括号）是否只读。
 func isReadOnlySegment(seg string) bool {
-	// 去掉括号与首尾空白，逐段再判
-	s := seg
-	for {
-		trimmed := trimSpace(s)
-		if len(trimmed) >= 2 && trimmed[0] == '(' && trimmed[len(trimmed)-1] == ')' {
-			s = trimmed[1 : len(trimmed)-1]
-			continue
-		}
-		if len(trimmed) > 0 && (trimmed[0] == '(' || trimmed[len(trimmed)-1] == ')') {
-			s = trimSpace(trimParens(trimmed))
-			continue
-		}
-		s = trimmed
-		break
+	// 先剥掉外层括号，再判
+	s := stripOuterParens(trimSpace(seg))
+	if s == "" {
+		return true
 	}
-	// 处理 `(cmd).Count` 这类：取第一个字段前的括号内容
+	// 先判"宿主 + 脚本块"（此时括号属于脚本块内部，不能当子表达式拆）
+	if hasScriptBlock(s) && isScriptBlockHost(s) {
+		return true
+	}
+	// `(cmd).Count`：取括号内内容递归判定
 	if i := indexByte(s, ')'); i >= 0 {
-		inner := s
 		if j := indexByte(s, '('); j >= 0 && j < i {
-			inner = s[j+1 : i]
-		} else {
-			inner = s[:i]
+			return IsReadOnlyCommand(s[j+1 : i])
 		}
-		return IsReadOnlyCommand(inner)
+		return IsReadOnlyCommand(s[:i])
 	}
-	// 跳过 `L=(Get-Content ...)` 这类赋值前缀
+	// `L=(Get-Content ...)` 这类赋值前缀
 	if v := segmentVerb(s); v != "" && v != s {
 		return IsReadOnlyCommand(v)
 	}
+	// 常规：取第一个字段作为动词判定
 	return isReadOnlySubcommand(s)
+}
+
+// hasScriptBlock 判断段内是否含脚本块。
+func hasScriptBlock(s string) bool {
+	return indexByte(s, '{') >= 0 && indexByte(s, '}') >= 0
+}
+
+// isScriptBlockHost 判断动词是否是"接受脚本块、本身无副作用"的管道命令。
+func isScriptBlockHost(s string) bool {
+	fields := fieldsASCII(s)
+	if len(fields) == 0 {
+		return false
+	}
+	verb := toLowerASCII(fields[0])
+	switch verb {
+	case "foreach-object", "foreach", "where-object", "where",
+		"select-object", "select", "sort-object", "sort",
+		"group-object", "group", "measure-object", "measure",
+		"%", "?":
+		return true
+	}
+	return false
+}
+
+// stripOuterParens 反复去掉最外层的成对括号。
+func stripOuterParens(s string) string {
+	for len(s) >= 2 && s[0] == '(' && s[len(s)-1] == ')' {
+		// 确认这对括号是配对的（不是 "(a) and (b)"）
+		depth := 0
+		ok := true
+		for i := 0; i < len(s); i++ {
+			if s[i] == '(' {
+				depth++
+			} else if s[i] == ')' {
+				depth--
+				if depth == 0 && i != len(s)-1 {
+					ok = false
+					break
+				}
+			}
+		}
+		if !ok {
+			break
+		}
+		s = trimSpace(s[1 : len(s)-1])
+	}
+	return s
 }
 
 func indexByte(s string, c byte) int {

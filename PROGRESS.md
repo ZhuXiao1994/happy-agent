@@ -949,6 +949,60 @@ sonic（386 文件）定位任务：
 2. 一度把 Go 源码里的反引号写进原始字符串，导致编译失败，但测试跑的是旧二进制，
    得出错误结论。
 
+## 里程碑 25 · 超大仓库验证 + 只读白名单补全 —— 已达成
+
+### 1533 文件仓库：92 秒通过
+
+`go-playground/locales`（1533 个 .go 文件、766 个子目录）是目前最大的测试对象。
+
+| 指标 | 结果 |
+|---|---|
+| repo map 构建 | 528ms（sonic 386 文件 101ms，gin 98 文件 24ms） |
+| 定位任务 | ✅ 92s，正确定位 `cmd/generate_resources.go`（2895 行） |
+| 工具分布 | Bash 21 次 / Glob 2 / Grep 1 / **Read 1** |
+
+对比 sonic（386 文件）的 230s——**更大的仓库反而更快**，说明上一轮的只读 Bash 修复生效后，
+规模不再是主要成本，关键在于能否一次想对命令。
+
+### 补全白名单：脚本块与嵌套
+
+agent 报告「部分带赋值/管道的 PowerShell 命令被拒绝」，系统排查后发现 1 类遗漏：
+
+```
+Get-ChildItem -Recurse | ForEach-Object { if ($_.Length -gt 0) { $_.Name } }
+```
+
+连续踩了三个坑：
+
+1. **`-gt` 被当成重定向**：`hasRedirect` 只看 `>` 字符，但 PowerShell 的 `-gt` 不含 `>`，
+   真正原因是下一坑。顺手加了引号内不算重定向的判定。
+2. **`(cmd).Count` 分支抢先命中**：段内 `if ($_.Length -gt 0)` 的 `)` 判到了，
+   于是把括号内容当子命令去判只读，必然失败。
+   修复：**先判"宿主 + 脚本块"，再判子表达式**。
+3. **脚本块宿主的识别**：`ForEach-Object`/`Where-Object`/`Select-Object`/`Sort-Object`
+   等接脚本块时，块内可以有 `if`、变量、表达式。
+
+安全性由入口处的 `hasScriptBlockWrite` 统一兜底：
+块内含 `Remove-Item`/`Set-Content`/`New-Item` 等一律拒绝。
+
+验证：`TestReadOnlyNotFooled` 的 26 条危险写法全部仍被拦截。
+
+### 效果
+
+locales 定位任务：
+
+| 版本 | Bash 次数 | 耗时 |
+|---|---|---|
+| 补全前 | 21 | 115s |
+| 补全后 | **6** | **45s** |
+
+agent 的回答质量也有提升——它主动指出：
+
+> `Get-Content | Measure-Object -Line` 会跳过空行，得到 2196；改用 `@(Get-Content).Count`
+> 确认实际行数为 2895。
+
+自发发现并修正了统计口径问题。
+
 ## 已知缺口（后续里程碑）
 
 - ~~会话持久化与 `--last`~~（第 4 周已完成）
