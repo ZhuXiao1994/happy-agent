@@ -31,3 +31,5 @@
 
 # 构建产物（所有平台）
 *.exe
+/.realrepo-tmp/
+/.realrepo/
