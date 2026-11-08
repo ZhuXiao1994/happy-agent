@@ -3,8 +3,10 @@ package tools
 import (
 	"context"
 	"encoding/json"
+	"errors"
 
 	"happy-agent/internal/core"
+	"happy-agent/internal/perm"
 )
 
 // Hook 是工具执行前的拦截器（权限、快照）。返回 error 表示本次执行被拒绝。
@@ -57,6 +59,11 @@ func (a *runnerAdapter) Exec(ctx context.Context, name string, args []byte) (cor
 	if a.hook != nil {
 		if err := a.hook.Before(ctx, name, raw); err != nil {
 			res := Result{IsError: true, Content: "权限拒绝: " + err.Error() + "\n你可以换个方式完成任务，或请求用户授权。"}
+			// T7：用户选择"拒绝并停止"时必须终止整个 turn，而不是让模型换路继续
+			if errors.Is(err, perm.ErrUserStop) {
+				res.Content = "用户拒绝并停止：" + err.Error()
+				return core.ToolOutcome{Content: res.Content, IsError: true, Summary: "用户中止", Stop: true}, true
+			}
 			return core.ToolOutcome{Content: res.Content, IsError: true, Summary: "权限拒绝"}, true
 		}
 	}

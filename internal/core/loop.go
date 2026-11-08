@@ -16,6 +16,8 @@ type ToolOutcome struct {
 	Content string
 	IsError bool
 	Summary string // UI 用一句话摘要
+	// Stop 为 true 表示应终止整个 turn（用户主动中止，docs/02 T7）
+	Stop bool
 }
 
 // LoopConfig 是主循环的配置。
@@ -195,10 +197,30 @@ func (s *Session) Run(ctx context.Context, userText string) TurnResult {
 		am := Message{Role: RoleAssistant, Text: res.Text, ToolCalls: res.ToolCalls, Meta: Meta{Timestamp: now(), Model: req.Model}}
 		s.history.Append(am)
 
+		// T8 必须**先于** T1 判断：截断时模型没给 tool_call，
+		// 但它是"话没说完"，不是"任务完成"（docs/02 §5.3）。
+		if res.Stop == "length" {
+			next := ""
+			if s.cfg.Guard != nil && s.cfg.Guard.ShouldContinue(s.cfg.SessionID, s.turn, "max-tokens") {
+				next = s.cfg.Guard.ContinueText()
+			}
+			if next != "" {
+				notice := Message{
+					Role: RoleUser,
+					Text: next,
+					Meta: Meta{Timestamp: now(), Synthetic: true, Origin: Origin{Kind: "pojia", Form: "continue"}},
+				}
+				s.history.Append(notice)
+				s.emit(Event{Kind: EvPojiaInjected, Turn: s.turn, Text: &TextDelta{Delta: next}})
+			}
+			stall.reset()
+			continue
+		}
+
 		// T1：无工具调用 => 本轮完成
 		if len(res.ToolCalls) == 0 {
 			// 破甲：先判拒绝/降级形态，再决定是否结束（docs/11 §4.2）
-			if s.cfg.Guard != nil && res.Stop != "length" {
+			if s.cfg.Guard != nil {
 				if text, ok := s.cfg.Guard.ShouldRecover(s.cfg.SessionID, s.turn, res.Text); ok {
 					notice := Message{
 						Role:      RoleUser,
@@ -213,20 +235,6 @@ func (s *Session) Run(ctx context.Context, userText string) TurnResult {
 			r := TurnResult{Reason: "completed", Final: res.Text, TurnsRun: turnsRun}
 			s.emit(Event{Kind: EvTurnFinished, Finished: &r})
 			return r
-		}
-
-		// T8 截断的处理：模型被 max_tokens 截断时不追加 user 消息，直接再请求（docs/02 §5.3）
-		// 破甲 guard 在截断时注入"继续"（docs/11 §4.5）
-		if res.Stop == "length" && s.cfg.Guard != nil {
-			if s.cfg.Guard.ShouldContinue(s.cfg.SessionID, s.turn, "max-tokens") {
-				notice := Message{
-					Role: RoleUser,
-					Text: s.cfg.Guard.ContinueText(),
-					Meta: Meta{Timestamp: now(), Synthetic: true, Origin: Origin{Kind: "pojia", Form: "continue"}},
-				}
-				s.history.Append(notice)
-				s.emit(Event{Kind: EvPojiaInjected, Turn: s.turn, Text: &TextDelta{Delta: s.cfg.Guard.ContinueText()}})
-			}
 		}
 
 		// 执行工具并回填
@@ -255,6 +263,22 @@ func (s *Session) Run(ctx context.Context, userText string) TurnResult {
 			s.emit(Event{Kind: EvToolEnd, Turn: s.turn, ToolEnd: &ToolEndInfo{
 				CallID: call.ID, Name: call.Name, Summary: out.Summary, IsError: out.IsError,
 			}})
+
+			// T7：用户选择"拒绝并停止"→ 立即终止整个 turn
+			// （剩余未执行的 tool_call 仍需结果，由下面的循环补齐，保证序列合法）
+			if out.Stop {
+				for _, rest := range res.ToolCalls {
+					if rest.ID == call.ID {
+						continue
+					}
+					s.history.Append(Message{Role: RoleTool, ToolResult: &ToolResult{
+						CallID: rest.ID, Content: "canceled by user", IsError: true,
+					}, Meta: Meta{Timestamp: now()}})
+				}
+				r := TurnResult{Reason: "aborted", TurnsRun: turnsRun}
+				s.emit(Event{Kind: EvTurnFinished, Finished: &r})
+				return r
+			}
 
 			if !out.IsError {
 				if stall.note(call.Name, out.Summary) {

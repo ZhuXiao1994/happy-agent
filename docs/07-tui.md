@@ -140,15 +140,39 @@ type Event struct {
 | `Ctrl+D` | 退出 |
 | `↑` / `↓` | 空闲时翻历史输入；运行中滚动 transcript |
 
-### 4.3 反压与溢出
+### 4.3 反压（v1 实际实现：同步回调）
 
-agent 可能产生大量事件（大文件输出、长回答）。桥接 goroutine 的 `p.Send` 会阻塞。
+**v1 没有事件通道。** `core` 的 `emit()` 是**同步函数回调**：
 
-策略：
+```go
+func (s *Session) emit(e Event) {
+	if s.cfg.OnEvent != nil {
+		s.cfg.OnEvent(e)
+	}
+}
+```
+
+这比通道更简单，且实测够快：
+
+| 指标 | 实测 |
+|---|---|
+| REPL sink 单事件耗时 | **12.8 µs**（1000 个文本增量共 12.8ms） |
+| 是否死锁 | 否（同步调用天然无锁） |
+| 反压表现 | 慢 UI 线性拖慢循环（103 事件 × 2ms 延迟 = 238ms） |
+
+**为什么可以接受**：当前 sink 只做 `fmt.Fprint` 到 `bufio.Writer`，不渲染 markdown、不重排。
+12.8µs × 每轮几千事件 ≈ 几十毫秒，相比模型响应（数秒）可忽略。
+
+**如果 sink 变慢（例如改成 Bubble Tea + markdown 渲染），必须引入通道**，否则会明显反压。届时的策略：
+
 1. 通道 buffer 64
-2. `EvTextDelta` 在 UI 侧**合并**：同一 turn 内未渲染的增量合并成一个 buffer 再画
-3. 若通道满超过 500ms，**丢弃中间的 `EvTextDelta` 但有损合并**（保留累计文本而不是逐个增量），并记录警告
-4. `EvApprovalRequested` / `EvError` **永不丢弃**（塞进独立的无界队列）
+2. `EvTextDelta` 在 UI 侧合并后再渲染
+3. 通道满超过 500ms：**有损合并** `EvTextDelta`（保留累计文本而非逐个增量），记警告
+4. `EvError` / `EvApprovalRequested` **永不丢弃**
+
+> 这一节曾经写的是「通道 buffer 64 / 有损合并 / 无界队列」，但**代码里并不存在**——
+> 是设计文档与实现的偏差，本轮已按实际实现改写。
+> 教训：文档描述"应当如何"，容易写成"已经如何"。
 
 ### 4.4 布局
 

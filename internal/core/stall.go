@@ -57,3 +57,9 @@ func (t *stallTracker) noteFailure() {
 func (t *stallTracker) stalled() bool {
 	return t.idle >= stallThreshold && t.attempts >= stallAttemptCeiling
 }
+
+// reset 在"这一轮不算失败"时清零（例如截断续写、进度恢复）。
+func (t *stallTracker) reset() {
+	t.idle = 0
+	t.attempts = 0
+}

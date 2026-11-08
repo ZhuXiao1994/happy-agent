@@ -2,6 +2,7 @@ package perm
 
 import (
 	"context"
+	"errors"
 	"fmt"
 )
 
@@ -120,7 +121,7 @@ func (g *Gate) ask(ctx context.Context, tool, target, reason, preview, risk stri
 		g.Guard.GrantDir(dirOf(target))
 		return nil
 	case ChoiceStop:
-		return fmt.Errorf("用户拒绝并停止：%s", target)
+		return fmt.Errorf("%w：%s", ErrUserStop, target)
 	default:
 		return fmt.Errorf("用户拒绝：%s %s", tool, target)
 	}
@@ -139,3 +140,6 @@ func dirOf(p string) string {
 	}
 	return d
 }
+
+// ErrUserStop 表示用户在确认框里选择了"拒绝并停止"（docs/05 §5.2 / docs/02 T7）。
+var ErrUserStop = errors.New("用户拒绝并停止")
