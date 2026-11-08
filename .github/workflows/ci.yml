@@ -1,0 +1,49 @@
+name: ci
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26'
+
+      - name: Build
+        run: go build ./...
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Test
+        run: go test ./... -count=1
+
+      # 架构红线：core 不得依赖表现层/配置/工具实现（docs/01 §4.5）
+      - name: Architecture redline
+        shell: pwsh
+        run: |
+          $deps = go list -deps ./internal/core
+          $bad = $deps | Select-String -Pattern 'internal/(tui|cmd|config|perm|policy|tools|repomap|session|pojia|mcp)'
+          if ($bad) {
+            Write-Host "VIOLATION: internal/core 依赖了外部包："
+            $bad
+            exit 1
+          }
+          Write-Host "OK: core 无外部依赖"
+
+      # loop.go 行数上限（docs/02 实现约束）
+      - name: Loop size limit
+        shell: pwsh
+        run: |
+          $lines = (Get-Content internal/core/loop.go).Count
+          Write-Host "loop.go: $lines 行"
+          if ($lines -ge 500) {
+            Write-Host "FAIL: loop.go 超过 500 行约束"
+            exit 1
+          }
