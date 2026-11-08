@@ -1,0 +1,256 @@
+package core
+
+import "context"
+
+// ToolRunner 是 core 依赖的工具执行接口（由 tools.Registry 适配）。
+type ToolRunner interface {
+	// Specs 返回全部工具声明（plan 模式用 SpecsReadOnly）。
+	Specs() []ToolSpec
+	SpecsReadOnly() []ToolSpec
+	// Exec 执行一个工具，返回给模型的文本与 UI 摘要。
+	Exec(ctx context.Context, name string, args []byte) (ToolOutcome, bool)
+}
+
+// ToolOutcome 是工具执行结果。
+type ToolOutcome struct {
+	Content string
+	IsError bool
+	Summary string // UI 用一句话摘要
+}
+
+// LoopConfig 是主循环的配置。
+type LoopConfig struct {
+	Model       Model
+	Tools       ToolRunner
+	System      string
+	MaxTurns    int  // 0 => 200
+	MaxTokens   int  // 单次输出上限
+	PlanMode    bool // true => 只暴露只读工具
+	OnEvent     func(Event)
+}
+
+// Session 是一次对话的可运行单元。
+type Session struct {
+	cfg     LoopConfig
+	history *History
+	turn    int
+}
+
+// NewSession 创建会话。
+func NewSession(cfg LoopConfig) *Session {
+	if cfg.MaxTurns <= 0 {
+		cfg.MaxTurns = 200
+	}
+	if cfg.OnEvent == nil {
+		cfg.OnEvent = func(Event) {}
+	}
+	return &Session{cfg: cfg, history: NewHistory()}
+}
+
+// History 暴露只读历史（测试用）。
+func (s *Session) History() *History { return s.history }
+
+// Run 处理一条用户消息，推进主循环直到自然完成或触发终止条件（docs/02 §3-4）。
+func (s *Session) Run(ctx context.Context, userText string) TurnResult {
+	s.history.Append(Message{Role: RoleUser, Text: userText, Meta: Meta{Timestamp: now()}})
+	s.emit(Event{Kind: EvTurnStarted, Turn: s.turn + 1})
+
+	turnsRun := 0
+	stall := newStallTracker()
+	for {
+		select {
+		case <-ctx.Done():
+			r := TurnResult{Reason: "canceled", TurnsRun: turnsRun}
+			s.emit(Event{Kind: EvTurnFinished, Finished: &r})
+			return r
+		default:
+		}
+
+		if turnsRun >= s.cfg.MaxTurns {
+			r := TurnResult{Reason: "max-turns", TurnsRun: turnsRun}
+			s.emit(Event{Kind: EvTurnFinished, Finished: &r})
+			return r
+		}
+
+		s.turn++
+		turnsRun++
+
+		specs := s.cfg.Tools.Specs()
+		if s.cfg.PlanMode {
+			specs = s.cfg.Tools.SpecsReadOnly()
+		}
+
+		req := ModelRequest{
+			Model:       s.cfg.Model.Name(),
+			System:      s.cfg.System,
+			Messages:    s.history.Snapshot(),
+			Tools:       specs,
+			MaxTokens:   s.cfg.MaxTokens,
+			Temperature: 0,
+		}
+
+		res, err := s.callModel(ctx, req, s.turn)
+		if err != nil {
+			r := TurnResult{Reason: "error", Err: err, TurnsRun: turnsRun}
+			s.emit(Event{Kind: EvError, Turn: s.turn, Err: err})
+			s.emit(Event{Kind: EvTurnFinished, Finished: &r})
+			return r
+		}
+
+		// 落库 assistant 消息（含 tool_calls）
+		am := Message{Role: RoleAssistant, Text: res.Text, ToolCalls: res.ToolCalls, Meta: Meta{Timestamp: now(), Model: req.Model}}
+		s.history.Append(am)
+
+		// T1：无工具调用 => 本轮完成
+		if len(res.ToolCalls) == 0 {
+			r := TurnResult{Reason: "completed", Final: res.Text, TurnsRun: turnsRun}
+			s.emit(Event{Kind: EvTurnFinished, Finished: &r})
+			return r
+		}
+
+		// 执行工具并回填
+		progressed := false
+		for _, call := range res.ToolCalls {
+			select {
+			case <-ctx.Done():
+				// 未执行的调用也要生成结果，保证消息序列合法（docs/02 §2.1）
+				s.history.Append(Message{Role: RoleTool, ToolResult: &ToolResult{
+					CallID: call.ID, Content: "canceled by user", IsError: true,
+				}, Meta: Meta{Timestamp: now()}})
+				continue
+			default:
+			}
+
+			s.emit(Event{Kind: EvToolStart, Turn: s.turn, ToolStart: &ToolStartInfo{
+				CallID: call.ID, Name: call.Name, Args: string(call.Args),
+			}})
+			out, ok := s.cfg.Tools.Exec(ctx, call.Name, call.Args)
+			if !ok {
+				out = ToolOutcome{Content: "unknown tool: " + call.Name, IsError: true, Summary: "unknown tool"}
+			}
+			s.history.Append(Message{Role: RoleTool, ToolResult: &ToolResult{
+				CallID: call.ID, Content: out.Content, IsError: out.IsError,
+			}, Meta: Meta{Timestamp: now()}})
+			s.emit(Event{Kind: EvToolEnd, Turn: s.turn, ToolEnd: &ToolEndInfo{
+				CallID: call.ID, Name: call.Name, Summary: out.Summary, IsError: out.IsError,
+			}})
+
+			if !out.IsError {
+				if stall.note(call.Name, out.Summary) {
+					progressed = true
+				}
+			} else {
+				stall.noteFailure()
+			}
+		}
+
+		// T9：无进展探测（docs/02 §4, docs/11 §4.7）
+		if !progressed {
+			if stall.stalled() {
+				r := TurnResult{Reason: "no-progress", TurnsRun: turnsRun}
+				s.emit(Event{Kind: EvTurnFinished, Finished: &r})
+				return r
+			}
+		}
+	}
+}
+
+// callModel 流式调用并把文本增量转成事件，聚合工具调用。
+func (s *Session) callModel(ctx context.Context, req ModelRequest, turn int) (ChatResult, error) {
+	stream, err := s.cfg.Model.Stream(ctx, req)
+	if err != nil {
+		return ChatResult{}, err
+	}
+	var res ChatResult
+	type buf struct {
+		id, name string
+		args     []byte
+	}
+	bufs := map[int]*buf{}
+	var order []int
+
+	for d := range stream {
+		if d.Err != nil {
+			return res, d.Err
+		}
+		if d.Text != "" {
+			res.Text += d.Text
+			s.emit(textEvent(turn, d.Text))
+		}
+		if d.HasUsage {
+			res.Usage = Usage{InputTokens: d.UsageIn, OutputTokens: d.UsageOut}
+			s.emit(Event{Kind: EvUsage, Turn: turn, Usage: &UsageInfo{InputTokens: d.UsageIn, OutputTokens: d.UsageOut}})
+		}
+		if d.Stop != "" {
+			res.Stop = d.Stop
+		}
+		if d.ToolName != "" || d.ToolArgs != "" || d.ToolID != "" {
+			b := bufs[d.ToolIndex]
+			if b == nil {
+				b = &buf{}
+				bufs[d.ToolIndex] = b
+				order = append(order, d.ToolIndex)
+			}
+			if d.ToolID != "" {
+				b.id = d.ToolID
+			}
+			if d.ToolName != "" {
+				b.name += d.ToolName
+			}
+			b.args = append(b.args, d.ToolArgs...)
+		}
+	}
+	for i, idx := range order {
+		b := bufs[idx]
+		if b.name == "" {
+			continue
+		}
+		args := b.args
+		if len(args) == 0 {
+			args = []byte("{}")
+		}
+		id := b.id
+		if id == "" {
+			id = "call_" + itoa(i)
+		}
+		res.ToolCalls = append(res.ToolCalls, ToolCall{ID: id, Name: b.name, Args: args})
+	}
+	if res.Text != "" {
+		s.emit(Event{Kind: EvTextDone, Turn: turn, Text: &TextDelta{Delta: res.Text}})
+	}
+	return res, nil
+}
+
+func (s *Session) emit(e Event) {
+	if s.cfg.OnEvent != nil {
+		s.cfg.OnEvent(e)
+	}
+}
+
+// ChatResult 是循环内部的聚合结果。
+type ChatResult struct {
+	Text      string
+	ToolCalls []ToolCall
+	Stop      string
+	Usage     Usage
+}
+
+// Usage 是 token 用量。
+type Usage struct {
+	InputTokens  int
+	OutputTokens int
+}
+
+func itoa(i int) string {
+	if i == 0 {
+		return "0"
+	}
+	var b [20]byte
+	p := len(b)
+	for i > 0 {
+		p--
+		b[p] = byte('0' + i%10)
+		i /= 10
+	}
+	return string(b[p:])
+}

@@ -1,0 +1,103 @@
+// Package prompt 组装 system prompt（docs/04 §5）。
+package prompt
+
+import (
+	"os"
+	"runtime"
+	"strings"
+)
+
+// Env 是注入到 prompt 的环境信息。
+type Env struct {
+	CWD     string
+	OS      string
+	Arch    string
+	Shell   string
+	HasGit  bool
+	GitInfo string // git status 摘要，可为空
+}
+
+// Build 组装 system prompt。分槽位拼接，空槽位不产生空行。
+func Build(e Env) string {
+	var parts []string
+
+	parts = append(parts, identity)
+	parts = append(parts, envBlock(e))
+	parts = append(parts, workflow)
+
+	if e.HasGit && strings.TrimSpace(e.GitInfo) != "" {
+		parts = append(parts, "<git>\n"+strings.TrimSpace(e.GitInfo)+"\n</git>")
+	}
+
+	// 项目约定文件
+	if rules := projectRules(e.CWD); rules != "" {
+		parts = append(parts, "<project_rules>\n"+rules+"\n</project_rules>")
+	}
+
+	var b strings.Builder
+	for _, p := range parts {
+		t := strings.TrimSpace(p)
+		if t == "" {
+			continue
+		}
+		if b.Len() > 0 {
+			b.WriteString("\n\n")
+		}
+		b.WriteString(t)
+	}
+	return b.String()
+}
+
+func envBlock(e Env) string {
+	shell := e.Shell
+	if shell == "" {
+		if runtime.GOOS == "windows" {
+			shell = "powershell"
+		} else {
+			shell = "bash"
+		}
+	}
+	return "<env>\n" +
+		"Working directory: " + e.CWD + "\n" +
+		"Platform: " + e.OS + "/" + e.Arch + "\n" +
+		"Shell: " + shell + "\n" +
+		"</env>"
+}
+
+// projectRules 读取项目约定文件（docs/04 §5.4）。
+func projectRules(cwd string) string {
+	if cwd == "" {
+		return ""
+	}
+	for _, name := range []string{
+		".happy/rules.md", "AGENTS.md", "CLAUDE.md", "CONTRIBUTING.md",
+	} {
+		p := cwd + string(os.PathSeparator) + strings.ReplaceAll(name, "/", string(os.PathSeparator))
+		if data, err := os.ReadFile(p); err == nil && len(data) > 0 {
+			s := string(data)
+			if len(s) > 4096 {
+				s = s[:4096] + "\n...(截断)"
+			}
+			return "From " + name + ":\n" + s
+		}
+	}
+	return ""
+}
+
+const identity = `你是 happy，一个由操作者直接使用的本地命令行编程助手。
+你通过工具读写本地文件、执行命令。工作以交付可用的结果为准：给出能运行/能编译的实际产物，而不是提纲。`
+
+const workflow = `<workflow>
+处理任何非平凡任务时：
+1. Explore：先理解相关代码，再动手。用 Grep/Glob 定位，用 Read 读取。
+2. Plan：简要说明要改什么、为什么。
+3. Execute：做最小的、能达成目标的改动。改文件前必须先 Read。
+4. Verify：如果有测试/构建命令，运行它们，修好你改坏的东西。
+
+工具使用规则：
+- 编辑文件前必须先 Read 该文件。
+- 搜索代码用 Grep/Glob，不要逐个文件读来搜索。
+- 不要用 Bash 做 Read/Edit/Write/Glob/Grep 能做的事。
+- 不要编造 API，调用前先确认它存在。
+- 除非用户明确要求，不要执行 git commit。
+</workflow>`

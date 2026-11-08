@@ -1,0 +1,305 @@
+# 07 · TUI 与事件流
+
+> 表现层只做两件事：**把输入变成 Command，把 Event 渲染成界面。**
+> 任何业务判断、任何 LLM 请求、任何文件操作都不允许出现在这一层。
+
+## 1. 技术选型
+
+```
+charm.land/bubbletea/v2     Elm 架构的终端应用框架
+  + charm.land/lipgloss/v2  样式与布局
+  + charm.land/bubbles/v2   现成组件（textinput、viewport、spinner、key）
+  + charm.land/glamour       Markdown 渲染（模型输出是 markdown）
+```
+
+**注意**：v2 的模块路径是 `charm.land/bubbletea/v2`，不是老的 `github.com/charmbracelet/bubbletea`。老路径是 v1，仍在维护但 v2 有单元格渲染器、更好的键盘/鼠标处理、原生剪贴板，值得直接用 v2。
+
+**为什么选 Bubble Tea**：Elm 架构的 `Model / Update / View` 天然适合"事件驱动的 agent"——core 发事件，UI 收事件改状态，`View` 纯函数渲染，无需手动管理重绘。而且它是进程内库，不像某些 TUI 工具需要独立的事件循环。
+
+**不用其他方案的理由**：
+- `tview`：命令式，状态同步要手写，复杂交互下容易不一致
+- 纯 `fmt.Print` + 逐行输出：无法支持多行输入、diff 预览、权限弹窗
+- Web UI：违反 `00-vision.md` §7 非目标
+
+## 2. 线程模型（必须严格遵守）
+
+```
+┌─────────────────────────────────────────────────────────┐
+│  主 goroutine                                            │
+│  tea.Program.Run() ── 唯一允许修改 Model 的地方           │
+│       ▲                                                  │
+│       │ tea.Msg（含 coreEventMsg 包装）                   │
+│       │                                                  │
+│  ┌────┴────────────────────────────────────────────┐     │
+│  │ 桥接 goroutine                                  │     │
+│  │ for ev := range core.Events() {                 │     │
+│  │     p.Send(coreEventMsg{ev})   // 非阻塞，会缓冲  │     │
+│  │ }                                               │     │
+│  └────▲───────────────────────────────────────────┘     │
+└───────┼─────────────────────────────────────────────────┘
+        │ chan Event (buffered 64)
+┌───────┴─────────────────────────────────────────────────┐
+│  core.Session goroutine（只此一个）                       │
+│  推进状态机、调 provider、跑工具                          │
+└─────────────────────────────────────────────────────────┘
+```
+
+**三条铁律**：
+1. `Model` 只能在 `Update` 里被修改。core 的 goroutine **绝不**碰 Model。
+2. 所有跨 goroutine 通信走 `chan`。不用 mutex 保护 Model（Bubble Tea 的模式就是单线程状态）。
+3. 事件通道必须 buffered 且有溢出策略（§4.3），否则 UI 卡顿会反压 agent 循环。
+
+## 3. Command / Event 定义
+
+放在 `internal/core/`，**与 UI 框架无关**（`core` 不 import bubbletea）。
+
+### 3.1 Command（UI → core）
+
+```go
+type Command struct {
+    Kind CommandKind
+    Text string        // UserMessage / SlashCommand 的参数
+    Name string        // SlashCommand 的名字
+}
+
+type CommandKind int
+const (
+    CmdUserMessage CommandKind = iota  // 用户发了一条消息
+    CmdCancel                          // 取消当前 turn
+    CmdClear                           // 清空会话历史（保留 system）
+    CmdCompact                         // 手动触发压缩
+    CmdSetProfile                      // 切 profile（Name = "coding"）
+    CmdSetModel                        // 切模型（Name = provider 名）
+    CmdTogglePojia                     // 破甲开关（见 11）
+    CmdApprove                         // 权限确认结果（见 §5.2）
+    CmdQuit
+)
+```
+
+### 3.2 Event（core → UI）
+
+```go
+type Event struct {
+    Kind EventKind
+    Turn int
+    // 按 Kind 填充，其余为 nil
+    Text       *TextDelta
+    ToolStart  *ToolStart
+    ToolEnd    *ToolEnd
+    Approval   *ApprovalRequest   // 请求 UI 弹确认
+    Usage      *UsageUpdate
+    Compact    *CompactInfo
+    Pojia      *PojiaState        // 破甲状态变化（见 11）
+    Err        error
+}
+```
+
+| EventKind | 载荷 | UI 行为 |
+|---|---|---|
+| `EvTurnStarted` | turn 号 | 状态栏进入 running |
+| `EvTextDelta` | 文本增量 | 打字机追加到当前 assistant 气泡 |
+| `EvTextDone` | 完整文本 | 追加到 transcript |
+| `EvToolStart` | 工具名 + 参数摘要 | 插入工具卡片（spinner） |
+| `EvToolEnd` | 结果摘要 + Display | 卡片转成结果态（可折叠） |
+| `EvApprovalRequested` | ApprovalRequest | 弹出确认框，暂停渲染其他 |
+| `EvUsage` | tokens / 成本 / 缓存命中 | 更新状态栏 |
+| `EvCompacted` | before/after tokens | 插入一条系统提示行 |
+| `EvTurnFinished` | 终态原因 | 状态栏回到 idle |
+| `EvError` | error | 插入红色错误块 |
+| `EvPojiaState` | 开关状态 + 拦截统计 | 更新状态栏标识 |
+
+**设计要点**：Event 携带的是**已结构化的数据**，不是渲染好的字符串。UI 决定怎么画。这样同一套 core 可以接 TUI、将来的 Web UI、以及测试用的 transcript recorder。
+
+## 4. 关键交互
+
+### 4.1 流式渲染
+
+```
+● Reading src/parser.go
+  ✓ Read src/parser.go (412 lines)
+● Editing src/parser.go
+  ✓ Edit src/parser.go (+3 -3)
+
+解析函数里的 panic 需要改成返回 error，我已经改好了：
+⋮
+```
+
+- `EvToolStart` / `EvToolEnd` 用**原地更新**同一行，不是不断追加（否则滚动条疯狂跳）
+- 文本流式时，`View` 只重渲染最后 N 行（Bubble Tea 的单元格渲染器会做 diff，但要避免 `View` 里做 O(n) 的字符串拼接——用 `strings.Builder` 预拼好的缓存）
+- Markdown 渲染**只在 `EvTextDone` 时做一次**。流式过程中渲染 markdown 会导致每帧全量重排，卡顿明显。
+
+### 4.2 多行输入
+
+| 键 | 行为 |
+|---|---|
+| `Enter` | 发送 |
+| `Alt+Enter` / `Shift+Enter` | 换行（终端不一定支持，需配置） |
+| `Ctrl+J` | 换行（最可靠） |
+| `Ctrl+C`（运行中） | 取消当前 turn |
+| `Ctrl+C`（空闲） | 若输入框非空则清空，否则退出 |
+| `Ctrl+D` | 退出 |
+| `↑` / `↓` | 空闲时翻历史输入；运行中滚动 transcript |
+
+### 4.3 反压与溢出
+
+agent 可能产生大量事件（大文件输出、长回答）。桥接 goroutine 的 `p.Send` 会阻塞。
+
+策略：
+1. 通道 buffer 64
+2. `EvTextDelta` 在 UI 侧**合并**：同一 turn 内未渲染的增量合并成一个 buffer 再画
+3. 若通道满超过 500ms，**丢弃中间的 `EvTextDelta` 但有损合并**（保留累计文本而不是逐个增量），并记录警告
+4. `EvApprovalRequested` / `EvError` **永不丢弃**（塞进独立的无界队列）
+
+### 4.4 布局
+
+```
+┌───────────────────────────────────────────────────────────┐
+│  transcript（可滚动 viewport）                             │
+│   用户消息 / assistant 回答 / 工具卡片 / 错误块             │
+│                                                           │
+├───────────────────────────────────────────────────────────┤
+│ > 多行输入区                                              │
+├───────────────────────────────────────────────────────────┤
+│ ⚠yolo │ ·global │ deepseek-chat │ ctx 24.1K/64K │ $0.003   │
+└───────────────────────────────────────────────────────────┘
+```
+
+状态栏常驻。三个显示段各自独立（`14-modes.md`）：
+
+| 段 | 显示规则 |
+|---|---|
+| mode | `default` 省略；`plan` 显示 `📝plan`；**`⚠yolo` 红色**；`🎯goal` 显示进度 |
+| perm | `workspace / read_write` 省略；偏离默认时显示 `·global` 或 `·ro` |
+| goal 进度 | 仅 `goal` 模式：`🎯 12/200` |
+
+**Tab 在输入框为空时切换模式**（有内容时仍是补全，见 `14` §2.1）。状态栏在模式变化时立即更新。
+
+破甲状态（`11` §8）也必须可见：`🔓` 时追加一段。**默认态（default / workspace / read_write / 破甲关）全部省略**，日常状态栏保持干净，只有偏离默认才出现警示。
+
+### 4.5 主题：绿色系
+
+主色绿，不用蓝。**样式一律用语义名**（`style.User` 而非直接写颜色），这样将来换主题只改一张表，不用满地找色值。
+
+```go
+// tui/style/theme.go
+var (
+    ColorUser      = lipgloss.Color("48")   // 亮青绿：用户输入
+    ColorAssistant = lipgloss.Color("252")  // 近白灰：assistant 正文
+    ColorTool      = lipgloss.Color("79")   // 绿松石：工具卡片边框
+    ColorToolDone  = lipgloss.Color("240")  // 暗灰：工具完成后的折叠态
+    ColorError     = lipgloss.Color("203")  // 红：错误
+    ColorWarn      = lipgloss.Color("214")  // 橙黄：提示 / 越界授权
+    ColorDiffAdd   = lipgloss.Color("34")   // 绿底：新增行
+    ColorDiffDel   = lipgloss.Color("131")  // 暗红底：删除行
+    ColorPojia     = lipgloss.Color("243")  // 暗灰小字：破甲注入
+    ColorYolo      = lipgloss.Color("196")  // 鲜红底 + 白字：yolo 警示
+    ColorGoal      = lipgloss.Color("114")  // 浅绿：goal 进度
+    ColorPlan      = lipgloss.Color("108")  // 灰绿：plan 模式
+    ColorAccent    = lipgloss.Color("78")   // 主强调绿：标题、状态栏关键项
+)
+```
+
+**设计原则**：
+1. **绿是强调色，不是正文色。** 正文保持 `ColorAssistant`（近白灰），只有标题、状态栏关键项、goal 进度用绿。全绿正文在长时间阅读下刺眼。
+2. **语义名隔离**：`ColorError` / `ColorWarn` / `ColorYolo` 是语义，不是颜色值。换主题 = 改这一张表。
+3. **降级**：非真彩色终端（`TERM` 不含 `256color`/`truecolor`）→ 用 `lipgloss.AdaptiveColor` 的 16 色回退；连 ANSI 都不支持 → 纯文本 + `[!]` 前缀代替颜色。Windows Terminal 默认真彩色，走最上面的精确值。
+4. **浅色/深色终端**：`ColorAssistant` 用 `AdaptiveColor{Light: "240", Dark: "252"}`，其余绿色系两种背景都能看清（绿本身中性），不需要两套。
+
+**欢迎页**（`00` §2.1 首屏）配色：
+```
+  happy agent                                    ← ColorAccent 绿
+  ─────────────────────────────────
+  工作区  C:\work\proj                           ← 标签 ColorToolDone 灰，值 ColorAssistant
+  分支    main · 2 个改动 · 1 个未跟踪
+  模型    deepseek-chat
+  上次    #a1b2 · 昨天 15:12 · 12 轮
+
+  Tab 切模式 · /help 命令 · 输入任务开始          ← ColorToolDone 灰
+```
+
+## 5. 权限确认弹窗
+
+### 5.1 模态处理
+
+`EvApprovalRequested` 到达时：
+1. 设置 `m.modal = &approvalModal{...}`
+2. `Update` 在 modal 存在时**只**把按键分发给 modal，其他一概忽略
+3. `View` 在 transcript 上方叠加弹窗（用 lipgloss 的 overlay 布局）
+
+### 5.2 回传结果
+
+UI 不直接调用 core 的函数——**通过 Command 回传**，保持单向数据流：
+
+```go
+// core 侧
+func (s *Session) approve(ctx context.Context, req ApprovalRequest) perm.Decision {
+    reply := make(chan perm.Decision, 1)
+    s.events <- Event{Kind: EvApprovalRequested, Approval: &req, reply: reply}
+    select {
+    case d := <-reply:
+        return d
+    case <-ctx.Done():
+        return perm.Deny
+    }
+}
+```
+
+UI 侧收到按键后构造 `CmdApprove` 并带 `reply` 通道。**注意 `reply` 通道不能让 UI 直接持有并 send**——要通过 core 的 Command 入口转发，否则就绕过了审计和"记住"逻辑。
+
+### 5.3 diff 渲染
+
+`ApprovalRequest.Preview` 由 core 生成（纯文本 diff），UI 只负责上色：
+
+```
+│ - panic(err)                    ← 红底
+│ + return nil, fmt.Errorf(...)   ← 绿底
+```
+
+用 lipgloss 的 `Background`，注意**不要在中文字符上做背景色**（宽度计算是终端的老问题，lipgloss 有 `lipgloss.Width` 处理东亚宽字符，但背景色块仍可能错位，测试时用中文路径验证）。
+
+## 6. 为将来 GUI 预留
+
+`core` 与 UI 的解耦必须从现在做起，否则以后重构成本极高：
+
+| 要求 | 检查方式 |
+|---|---|
+| `core` 不 import `tui` | `go list -deps` 断言（`01-architecture.md` §4.5） |
+| Event 是纯数据结构 | 不含接口值、不含 `func` 字段（`reply chan` 除外，且封装在 core 内部） |
+| 有 `Recorder` 实现 | 测试里用 `EventRecorder` 把事件流存成 transcript，验证行为 |
+| 有 `HeadlessApprover` 实现 | 脚本模式下自动按配置回答 allow/deny，无需 TUI |
+
+`headless` 模式很有用：可以写 `happy --headless --allow-all "fix the bug"` 做回归测试，也可以被其他程序调用。
+
+## 7. 最小可用 TUI（第 2 周就要能跑）
+
+不要一开始做完整布局。第一个可运行版本的验收标准：
+
+```go
+func (m model) View() tea.View {
+    return tea.NewView(m.buffer.String() + "\n> " + m.input.Value())
+}
+```
+
+就这样逐行追加输出即可。**先有能用的东西，再谈界面。** 完整的 viewport / 卡片 / 弹窗是第 5-6 周的事。
+
+## 8. Windows 终端注意事项
+
+| 问题 | 处理 |
+|---|---|
+| 老 conhost 不支持 ANSI/真彩色 | 启动时检测 `TERM`/`WT_SESSION`，不支持则降级到 256 色或纯文本 |
+| 中文/emoji 宽度 | 一律用 `lipgloss.Width` 而非 `len()`；状态栏图标用纯 ASCII 兜底 |
+| 输入法 | Windows Terminal 下 IME 组合期间不应触发快捷键（检测 `KeyPressMsg` 的组合状态） |
+| 复制粘贴 | Bubble Tea v2 有原生剪贴板支持；退化路径是检测到粘贴时改用 bracketed paste |
+| 窗口尺寸 | `tea.WindowSizeMsg` 到来前不要假设尺寸 |
+
+## 9. 测试要求
+
+| 测试 | 方法 |
+|---|---|
+| Update 状态机 | `tea.Model` 可直接构造，喂 Msg 断言状态。无需终端 |
+| Event 渲染 | 给固定事件序列，断言 `View()` 的纯文本输出（用 `ansi.Strip` 去掉样式） |
+| 弹窗键位 | 喂 `y`/`n`/`a`/`d`/`Esc`，断言回传的 Decision |
+| 溢出策略 | 压入 10 万个 `EvTextDelta`，断言不丢非文本事件、内存有界 |
+| 反压 | 让 View 卡住，断言 core 不因 Send 阻塞而死锁（有超时按 §4.3 丢弃） |
+
+**UI 测试全部不需要真实终端**。这也是选 Bubble Tea 的隐形成本收益——可测性是所有 TUI 方案里最好的。

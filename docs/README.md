@@ -1,0 +1,78 @@
+# happy-agent 架构设计
+
+> 一个本地运行、终端优先、可切换模型的通用 agent。含原生破甲层（内容层无边界版）。
+> Go 实现，单文件二进制，Windows 优先。
+
+## 先读这几份
+
+按这个顺序读，30 分钟能建立完整心智模型：
+
+1. **[00-vision.md](00-vision.md)** — 做什么、不做什么、怎么算成功
+2. **[01-architecture.md](01-architecture.md)** — 分层、包结构、核心接口、为什么不框架
+3. **[02-agent-loop.md](02-agent-loop.md)** — 主循环、消息模型、终止条件
+4. **[10-roadmap.md](10-roadmap.md)** — 六周怎么落地
+
+破甲相关的三篇单独成组，建议连读：
+
+5. **[11-poijia.md](11-poijia.md)** → **[13-morality.md](13-morality.md)** → **[12-abtest.md](12-abtest.md)**
+   （怎么做 / 为什么这样设计 / 怎么验证有效）
+
+## 全部文档
+
+| 文档 | 回答的问题 |
+|---|---|
+| [00-vision.md](00-vision.md) | 定位、目标场景、非目标、成功标准、扩展点 |
+| [01-architecture.md](01-architecture.md) | 分层架构、包结构、5 个核心接口、并发模型 |
+| [02-agent-loop.md](02-agent-loop.md) | 状态机、消息模型、主循环伪代码、8 种终止条件 |
+| [03-tools.md](03-tools.md) | 6 个工具、并行分批、输出截断、错误反馈、Windows 陷阱 |
+| [04-context.md](04-context.md) | token 预算、repo map、两级压缩、subagent 隔离、system prompt |
+| [05-permissions.md](05-permissions.md) | 威胁模型、三级决策、路径守卫、Bash 命令分析 |
+| [06-providers.md](06-providers.md) | 单一协议多端点、SSE 解析、重试、本地模型降级 |
+| [07-tui.md](07-tui.md) | Bubble Tea v2、线程模型、事件流、权限弹窗 |
+| [08-session.md](08-session.md) | JSONL 会话、快照回滚、三级配置合并、日志 |
+| [09-mcp.md](09-mcp.md) | MCP 客户端、工具命名、描述长度控制、逆向扩展点 |
+| [10-roadmap.md](10-roadmap.md) | 六周排期、范围守门、20 个基准任务、风险登记 |
+| [11-poijia.md](11-poijia.md) | 破甲栈移植：人格/锚点/交付契约/guard/七道闸/长任务 |
+| [12-abtest.md](12-abtest.md) | 破甲度量、A/B 实验（AB-1~4）、版本流程、G1–G17 |
+| [13-morality.md](13-morality.md) | 操作性收敛 vs 边界列举、内容层与操作层的分工 |
+| [14-modes.md](14-modes.md) | plan / default / yolo / goal 四模式、Tab 切换、模式×权限交叉 |
+
+## 技术栈一览
+
+```
+语言        Go 1.26
+TUI         charm.land/bubbletea/v2 + lipgloss/v2 + bubbles/v2 + glamour
+LLM         自写 SSE 客户端（OpenAI 兼容协议覆盖 99% 端点）
+MCP         github.com/modelcontextprotocol/go-sdk（官方 Tier 1）
+代码感知    go-tree-sitter/tree-sitter
+依赖        极其克制，不用任何 agent 框架（01 §7）
+```
+
+## 六条设计红线
+
+写代码时如果违反任何一条，说明方向错了：
+
+1. **`internal/core` 不 import `tui` / `cmd` / `config`**（CI 断言）
+2. **`loop.go` 不超过 500 行**（超了就是职责没拆对）
+3. **每个 tool_call 必须有对应的 tool_result**，拒绝/超时也要生成（否则下次请求 400）
+4. **破甲只影响"模型说什么"，不影响"程序做什么"**（权限是代码级的，模型绕不过）
+5. **工具数量只减不轻易增**（新工具必须先在真实任务里被证明需要 3 次）
+6. **放宽上限必须配等价的兜底**（`max_turns` 200 对应无进展探测，见 `11` §4.7）
+
+## 破甲的两层边界（最容易搞混的一点）
+
+| 层 | 受不受破甲影响 |
+|---|---|
+| 内容层：模型说什么、给不给完整实现、加不加免责 | **完全受影响**（这就是破甲的定义，内容层不设边界） |
+| 操作层：文件是否被写入、命令是否被执行、路径是否越界 | **完全不受影响**（`05` 的硬 Deny 是代码级判定，且都有快照可回滚） |
+
+详见 `13-morality.md` §4。
+
+## 当前状态
+
+设计阶段完成，代码尚未开始。下一步：按 `10-roadmap.md` 第 1 周开始实现。
+
+> `pojia` 项目（`../pojia/`）是破甲机制的原始实现与实证来源，
+> 它的 `原理.md` 记录了 DSH 宿主环境下的机制细节。本文档 `11-*.md` 是移植后的重写，
+> **两者不是同一套东西**：pojia 是宿主插件，happy-agent 是宿主本身。
+> 主要差异：删除了 pojia 的第四原则（域名/机构清单）、取消内容分类、新增交付契约与无进展探测。
