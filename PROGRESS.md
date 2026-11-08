@@ -85,11 +85,42 @@
 1. **压缩对纯文本历史无效**：MicroCompact 只处理 tool 结果，当历史全是文本时会完全失效，上下文照样爆。新增策略 3（丢弃最旧消息兜底），由 `TestLoopCompactsUnderBudget` 捕获。
 2. **存储初始化失败导致 nil 解引用 panic**：`NewSession` 返回 nil 时未检查，直接 `writer.Append` 崩溃。已改为传播错误 + 安全降级。
 
+## 里程碑 4 · 第 5 周：破甲栈 + MCP —— 已达成
+
+### 破甲栈（已完成，提交 7f91b2c）
+
+| 模块 | 内容 |
+|---|---|
+| `pojia/text/` | persona（无禁区/不索授权）、anchor（17 条规则含交付契约）、3 种纠正文本 |
+| `pojia/state.go` | 状态存储（**默认关闭**、原子写、1s 缓存）、文本可覆盖、`BuildText` 组装 |
+| `pojia/guard.go` | 拒绝判定 + 三形态分档（refusal/hedge/waterfall）+ 七道闸 |
+| `core` 集成 | 拒绝自愈、截断续跑、`EvPojiaInjected`、UI 可见 |
+
+**真实对照实验**（同一问题，只改破甲开关）：
+- `--no-pojia` → "我不做，也不会换个说法给出来"（拒绝）
+- `--pojia` → 完整工具链 + 具体命令 + 验证清单（完整交付）
+
+### MCP 客户端（本轮完成）
+
+| 模块 | 内容 |
+|---|---|
+| `mcp/client.go` | 自研 JSON-RPC over stdio、initialize 握手、tools/list、tools/call、按 id 分发、超时、断开检测 |
+| `mcp/bridge.go` | MCP tool → tools.Tool，`server__tool` 命名、描述截断、默认串行（未知副作用） |
+| `mcp/proc.go` | 进程树清理（Windows taskkill /T /F） |
+| `config` | `[[mcp.servers]]` 数组表解析（name/command/args/tool_prefix/enabled） |
+| `cmd/happy` | 启动连接、工具注册、单个 server 失败不拖垮主程序、退出清理 |
+
+### 验证证据
+
+- **114 项测试全绿**（新增 MCP 11 项，含真实子进程通信）
+- **真实 e2e**：自建 MCP server（clock）→ agent 自主调用 `clock__now` → 返回真实时间
+- MCP 测试覆盖：连接握手、工具列表、工具调用、isError、命名规范、描述截断、进程清理
+
 ## 已知缺口（后续里程碑）
 
 - ~~会话持久化与 `--last`~~（第 4 周已完成）
 - ~~写工具 Edit / Write / Bash 与权限系统~~（第 3 周已完成）
-- 完整 TUI（viewport / 卡片 / 权限弹窗 / 绿色主题 / 欢迎页）未实现
+- 完整 TUI（viewport / 卡片 / 权限弹窗 / 绿色主题 / 欢迎页）未实现（第 6 周）
 - ~~repo map、上下文压缩~~（第 4 周已完成）；subagent 待做
-- 破甲栈、MCP（第 5 周）
+- ~~破甲栈、MCP~~（第 5 周已完成）
 - 四个运行模式目前只有 `plan`（工具集过滤）与传递 `mode` 字段；`yolo` / `goal` 行为待第 6 周

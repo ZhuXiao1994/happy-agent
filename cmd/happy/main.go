@@ -16,6 +16,7 @@ import (
 	"happy-agent/internal/core"
 	"happy-agent/internal/llm"
 	"happy-agent/internal/llm/openai"
+	"happy-agent/internal/mcp"
 	"happy-agent/internal/perm"
 	"happy-agent/internal/pojia"
 	"happy-agent/internal/policy"
@@ -150,6 +151,38 @@ func run(args []string) int {
 	registry.Add(&tools.Write{Root: root})
 	registry.Add(&tools.Bash{Root: root})
 
+	// MCP servers（docs/09）
+	ctx := context.Background()
+	var mcpClients []*mcp.Client
+	defer func() {
+		for _, c := range mcpClients {
+			c.Close()
+		}
+	}()
+	for _, sc := range cfg.MCPServers {
+		if !sc.Enabled {
+			continue
+		}
+		client, err := mcp.Connect(ctx, mcp.Server{
+			Name: sc.Name, Command: sc.Command, Args: sc.Args, Env: sc.Env,
+		})
+		if err != nil {
+			// 单个 server 起不来不拖垮主程序（docs/09 §2）
+			fmt.Fprintf(os.Stderr, "[mcp] %s 启动失败: %v\n", sc.Name, err)
+			continue
+		}
+		bridge := mcp.NewBridge(client, sc.Prefix, 400)
+		added := 0
+		for _, t := range bridge.Tools() {
+			registry.Add(t)
+			added++
+		}
+		mcpClients = append(mcpClients, client)
+		if verbose {
+			fmt.Fprintf(os.Stderr, "[mcp] %s 已连接，注册 %d 个工具\n", sc.Name, added)
+		}
+	}
+
 	// 权限守卫 + 快照 + 钩子
 	guard, err := perm.NewGuard(perm.Policy{
 		Root:     root,
@@ -218,8 +251,6 @@ func run(args []string) int {
 	if pojiaState.Enabled && pojiaState.Guard {
 		pojiaGuard = pojia.AsGuard(pojia.NewGuard(pojia.DefaultConfig()))
 	}
-
-	ctx := context.Background()
 
 	runner := tools.AsRunnerWithHook(registry, hook)
 

@@ -26,6 +26,19 @@ type Config struct {
 	RepoMap       bool // 是否附加 repo map
 	RepoMapBudget int  // repo map token 预算
 	ContextBudget int  // 历史可用 token 上限（0 = 按 ContextSize 推算）
+
+	// MCP servers（docs/09 §3）
+	MCPServers []MCPServerConfig
+}
+
+// MCPServerConfig 是一个 MCP server 的配置。
+type MCPServerConfig struct {
+	Name    string
+	Command string
+	Args    []string
+	Env     map[string]string
+	Prefix  string
+	Enabled bool
 }
 
 // ProviderConfig 是单个 provider 的配置。
@@ -159,7 +172,18 @@ func applyFile(cfg *Config, path string) error {
 			continue
 		}
 		if strings.HasPrefix(line, "[") && strings.HasSuffix(line, "]") {
-			section = strings.TrimSpace(line[1 : len(line)-1])
+			isArray := strings.HasPrefix(line, "[[")
+			sec := strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(strings.TrimSuffix(line, "]"), "["), "]"))
+			if isArray {
+				sec = strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(line, "[["), "]]"))
+				// 数组表：新建一项
+				if sec == "mcp.servers" {
+					cfg.MCPServers = append(cfg.MCPServers, MCPServerConfig{Enabled: true})
+					section = "mcp.servers#current"
+					continue
+				}
+			}
+			section = sec
 			continue
 		}
 		eq := strings.IndexByte(line, '=')
@@ -196,6 +220,29 @@ func setKey(cfg *Config, section, key, val, path string, ln int) error {
 			cfg.MaxOutput = atoiOr(cfg.MaxOutput, val)
 			return nil
 		}
+	}
+
+	// [[mcp.servers]] 数组表
+	if section == "mcp.servers#current" {
+		if len(cfg.MCPServers) == 0 {
+			return fmt.Errorf("%s:%d mcp.servers 段落状态错误", path, ln)
+		}
+		cur := &cfg.MCPServers[len(cfg.MCPServers)-1]
+		switch key {
+		case "name":
+			cur.Name = val
+		case "command":
+			cur.Command = val
+		case "args":
+			cur.Args = parseArray(val)
+		case "tool_prefix":
+			cur.Prefix = val
+		case "enabled":
+			cur.Enabled = val == "true" || val == "1"
+		default:
+			return fmt.Errorf("%s:%d 未知配置项 %q（检查拼写）", path, ln, "mcp.servers."+key)
+		}
+		return nil
 	}
 
 	// [providers.<name>] 段
@@ -285,4 +332,23 @@ func atoiOr(def int, s string) int {
 		return n
 	}
 	return def
+}
+
+// parseArray 解析 TOML 内联数组 ["a", "b"]。
+func parseArray(s string) []string {
+	s = strings.TrimSpace(s)
+	s = strings.TrimPrefix(s, "[")
+	s = strings.TrimSuffix(s, "]")
+	if strings.TrimSpace(s) == "" {
+		return nil
+	}
+	var out []string
+	for _, part := range strings.Split(s, ",") {
+		p := strings.TrimSpace(part)
+		p = strings.Trim(p, `"'`)
+		if p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
 }
