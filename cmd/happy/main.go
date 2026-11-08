@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -412,6 +413,20 @@ func run(args []string) int {
 	sink := repl.EventSink()
 	sess := makeSess(cfg.Mode, sink, nil)
 	live.sess = sess
+
+	// Ctrl+C：第一次取消当前 turn，第二次退出（docs/02 §4 T2）
+	sigCh := make(chan os.Signal, 2)
+	signal.Notify(sigCh, os.Interrupt)
+	go func() {
+		for range sigCh {
+			if live.CancelTurn() {
+				fmt.Fprintln(os.Stderr, "\n[已取消当前任务，再按一次 Ctrl+C 退出]")
+			} else {
+				fmt.Fprintln(os.Stderr, "\n[退出]")
+				os.Exit(130)
+			}
+		}
+	}()
 	// 切换模式时把当前历史带过去
 	live.rebuild = func(mode string) *core.Session {
 		var carry []core.Message

@@ -397,6 +397,43 @@ meta                 ← 只有这一行
 - 启动耗时 ~60ms（约束 < 100ms）✅
 - repo map 只在启动时构建一次，不会每轮重建 ✅
 
+## 里程碑 13 · 交互路径验证 —— 已达成（修 2 个真实缺陷 + 1 个测试稳定性问题）
+
+### 🔴 缺陷 1：完全没有 Ctrl+C 信号处理
+
+`docs/02` §4 的 T2 要求「用户按 Ctrl+C 取消当前 turn」，实测**代码里没有任何信号处理**：
+长任务运行时按 Ctrl+C 会直接杀进程，而不是取消当前轮次。
+
+修复：`signal.Notify` + `liveSession.CancelTurn()`。第一次 Ctrl+C 取消当前 turn，
+第二次退出。取消后会话仍可继续使用。
+
+### 🔴 缺陷 2：取消被误报为「错误」
+
+修复信号处理后测试发现：ctx 取消时循环返回 `Reason: "error"` 而不是 `"canceled"`。
+因为 `callModel` 的错误分支没区分「上下文取消」和「真实错误」。
+
+后果：用户按 Ctrl+C 会看到 `[错误: context canceled]`，以为程序出故障。
+
+修复：错误分支先检查 `ctx.Err() != nil`，是则返回 `canceled`。
+
+### 测试稳定性问题（值得记录）
+
+`TestCancelTurnStopsRunningTurn` 一开始**间歇性失败**：单独跑通过，全量跑 4/5 失败。
+
+两个原因：
+1. 用 `time.Sleep(50ms)` 等待 cancelTurn 就位——**时序依赖，不可靠**
+2. `TestSessionUsableAfterCancel` 里 `Run` 被调用两次，`close(ready)` 第二次 panic
+
+修复：加 `onTurnReady` 测试钩子做**确定性同步**，并用 `sync.Once` 包住 close。
+修复后全量连跑 3 次全绿。
+
+> 测试不稳定比 bug 更糟——它让人不敢信任测试结果。
+
+### 顺带发现：`/resume` 的 id 太长不好用
+
+会话 id 形如 `20261109-032401-7940`（19 字符），用户很难记。当前已支持前缀匹配，
+但 `/sessions` 列表没有提示「可直接复制前缀」。这属于可用性小问题，已记录待改进。
+
 ## 已知缺口（后续里程碑）
 
 - ~~会话持久化与 `--last`~~（第 4 周已完成）

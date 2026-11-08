@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"time"
@@ -28,6 +29,8 @@ type liveSession struct {
 	store  *session.Store
 	loader func(recs []session.Record) *core.Session
 	writer *session.Writer // 会话记录（REPL 路径必须落盘）
+	cancelTurn context.CancelCauseFunc // 当前 turn 的取消函数（Ctrl+C）
+	onTurnReady func() // 测试钩子：turn 可取消时回调
 
 	// goal 模式（docs/14 §4）
 	goalObjective string
@@ -43,6 +46,22 @@ func (l *liveSession) Run(ctx context.Context, text string) core.TurnResult {
 	goalObj := l.goalObjective
 	w := l.writer
 	l.mu.Unlock()
+
+	// 建立可取消的子 ctx，让 Ctrl+C 能中止本轮而不杀进程（docs/02 §4 T2）
+	turnCtx, cancel := context.WithCancelCause(ctx)
+	l.mu.Lock()
+	l.cancelTurn = cancel
+	onReady := l.onTurnReady
+	l.mu.Unlock()
+	if onReady != nil {
+		onReady() // 测试用：通知"cancelTurn 已就位"
+	}
+	defer func() {
+		l.mu.Lock()
+		l.cancelTurn = nil
+		l.mu.Unlock()
+		cancel(nil)
+	}()
 
 	// 记录用户输入（REPL 路径必须落盘，否则 --last 无效）
 	if w != nil {
@@ -62,12 +81,12 @@ func (l *liveSession) Run(ctx context.Context, text string) core.TurnResult {
 			}
 		}
 		var met bool
-		res, met = s.RunGoal(ctx, text, core.GoalConfig{Objective: obj, MaxTurns: 200})
+		res, met = s.RunGoal(turnCtx, text, core.GoalConfig{Objective: obj, MaxTurns: 200})
 		if l.onGoalDone != nil {
 			l.onGoalDone(met)
 		}
 	} else {
-		res = s.Run(ctx, text)
+		res = s.Run(turnCtx, text)
 	}
 
 	// 记录 assistant 输出并更新索引
@@ -79,6 +98,18 @@ func (l *liveSession) Run(ctx context.Context, text string) core.TurnResult {
 		}
 	}
 	return res
+}
+
+// CancelTurn 取消当前正在执行的 turn（Ctrl+C）。返回是否确实取消了。
+func (l *liveSession) CancelTurn() bool {
+	l.mu.Lock()
+	c := l.cancelTurn
+	l.mu.Unlock()
+	if c == nil {
+		return false
+	}
+	c(errUserCancel)
+	return true
 }
 
 // SetWriter 绑定会话写入器。
@@ -211,3 +242,6 @@ func shortTime(iso string) string {
 	}
 	return t.Format("01-02 15:04")
 }
+
+// errUserCancel 标记"用户主动取消"，与内部取消区分（docs/11 §4.6）。
+var errUserCancel = errors.New("canceled by user")

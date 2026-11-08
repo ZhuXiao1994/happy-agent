@@ -178,6 +178,13 @@ func (s *Session) Run(ctx context.Context, userText string) TurnResult {
 
 		res, err := s.callModel(ctx, req, s.turn)
 		if err != nil {
+			// ctx 取消（用户 Ctrl+C）应报"已取消"而不是"错误"，
+			// 否则用户会以为程序出故障（docs/02 §4 T2）。
+			if ctx.Err() != nil {
+				r := TurnResult{Reason: "canceled", TurnsRun: turnsRun}
+				s.emit(Event{Kind: EvTurnFinished, Finished: &r})
+				return r
+			}
 			r := TurnResult{Reason: "error", Err: err, TurnsRun: turnsRun}
 			s.emit(Event{Kind: EvError, Turn: s.turn, Err: err})
 			s.emit(Event{Kind: EvTurnFinished, Finished: &r})
