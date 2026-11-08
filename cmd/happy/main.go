@@ -245,11 +245,12 @@ func run(args []string) int {
 	}
 
 	middle := prompt.Build(prompt.Env{
-		CWD:     root,
-		OS:      runtime.GOOS,
-		Arch:    runtime.GOARCH,
-		HasGit:  isGit(root),
-		GitInfo: gitInfo(root),
+		CWD:      root,
+		OS:       runtime.GOOS,
+		Arch:     runtime.GOARCH,
+		HasGit:   isGit(root),
+		GitInfo:  gitInfo(root),
+		BuildEnv: prompt.DetectBuildEnv(root),
 	})
 
 	// repo map：附加到中间块（docs/04 §2）

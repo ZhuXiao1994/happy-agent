@@ -15,6 +15,9 @@ type Env struct {
 	Shell   string
 	HasGit  bool
 	GitInfo string // git status 摘要，可为空
+	// BuildEnv 是探测到的构建环境提示（如 Go 缓存目录），可为空。
+	// 有值时会注入 <build_env> 块，避免 agent 每轮摸索环境。
+	BuildEnv string
 }
 
 // Build 组装 system prompt。分槽位拼接，空槽位不产生空行。
@@ -23,6 +26,9 @@ func Build(e Env) string {
 
 	parts = append(parts, identity)
 	parts = append(parts, envBlock(e))
+	if strings.TrimSpace(e.BuildEnv) != "" {
+		parts = append(parts, "<build_env>\n"+strings.TrimSpace(e.BuildEnv)+"\n</build_env>")
+	}
 	parts = append(parts, workflow)
 
 	if e.HasGit && strings.TrimSpace(e.GitInfo) != "" {
