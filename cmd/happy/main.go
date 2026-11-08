@@ -10,12 +10,16 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"time"
 
 	"happy-agent/internal/config"
 	"happy-agent/internal/core"
 	"happy-agent/internal/llm"
 	"happy-agent/internal/llm/openai"
+	"happy-agent/internal/perm"
+	"happy-agent/internal/policy"
 	"happy-agent/internal/prompt"
+	"happy-agent/internal/session"
 	"happy-agent/internal/tools"
 	"happy-agent/internal/tui"
 )
@@ -26,13 +30,15 @@ func main() {
 
 func run(args []string) int {
 	var (
-		single   string
-		modeArg  string
-		rootArg  string
-		provArg  string
-		showVer  bool
-		showHelp bool
-		dumpCfg  bool
+		single      string
+		modeArg     string
+		rootArg     string
+		provArg     string
+		boundaryArg string = "workspace"
+		yoloArg     bool
+		showVer     bool
+		showHelp    bool
+		dumpCfg     bool
 	)
 	for i := 0; i < len(args); i++ {
 		a := args[i]
@@ -43,6 +49,13 @@ func run(args []string) int {
 			showHelp = true
 		case a == "--dump-config":
 			dumpCfg = true
+		case a == "--yolo":
+			yoloArg = true
+		case a == "--boundary" && i+1 < len(args):
+			i++
+			boundaryArg = args[i]
+		case strings.HasPrefix(a, "--boundary="):
+			boundaryArg = strings.TrimPrefix(a, "--boundary=")
 		case a == "--provider" && i+1 < len(args):
 			i++
 			provArg = args[i]
@@ -122,6 +135,34 @@ func run(args []string) int {
 	registry.Add(&tools.Read{Root: root})
 	registry.Add(&tools.Glob{Root: root})
 	registry.Add(&tools.Grep{Root: root})
+	registry.Add(&tools.Edit{Root: root})
+	registry.Add(&tools.Write{Root: root})
+	registry.Add(&tools.Bash{Root: root})
+
+	// 权限守卫 + 快照 + 钩子
+	guard, err := perm.NewGuard(perm.Policy{
+		Root:     root,
+		Boundary: perm.Boundary(boundaryArg),
+		ReadOnly: cfg.Mode == "plan",
+	})
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "初始化权限守卫失败: %v\n", err)
+		return 1
+	}
+	snapDir := filepath.Join(happyHome(), "snapshots")
+	snap := session.NewSnapshot(snapDir, fmt.Sprintf("s%d", time.Now().Unix()))
+
+	var approver perm.Approver
+	switch {
+	case yoloArg || cfg.Mode == "yolo" || cfg.Mode == "goal":
+		approver = tui.AutoApprover{}
+	case single != "" && !interactiveTerminal():
+		approver = tui.DenyApprover{}
+	default:
+		approver = tui.NewConsoleApprover()
+	}
+	gate := perm.NewGate(guard, approver, perm.Mode(cfg.Mode))
+	hook := policy.NewHook(gate, snap, root)
 
 	system := prompt.Build(prompt.Env{
 		CWD:     root,
@@ -135,6 +176,8 @@ func run(args []string) int {
 
 	ctx := context.Background()
 
+	runner := tools.AsRunnerWithHook(registry, hook)
+
 	if single != "" {
 		// 单次任务
 		var out *os.File = os.Stdout
@@ -142,7 +185,7 @@ func run(args []string) int {
 		sink := func(e core.Event) { renderEvent(w, e) }
 		sess := core.NewSession(core.LoopConfig{
 			Model:     model,
-			Tools:     tools.AsRunner(registry),
+			Tools:     runner,
 			System:    system,
 			MaxTurns:  cfg.MaxTurns,
 			MaxTokens: cfg.MaxOutput,
@@ -162,19 +205,42 @@ func run(args []string) int {
 	sink := repl.EventSink()
 	sess := core.NewSession(core.LoopConfig{
 		Model:     model,
-		Tools:     tools.AsRunner(registry),
+		Tools:     runner,
 		System:    system,
 		MaxTurns:  cfg.MaxTurns,
 		MaxTokens: cfg.MaxOutput,
 		PlanMode:  planMode,
 		OnEvent:   sink,
 	})
-	repl.Run = func(c context.Context, text string) core.TurnResult { return sess.Run(c, text) }
+	repl.Run = func(c context.Context, text string) core.TurnResult {
+		hook.ResetTurn()
+		return sess.Run(c, text)
+	}
 	if err := repl.Loop(ctx); err != nil {
 		fmt.Fprintf(os.Stderr, "REPL 错误: %v\n", err)
 		return 1
 	}
 	return 0
+}
+
+// happyHome 返回 happy 数据目录。
+func happyHome() string {
+	if h := os.Getenv("HAPPY_HOME"); h != "" {
+		return h
+	}
+	if home, err := os.UserHomeDir(); err == nil {
+		return filepath.Join(home, ".happy")
+	}
+	return ".happy"
+}
+
+// interactiveTerminal 判断是否有交互终端（非管道）。
+func interactiveTerminal() bool {
+	fi, err := os.Stdin.Stat()
+	if err != nil {
+		return false
+	}
+	return fi.Mode()&os.ModeCharDevice != 0
 }
 
 func needsKey(baseURL string) bool {

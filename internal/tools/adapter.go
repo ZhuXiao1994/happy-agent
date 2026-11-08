@@ -2,35 +2,48 @@ package tools
 
 import (
 	"context"
+	"encoding/json"
 
 	"happy-agent/internal/core"
 )
 
+// Hook 是工具执行前的拦截器（权限、快照）。返回 error 表示本次执行被拒绝。
+type Hook interface {
+	// Before 在实际执行前调用。name/args 是原始调用。
+	Before(ctx context.Context, name string, args json.RawMessage) error
+	// After 在执行后调用（用于快照落盘等），res 为执行结果。
+	After(ctx context.Context, name string, args json.RawMessage, res Result)
+}
+
 // AsRunner 把 Registry 适配成 core.ToolRunner（core 不依赖 tools）。
 func AsRunner(r *Registry) core.ToolRunner {
-	return &runnerAdapter{r: r}
+	return AsRunnerWithHook(r, nil)
+}
+
+// AsRunnerWithHook 带执行前钩子的适配器。
+func AsRunnerWithHook(r *Registry, h Hook) core.ToolRunner {
+	return &runnerAdapter{r: r, hook: h}
 }
 
 type runnerAdapter struct {
-	r *Registry
+	r    *Registry
+	hook Hook
+}
+
+func toCoreSpecs(src []ToolSpec) []core.ToolSpec {
+	out := make([]core.ToolSpec, len(src))
+	for i, s := range src {
+		out[i] = core.ToolSpec{Name: s.Name, Description: s.Description, Parameters: s.Parameters}
+	}
+	return out
 }
 
 func (a *runnerAdapter) Specs() []core.ToolSpec {
-	src := a.r.Specs()
-	out := make([]core.ToolSpec, len(src))
-	for i, s := range src {
-		out[i] = core.ToolSpec{Name: s.Name, Description: s.Description, Parameters: s.Parameters}
-	}
-	return out
+	return toCoreSpecs(a.r.Specs())
 }
 
 func (a *runnerAdapter) SpecsReadOnly() []core.ToolSpec {
-	src := a.r.SpecsReadOnly()
-	out := make([]core.ToolSpec, len(src))
-	for i, s := range src {
-		out[i] = core.ToolSpec{Name: s.Name, Description: s.Description, Parameters: s.Parameters}
-	}
-	return out
+	return toCoreSpecs(a.r.SpecsReadOnly())
 }
 
 func (a *runnerAdapter) Exec(ctx context.Context, name string, args []byte) (core.ToolOutcome, bool) {
@@ -38,7 +51,21 @@ func (a *runnerAdapter) Exec(ctx context.Context, name string, args []byte) (cor
 	if !ok {
 		return core.ToolOutcome{}, false
 	}
+	raw := json.RawMessage(args)
+
+	// 执行前钩子：权限判定（拒绝时不执行，但必须返回结果，保证消息序列合法）
+	if a.hook != nil {
+		if err := a.hook.Before(ctx, name, raw); err != nil {
+			res := Result{IsError: true, Content: "权限拒绝: " + err.Error() + "\n你可以换个方式完成任务，或请求用户授权。"}
+			return core.ToolOutcome{Content: res.Content, IsError: true, Summary: "权限拒绝"}, true
+		}
+	}
+
 	res := safeExec(ctx, t, args)
+
+	if a.hook != nil {
+		a.hook.After(ctx, name, raw, res)
+	}
 	return core.ToolOutcome{Content: res.Content, IsError: res.IsError, Summary: summaryOf(name, res)}, true
 }
 

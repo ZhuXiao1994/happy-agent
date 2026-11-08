@@ -1,0 +1,129 @@
+package perm
+
+import (
+	"context"
+	"fmt"
+)
+
+// Approver 由 UI 实现，向用户请求确认（docs/01 §4.3）。
+type Approver interface {
+	// Approve 阻塞直到用户决定；ctx 取消时返回 Deny。
+	Approve(ctx context.Context, req ApprovalRequest) Choice
+}
+
+// Choice 是用户的选择。
+type Choice int
+
+const (
+	ChoiceYes Choice = iota
+	ChoiceNo
+	ChoiceAlwaysDir // 本目录允许
+	ChoiceStop      // 拒绝并停止任务
+)
+
+// ApprovalRequest 是一次确认请求。
+type ApprovalRequest struct {
+	Tool    string
+	Target  string // 路径或命令
+	Reason  string
+	Preview string
+	Risk    string // low | medium | high
+}
+
+// Mode 是运行模式（docs/14 §1）。
+type Mode string
+
+const (
+	ModePlan    Mode = "plan"
+	ModeDefault Mode = "default"
+	ModeYolo    Mode = "yolo"
+	ModeGoal    Mode = "goal"
+)
+
+// Gate 把守卫、模式、审批统一成一次判定。
+type Gate struct {
+	Guard    *Guard
+	Approver Approver
+	Mode     Mode
+}
+
+// NewGate 创建判定器。
+func NewGate(g *Guard, ap Approver, mode Mode) *Gate {
+	return &Gate{Guard: g, Approver: ap, Mode: mode}
+}
+
+// CheckWrite 判定一次写入。返回 nil 表示允许；非 nil 表示拒绝原因。
+func (g *Gate) CheckWrite(ctx context.Context, tool, path, preview string) error {
+	if g.Mode == ModePlan {
+		return fmt.Errorf("当前处于 plan 模式（只读），不能修改文件")
+	}
+	d := g.Guard.Write(path)
+	switch d {
+	case Deny:
+		return fmt.Errorf("权限拒绝：%s 不可写入（越界或系统保护目录）", path)
+	case Allow:
+		// 工作区内：default/goal 需要询问；yolo 跳过
+		if g.Mode == ModeYolo {
+			return nil
+		}
+		return g.ask(ctx, tool, path, "", preview, "medium")
+	case Ask:
+		// 工作区外写入：任何模式都必须询问（docs/05 §3.5）
+		return g.ask(ctx, tool, path, "工作区外写入", preview, "high")
+	}
+	return nil
+}
+
+// CheckCommand 判定一条命令。
+func (g *Gate) CheckCommand(ctx context.Context, cmd string) error {
+	if g.Mode == ModePlan {
+		return fmt.Errorf("当前处于 plan 模式（只读），不执行会改变状态的命令")
+	}
+	dec := AnalyzeCommand(cmd)
+	switch dec.Decision {
+	case Deny:
+		return fmt.Errorf("权限拒绝：%s（危险命令）", dec.Reason)
+	case Ask:
+		if g.Mode == ModeYolo {
+			// yolo 跳过常规确认，但危险命令已在上面 Deny
+			return nil
+		}
+		return g.ask(ctx, "Bash", cmd, dec.Reason, cmd, "medium")
+	}
+	return nil
+}
+
+func (g *Gate) ask(ctx context.Context, tool, target, reason, preview, risk string) error {
+	if g.Approver == nil {
+		// 无 UI（单次任务/测试）：默认拒绝，避免静默写入
+		return fmt.Errorf("需要确认但无交互界面：%s %s", tool, target)
+	}
+	ch := g.Approver.Approve(ctx, ApprovalRequest{
+		Tool: tool, Target: target, Reason: reason, Preview: preview, Risk: risk,
+	})
+	switch ch {
+	case ChoiceYes:
+		return nil
+	case ChoiceAlwaysDir:
+		g.Guard.GrantDir(dirOf(target))
+		return nil
+	case ChoiceStop:
+		return fmt.Errorf("用户拒绝并停止：%s", target)
+	default:
+		return fmt.Errorf("用户拒绝：%s %s", tool, target)
+	}
+}
+
+func dirOf(p string) string {
+	d := p
+	for i := len(p) - 1; i >= 0; i-- {
+		if p[i] == '/' || p[i] == '\\' {
+			d = p[:i]
+			break
+		}
+	}
+	if d == "" {
+		d = "."
+	}
+	return d
+}

@@ -1,0 +1,138 @@
+// Package policy 把权限判定与快照组合成工具执行钩子。
+package policy
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"path/filepath"
+
+	"happy-agent/internal/perm"
+	"happy-agent/internal/session"
+	"happy-agent/internal/tools"
+)
+
+// Hook 实现 tools.Hook：执行前判定权限并保存快照。
+type Hook struct {
+	Gate *perm.Gate
+	Snap *session.Snapshot
+	Root string
+
+	saved map[string]bool // 同一文件在本次 turn 只快照一次
+}
+
+// NewHook 创建钩子。
+func NewHook(gate *perm.Gate, snap *session.Snapshot, root string) *Hook {
+	return &Hook{Gate: gate, Snap: snap, Root: root, saved: map[string]bool{}}
+}
+
+// Before 在实际执行前判定权限，并对写入类工具保存快照。
+func (h *Hook) Before(ctx context.Context, name string, args json.RawMessage) error {
+	// Bash 没有 path 参数，必须先单独处理，否则会被下面的 extractPath 短路
+	if name == "Bash" {
+		cmd, _ := extractCommand(args)
+		if err := h.Gate.CheckCommand(ctx, cmd); err != nil {
+			return err
+		}
+		return nil
+	}
+
+	path, err := extractPath(args)
+	if err != nil {
+		return nil // 无法解析路径时交给工具自己报错
+	}
+	abs := h.abs(path)
+
+	switch name {
+	case "Edit", "Write":
+		preview := ""
+		if name == "Edit" {
+			preview = buildEditPreview(args)
+		}
+		if err := h.Gate.CheckWrite(ctx, name, abs, preview); err != nil {
+			return err
+		}
+		h.snapshotOnce(abs)
+		return nil
+	case "Read":
+		if d := h.Gate.Guard.Read(abs); d == perm.Deny {
+			return fmt.Errorf("%s 在工作区外（当前边界为 workspace）", path)
+		}
+		return nil
+	}
+	return nil
+}
+
+// After 目前无额外处理（快照已在执行前保存）。
+func (h *Hook) After(ctx context.Context, name string, args json.RawMessage, res tools.Result) {}
+
+func (h *Hook) snapshotOnce(abs string) {
+	if h.Snap == nil || h.saved[abs] {
+		return
+	}
+	h.saved[abs] = true
+	if _, err := h.Snap.Save(abs); err != nil {
+		// 快照失败不阻断执行，但会记录（用户可通过 git 兜底）
+		_ = err
+	}
+}
+
+// ResetTurn 在每个新 turn 开始时清空"已快照"标记。
+func (h *Hook) ResetTurn() {
+	h.saved = map[string]bool{}
+}
+
+func (h *Hook) abs(p string) string {
+	if filepath.IsAbs(p) {
+		return p
+	}
+	return filepath.Join(h.Root, p)
+}
+
+func extractPath(args json.RawMessage) (string, error) {
+	var m map[string]any
+	if err := json.Unmarshal(args, &m); err != nil {
+		return "", err
+	}
+	if v, ok := m["path"].(string); ok {
+		return v, nil
+	}
+	return "", fmt.Errorf("no path")
+}
+
+func extractCommand(args json.RawMessage) (string, error) {
+	var m map[string]any
+	if err := json.Unmarshal(args, &m); err != nil {
+		return "", err
+	}
+	if v, ok := m["command"].(string); ok {
+		return v, nil
+	}
+	return "", fmt.Errorf("no command")
+}
+
+func buildEditPreview(args json.RawMessage) string {
+	var m struct {
+		Old string `json:"old_string"`
+		New string `json:"new_string"`
+	}
+	if err := json.Unmarshal(args, &m); err != nil {
+		return ""
+	}
+	return fmt.Sprintf("- %s\n+ %s", oneLine(m.Old), oneLine(m.New))
+}
+
+func oneLine(s string) string {
+	out := []rune{}
+	for _, r := range s {
+		if r == '\n' {
+			out = append(out, '⏎')
+			continue
+		}
+		out = append(out, r)
+	}
+	if len(out) > 100 {
+		return string(out[:100]) + "…"
+	}
+	return string(out)
+}

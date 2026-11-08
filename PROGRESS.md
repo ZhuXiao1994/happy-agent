@@ -37,10 +37,34 @@
 - 真实连通性验证：HTTP 200；单轮问答正常；真实工具调用（Grep → 回答 `cmd\happy\main.go`）成功
 - 配置单测：多 provider 选择 / 环境变量覆盖 / 未定义 provider 报错
 
+## 里程碑 2 · 第 3 周：写工具 + 权限 + 快照 —— 已达成
+
+### 已实现
+
+| 包 | 内容 |
+|---|---|
+| `internal/perm` | 路径守卫（边界/符号链接/前缀陷阱/系统保护目录）、命令分析（硬 Deny + 子命令拆分 + 命令替换）、Gate（模式 × 权限判定） |
+| `internal/policy` | 把 Gate + Snapshot 组合成工具执行钩子 |
+| `internal/session` | 文件快照与回滚（新建文件回滚 = 删除） |
+| `internal/tools` | Edit（精确替换 + 唯一性 + 最近匹配提示）、Write、Bash（平台分派、超时、退出码、中文编码） |
+| `internal/tui` | ConsoleApprover（交互确认）/ AutoApprover / DenyApprover |
+
+### 验证证据
+
+- 58 项测试全绿（新增 perm 13 + policy 6 + session 2 + 写工具 9）
+- **安全测试全红**：S1 路径逃逸、S2 符号链接、S4 `rm -rf /`、S5 `curl|sh`、S6 复合命令、S7 git reset、S17 系统目录
+- **真实 e2e**：模型自主 `Read` → `Edit` → `Bash` 运行验证 → 输出 `hello world`，文件确实被正确修改
+- 中文输出编码在 Windows 实测通过
+
+### 开发中发现并修复的真实 bug
+
+1. **Bash 完全绕过权限检查**：hook 先提取 `path`，Bash 无该参数直接短路返回，命令分析从未执行。由 `TestHookYoloDeniesDangerousCommand` 捕获。
+2. **管道危险命令漏检**：拆分 `curl ... | sh` 后两侧分开，正则看不到管道组合。改为先整体判定再拆分判定。
+
 ## 已知缺口（后续里程碑）
 
 - 会话持久化与 `--last` 尚未实现（当前提示"后续里程碑"）
-- 写工具 Edit / Write / Bash 与权限系统未实现（第 3 周）
+- ~~写工具 Edit / Write / Bash 与权限系统~~（第 3 周已完成）
 - 完整 TUI（viewport / 卡片 / 权限弹窗 / 绿色主题 / 欢迎页）未实现
 - repo map、上下文压缩、subagent（第 4 周）
 - 破甲栈、MCP（第 5 周）
