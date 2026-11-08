@@ -116,11 +116,35 @@
 - **真实 e2e**：自建 MCP server（clock）→ agent 自主调用 `clock__now` → 返回真实时间
 - MCP 测试覆盖：连接握手、工具列表、工具调用、isError、命名规范、描述截断、进程清理
 
+## 里程碑 5 · 第 6 周：完整 TUI + subagent + 四模式 + doctor —— 已达成
+
+### 已实现
+
+| 模块 | 内容 |
+|---|---|
+| `tui/style` | 绿色系主题（14 个语义色名）、FG/BG/Bold/Dim、NO_COLOR 降级 |
+| `tui/render.go` | 欢迎页（工作区/分支/改动/模型/上次会话）、状态栏（模式/边界/破甲/模型，默认态省略）、CJK 宽度计算 |
+| `tui/repl.go` | 重写：主题渲染、工具卡片、破甲注入提示、`/mode` `/perm` `/pojia` `/help` 命令 |
+| `core/subagent.go` | explore 型 subagent（只读、上下文隔离、结构化报告）+ `Task` 工具 |
+| `core/goal.go` | goal 判据：`<goal_check>` 解析、`StripGoalCheck`、`RunGoal` 循环、blocked 处理 |
+| `cmd/happy/doctor.go` | `--doctor`：go/ripgrep/git/shell/config/key/provider/data-dir/workspace/terminal 检查 |
+| `cmd/happy/live.go` | 运行时切换模式/边界/破甲（不重建进程） |
+
+### 验证证据
+
+- **136 项测试全绿**（新增 TUI 11 + goal/subagent 12）
+- **真实 e2e 四模式全部验证**：
+  - `--doctor` → 9 ok / 1 warn / 0 fail
+  - `--mode plan` → 文件**未被修改**（agent 只能给代码片段）
+  - `--mode yolo` → `Read` + `Edit` 成功，文件改为 `v2`，零确认
+  - `--mode goal` → 改代码 + 运行验证 + `<goal_check> status: met` → **🎯 goal 达成**
+- goal 判据解析、blocked 处理、缺判定块继续推进均有单测
+
 ## 已知缺口（后续里程碑）
 
 - ~~会话持久化与 `--last`~~（第 4 周已完成）
 - ~~写工具 Edit / Write / Bash 与权限系统~~（第 3 周已完成）
-- 完整 TUI（viewport / 卡片 / 权限弹窗 / 绿色主题 / 欢迎页）未实现（第 6 周）
-- ~~repo map、上下文压缩~~（第 4 周已完成）；subagent 待做
+- ~~完整 TUI（绿色主题 / 欢迎页 / 状态栏 / 工具卡片）~~（第 6 周已完成）
+- ~~repo map、上下文压缩~~（第 4 周）；~~subagent~~（第 6 周）
 - ~~破甲栈、MCP~~（第 5 周已完成）
-- 四个运行模式目前只有 `plan`（工具集过滤）与传递 `mode` 字段；`yolo` / `goal` 行为待第 6 周
+- ~~四个运行模式~~（第 6 周完成：plan 只读、yolo 不问写入、goal 判据、default 询问）

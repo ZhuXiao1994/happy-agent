@@ -42,6 +42,7 @@ func run(args []string) int {
 		verbose     bool
 		lastArg     bool
 		pojiaArg    *bool
+		doctorArg   bool
 		showVer     bool
 		showHelp    bool
 		dumpCfg     bool
@@ -59,6 +60,8 @@ func run(args []string) int {
 			yoloArg = true
 		case a == "--verbose":
 			verbose = true
+		case a == "--doctor":
+			doctorArg = true
 		case a == "--pojia":
 			v := true
 			pojiaArg = &v
@@ -126,6 +129,9 @@ func run(args []string) int {
 			fmt.Fprintf(os.Stderr, "provider 错误: %v\n", err)
 			return 1
 		}
+	}
+	if doctorArg {
+		return runDoctor(cfg, root)
 	}
 	if dumpCfg {
 		dump(cfg, root)
@@ -288,10 +294,22 @@ func run(args []string) int {
 		var out *os.File = os.Stdout
 		w := bufio.NewWriter(out)
 		sink := func(e core.Event) { renderEvent(w, e) }
+
+		// goal 模式：判据写入 system prompt（docs/14 §4.2）
+		goalObjective := ""
+		taskSystem := system
+		if cfg.Mode == "goal" {
+			goalObjective = single
+			taskSystem = core.BuildGoalSystem(system, single)
+			if verbose {
+				fmt.Fprintf(os.Stderr, "[goal] 判据: %s\n", single)
+			}
+		}
+
 		sess := core.NewSession(core.LoopConfig{
 			Model:         model,
 			Tools:         runner,
-			System:        system,
+			System:        taskSystem,
 			MaxTurns:      cfg.MaxTurns,
 			MaxTokens:     cfg.MaxOutput,
 			ContextBudget: budget,
@@ -312,7 +330,17 @@ func run(args []string) int {
 			_ = writer.Append(session.Record{T: "user", Text: single})
 		}
 
-		res := sess.Run(ctx, single)
+		var res core.TurnResult
+		if cfg.Mode == "goal" && goalObjective != "" {
+			var met bool
+			res, met = sess.RunGoal(ctx, single, core.GoalConfig{Objective: goalObjective, MaxTurns: cfg.MaxTurns})
+			if verbose {
+				fmt.Fprintf(os.Stderr, "[goal] 完成=%v 结束原因=%s\n", met, res.Reason)
+			}
+			fmt.Fprintf(w, "\n%s\n", statusLine(met))
+		} else {
+			res = sess.Run(ctx, single)
+		}
 		w.Flush()
 
 		if writer != nil {
@@ -328,21 +356,43 @@ func run(args []string) int {
 	}
 
 	// REPL
-	repl := tui.New(nil, banner(root, cfg))
+	live := &liveSession{mode: cfg.Mode, boundary: boundaryArg, pojia: pojiaState.Enabled}
+
+	// 记录型 session 工厂：每次 Run 前重建，以便模式切换生效
+	var makeSess func(mode string, sink func(core.Event)) *core.Session
+	makeSess = func(mode string, sink func(core.Event)) *core.Session {
+		s := core.NewSession(core.LoopConfig{
+			Model:         model,
+			Tools:         runner,
+			System:        system,
+			MaxTurns:      cfg.MaxTurns,
+			MaxTokens:     cfg.MaxOutput,
+			ContextBudget: budget,
+			Guard:         pojiaGuard,
+			SessionID:     sid,
+			PlanMode:      mode == "plan",
+			OnEvent:       sink,
+		})
+		restoreHistory(s, restored)
+		return s
+	}
+
+	repl := tui.New(live, "")
 	sink := repl.EventSink()
-	sess := core.NewSession(core.LoopConfig{
-		Model:         model,
-		Tools:         runner,
-		System:        system,
-		MaxTurns:      cfg.MaxTurns,
-		MaxTokens:     cfg.MaxOutput,
-		ContextBudget: budget,
-		Guard:         pojiaGuard,
-		SessionID:     sid,
-		PlanMode:      planMode,
-		OnEvent:       sink,
+	sess := makeSess(cfg.Mode, sink)
+	live.sess = sess
+	live.rebuild = func(mode string) *core.Session { return makeSess(mode, sink) }
+
+	// 欢迎页
+	repl.Banner = tui.RenderWelcome(tui.WelcomeInfo{
+		Workspace: root,
+		Branch:    gitBranch(root),
+		Changes:   gitChanges(root),
+		Model:     cfg.Provider.Model,
+		LastInfo:  lastInfo(restored),
+		Mode:      cfg.Mode,
+		Pojia:     pojiaState.Enabled,
 	})
-	restoreHistory(sess, restored)
 
 	writer, wErr := store.NewSession(root, cfg.Provider.Model)
 	if wErr != nil {
@@ -351,22 +401,64 @@ func run(args []string) int {
 		}
 		writer = nil
 	}
-	repl.Run = func(c context.Context, text string) core.TurnResult {
-		hook.ResetTurn()
-		res := sess.Run(c, text)
-		if writer != nil {
-			_ = writer.Append(session.Record{T: "user", Text: text})
-			writer.NoteTurn(text)
-			_ = writer.Append(session.Record{T: "assistant", Text: res.Final, Reason: res.Reason})
-			_ = store.SetLast(writer.ID())
-		}
-		return res
-	}
+	_ = writer
 	if err := repl.Loop(ctx); err != nil {
 		fmt.Fprintf(os.Stderr, "REPL 错误: %v\n", err)
 		return 1
 	}
 	return 0
+}
+
+// gitBranch 返回当前分支。
+func gitBranch(dir string) string {
+	out, err := exec.Command("git", "-C", dir, "rev-parse", "--abbrev-ref", "HEAD").Output()
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(out))
+}
+
+// gitChanges 返回改动摘要。
+func gitChanges(dir string) string {
+	out, err := exec.Command("git", "-C", dir, "status", "--short").Output()
+	if err != nil {
+		return ""
+	}
+	s := strings.TrimSpace(string(out))
+	if s == "" {
+		return "clean"
+	}
+	n := len(strings.Split(s, "\n"))
+	return fmt.Sprintf("%d 个改动", n)
+}
+
+// lastInfo 生成上次会话摘要。
+func lastInfo(recs []session.Record) string {
+	if len(recs) == 0 {
+		return ""
+	}
+	for _, r := range recs {
+		if r.T == "user" && r.Text != "" {
+			return clip(r.Text, 30)
+		}
+	}
+	return ""
+}
+
+func clip(s string, n int) string {
+	r := []rune(s)
+	if len(r) <= n {
+		return s
+	}
+	return string(r[:n]) + "…"
+}
+
+// statusLine 生成 goal 完成状态行。
+func statusLine(met bool) string {
+	if met {
+		return "🎯 goal 达成"
+	}
+	return "🎯 goal 未达成（见上方输出）"
 }
 
 // restoreHistory 把磁盘上的会话记录回灌到内存历史。

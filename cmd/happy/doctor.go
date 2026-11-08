@@ -1,0 +1,126 @@
+package main
+
+import (
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+
+	"happy-agent/internal/config"
+	"happy-agent/internal/tui"
+	"happy-agent/internal/tui/style"
+)
+
+// runDoctor 检查环境（docs/10 §2 第 6 周）。
+func runDoctor(cfg *config.Config, root string) int {
+	style.Init(false)
+	ok := 0
+	warn := 0
+	fail := 0
+
+	line := func(status, name, detail string) {
+		var mark string
+		switch status {
+		case "ok":
+			mark = style.FG(style.Accent, "  ok  ")
+			ok++
+		case "warn":
+			mark = style.FG(style.Warn, " warn ")
+			warn++
+		default:
+			mark = style.FG(style.Error, " fail ")
+			fail++
+		}
+		fmt.Printf("%s %-22s %s\n", mark, name, style.FG(style.Muted, detail))
+	}
+
+	fmt.Println(style.FG(style.Accent, style.Bold("\nhappy doctor")) + "\n")
+
+	// Go 运行时
+	line("ok", "go", runtime.Version()+" "+runtime.GOOS+"/"+runtime.GOARCH)
+
+	// ripgrep（Grep 工具优先用）
+	if p, err := exec.LookPath("rg"); err == nil {
+		line("ok", "ripgrep", p)
+	} else {
+		line("warn", "ripgrep", "未找到，Grep 将使用内置实现（较慢）")
+	}
+
+	// git
+	if p, err := exec.LookPath("git"); err == nil {
+		line("ok", "git", p)
+	} else {
+		line("warn", "git", "未找到，git 信息不可用")
+	}
+
+	// shell
+	if runtime.GOOS == "windows" {
+		if p, err := exec.LookPath("pwsh.exe"); err == nil {
+			line("ok", "shell", "pwsh: "+p)
+		} else if p, err := exec.LookPath("powershell.exe"); err == nil {
+			line("ok", "shell", "powershell: "+p)
+		} else {
+			line("warn", "shell", "未找到 pwsh，将回退到 cmd.exe")
+		}
+	} else {
+		if p, err := exec.LookPath("bash"); err == nil {
+			line("ok", "shell", p)
+		} else {
+			line("fail", "shell", "未找到 bash")
+		}
+	}
+
+	// 配置
+	home := happyHome()
+	cfgPath := filepath.Join(home, "config.toml")
+	if _, err := os.Stat(cfgPath); err == nil {
+		line("ok", "config", cfgPath)
+	} else {
+		line("warn", "config", cfgPath+" 不存在，使用内置默认值")
+	}
+
+	// provider / key
+	if cfg.Provider.APIKey != "" {
+		line("ok", "api key", fmt.Sprintf("%s (%s)", cfg.Provider.Name, maskKey(cfg.Provider.APIKey)))
+	} else if needsKey(cfg.Provider.BaseURL) {
+		line("fail", "api key", "未设置；请配置 api_key 或环境变量 "+cfg.Provider.APIKeyEnv)
+	} else {
+		line("ok", "api key", "本地端点不需要")
+	}
+	line("ok", "provider", cfg.Provider.BaseURL+" · "+cfg.Provider.Model)
+
+	// 数据目录可写
+	probe := filepath.Join(home, ".doctor-probe")
+	if err := os.MkdirAll(probe, 0o755); err != nil {
+		line("fail", "data dir", home+" 不可写: "+err.Error())
+	} else {
+		os.RemoveAll(probe)
+		line("ok", "data dir", home)
+	}
+
+	// 工作区
+	if _, err := os.Stat(root); err != nil {
+		line("fail", "workspace", root+" 不存在")
+	} else {
+		line("ok", "workspace", root)
+	}
+
+	// 终端
+	if noColor() {
+		line("warn", "terminal", "无颜色支持（NO_COLOR 或 TERM=dumb）")
+	} else {
+		line("ok", "terminal", "支持颜色")
+	}
+
+	fmt.Printf("\n%d ok, %d warn, %d fail\n\n", ok, warn, fail)
+	if fail > 0 {
+		return 1
+	}
+	return 0
+}
+
+func noColor() bool { return tui.ColorEnabled() == false }
+
+var _ = strings.TrimSpace
