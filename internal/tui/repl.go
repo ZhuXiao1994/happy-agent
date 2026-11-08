@@ -90,6 +90,22 @@ func (r *REPL) EventSink() func(core.Event) {
 				}
 				r.out.Flush()
 			}
+		case core.EvPojiaInjected:
+			if streaming {
+				fmt.Fprintln(r.out)
+				streaming = false
+			}
+			preview := ""
+			if e.Text != nil {
+				runes := []rune(e.Text.Delta)
+				if len(runes) > 40 {
+					preview = string(runes[:40]) + "…"
+				} else {
+					preview = string(runes)
+				}
+			}
+			fmt.Fprintf(r.out, "  ↻ 破甲注入: %s\n", preview)
+			r.out.Flush()
 		case core.EvError:
 			if e.Err != nil {
 				fmt.Fprintf(r.out, "\n[错误: %v]\n", e.Err)

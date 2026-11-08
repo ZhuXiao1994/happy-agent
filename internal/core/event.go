@@ -14,6 +14,7 @@ const (
 	EvUsage
 	EvTurnFinished
 	EvError
+	EvPojiaInjected // 破甲注入（docs/11 §8）
 )
 
 // Event 是 core -> UI 的单向事件。UI 只读不改。

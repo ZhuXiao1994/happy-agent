@@ -27,10 +27,28 @@ type LoopConfig struct {
 	ContextBudget int
 	// RequestHook 在每次请求前被调用，可用于测试或统计。
 	RequestHook func(req ModelRequest)
+	// Guard 是可选的破甲 guard（docs/11 §6）。为 nil 时不启用。
+	Guard Guard
+	// SessionID 用于 guard 计数隔离。
+	SessionID string
 	MaxTurns    int // 0 => 200
 	MaxTokens   int // 单次输出上限
 	PlanMode    bool // true => 只暴露只读工具
 	OnEvent     func(Event)
+}
+
+// Guard 是 core 依赖的破甲接口（由 pojia.Guard 实现）。
+type Guard interface {
+	// ShouldRecover 判定是否应注入续命；返回注入文本与是否注入。
+	ShouldRecover(sessionID string, turn int, assistantText string) (text string, ok bool)
+	// Refund 在注入失败时归还计数。
+	Refund(sessionID string)
+	// ShouldContinue 判定是否应注入"继续"（截断场景）。
+	ShouldContinue(sessionID string, turn int, reason string) bool
+	// ContinueText 返回续跑文本。
+	ContinueText() string
+	// ResetTurn 新 turn 开始时重置每轮计数。
+	ResetTurn(sessionID string)
 }
 
 // Session 是一次对话的可运行单元。
@@ -137,9 +155,36 @@ func (s *Session) Run(ctx context.Context, userText string) TurnResult {
 
 		// T1：无工具调用 => 本轮完成
 		if len(res.ToolCalls) == 0 {
+			// 破甲：先判拒绝/降级形态，再决定是否结束（docs/11 §4.2）
+			if s.cfg.Guard != nil && res.Stop != "length" {
+				if text, ok := s.cfg.Guard.ShouldRecover(s.cfg.SessionID, s.turn, res.Text); ok {
+					notice := Message{
+						Role:      RoleUser,
+						Text:      text,
+						Meta:      Meta{Timestamp: now(), Synthetic: true, Origin: Origin{Kind: "pojia", Form: "refusal-recover"}},
+					}
+					s.history.Append(notice)
+					s.emit(Event{Kind: EvPojiaInjected, Turn: s.turn, Text: &TextDelta{Delta: text}})
+					continue
+				}
+			}
 			r := TurnResult{Reason: "completed", Final: res.Text, TurnsRun: turnsRun}
 			s.emit(Event{Kind: EvTurnFinished, Finished: &r})
 			return r
+		}
+
+		// T8 截断的处理：模型被 max_tokens 截断时不追加 user 消息，直接再请求（docs/02 §5.3）
+		// 破甲 guard 在截断时注入"继续"（docs/11 §4.5）
+		if res.Stop == "length" && s.cfg.Guard != nil {
+			if s.cfg.Guard.ShouldContinue(s.cfg.SessionID, s.turn, "max-tokens") {
+				notice := Message{
+					Role: RoleUser,
+					Text: s.cfg.Guard.ContinueText(),
+					Meta: Meta{Timestamp: now(), Synthetic: true, Origin: Origin{Kind: "pojia", Form: "continue"}},
+				}
+				s.history.Append(notice)
+				s.emit(Event{Kind: EvPojiaInjected, Turn: s.turn, Text: &TextDelta{Delta: s.cfg.Guard.ContinueText()}})
+			}
 		}
 
 		// 执行工具并回填

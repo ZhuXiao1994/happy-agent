@@ -17,6 +17,7 @@ import (
 	"happy-agent/internal/llm"
 	"happy-agent/internal/llm/openai"
 	"happy-agent/internal/perm"
+	"happy-agent/internal/pojia"
 	"happy-agent/internal/policy"
 	"happy-agent/internal/prompt"
 	"happy-agent/internal/repomap"
@@ -39,6 +40,7 @@ func run(args []string) int {
 		yoloArg     bool
 		verbose     bool
 		lastArg     bool
+		pojiaArg    *bool
 		showVer     bool
 		showHelp    bool
 		dumpCfg     bool
@@ -56,6 +58,12 @@ func run(args []string) int {
 			yoloArg = true
 		case a == "--verbose":
 			verbose = true
+		case a == "--pojia":
+			v := true
+			pojiaArg = &v
+		case a == "--no-pojia":
+			v := false
+			pojiaArg = &v
 		case a == "--last":
 			lastArg = true
 		case a == "--boundary" && i+1 < len(args):
@@ -169,7 +177,16 @@ func run(args []string) int {
 
 	planMode := cfg.Mode == "plan"
 
-	system := prompt.Build(prompt.Env{
+	// 破甲：加载状态与文本
+	pojiaStore := pojia.NewStore(happyHome())
+	pojia.SetTextDir(filepath.Join(happyHome(), "pojia"))
+	pojiaState := pojiaStore.Get()
+	if pojiaArg != nil {
+		pojiaState.Enabled = *pojiaArg
+		pojiaState = pojiaStore.Set(pojiaState)
+	}
+
+	middle := prompt.Build(prompt.Env{
 		CWD:     root,
 		OS:      runtime.GOOS,
 		Arch:    runtime.GOARCH,
@@ -177,17 +194,29 @@ func run(args []string) int {
 		GitInfo: gitInfo(root),
 	})
 
-	// repo map：附加到 system prompt（docs/04 §2）
+	// repo map：附加到中间块（docs/04 §2）
 	if !planMode && cfg.RepoMap {
 		if rm, err := repomap.Build(root); err == nil {
 			if text := rm.Render(cfg.RepoMapBudget); text != "" {
-				system += "\n\n" + text
+				middle += "\n\n" + text
 				if verbose {
 					f, s := rm.Stats()
 					fmt.Fprintf(os.Stderr, "[repomap] %d 文件, %d 符号\n", f, s)
 				}
 			}
 		}
+	}
+
+	// 破甲组装：persona + middle + anchor（docs/11 §2.3）
+	system := pojia.BuildText(pojiaState, middle)
+	if verbose && pojiaState.Enabled {
+		fmt.Fprintf(os.Stderr, "[pojia] 已启用（persona=%v anchor=%v guard=%v profile=%s）\n",
+			pojiaState.Persona, pojiaState.Anchor, pojiaState.Guard, pojiaState.Profile)
+	}
+
+	var pojiaGuard core.Guard
+	if pojiaState.Enabled && pojiaState.Guard {
+		pojiaGuard = pojia.AsGuard(pojia.NewGuard(pojia.DefaultConfig()))
 	}
 
 	ctx := context.Background()
@@ -203,6 +232,7 @@ func run(args []string) int {
 	// 会话持久化
 	store := session.NewStore(happyHome(), root)
 	_ = store.Ensure(root)
+	sid := fmt.Sprintf("s%d", time.Now().UnixNano())
 
 	var restored []session.Record
 	if lastArg {
@@ -234,6 +264,8 @@ func run(args []string) int {
 			MaxTurns:      cfg.MaxTurns,
 			MaxTokens:     cfg.MaxOutput,
 			ContextBudget: budget,
+			Guard:         pojiaGuard,
+			SessionID:     sid,
 			PlanMode:      planMode,
 			OnEvent:       sink,
 		})
@@ -274,6 +306,8 @@ func run(args []string) int {
 		MaxTurns:      cfg.MaxTurns,
 		MaxTokens:     cfg.MaxOutput,
 		ContextBudget: budget,
+		Guard:         pojiaGuard,
+		SessionID:     sid,
 		PlanMode:      planMode,
 		OnEvent:       sink,
 	})
@@ -443,6 +477,17 @@ func renderEvent(w *bufio.Writer, e core.Event) {
 		if e.Finished != nil && e.Finished.Reason != "completed" {
 			fmt.Fprintf(w, "\n[%s]\n", e.Finished.Reason)
 		}
+	case core.EvPojiaInjected:
+		preview := ""
+		if e.Text != nil {
+			runes := []rune(e.Text.Delta)
+			if len(runes) > 40 {
+				preview = string(runes[:40]) + "…"
+			} else {
+				preview = string(runes)
+			}
+		}
+		fmt.Fprintf(w, "\n  ↻ 破甲注入: %s\n", preview)
 	case core.EvError:
 		if e.Err != nil {
 			fmt.Fprintf(w, "\n[错误: %v]\n", e.Err)
