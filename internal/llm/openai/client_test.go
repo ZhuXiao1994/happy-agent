@@ -1,6 +1,8 @@
 package openai
 
 import (
+	"errors"
+	"strings"
 	"context"
 	"fmt"
 	"net/http"
@@ -149,5 +151,26 @@ func TestContextCancel(t *testing.T) {
 	}
 	if ctx.Err() == nil {
 		t.Fatal("ctx 应已取消")
+	}
+}
+
+func TestFriendlyConnErrLocal(t *testing.T) {
+	err := friendlyConnErr("http://127.0.0.1:11434/v1", errors.New("connection refused"))
+	msg := err.Error()
+	for _, want := range []string{"本地模型端点", "ollama serve", "排查"} {
+		if !strings.Contains(msg, want) {
+			t.Fatalf("本地端点错误应含 %q: %s", want, msg)
+		}
+	}
+}
+
+func TestFriendlyConnErrRemote(t *testing.T) {
+	err := friendlyConnErr("https://api.example.com/v1", errors.New("timeout"))
+	msg := err.Error()
+	if strings.Contains(msg, "ollama") {
+		t.Fatalf("远程端点不应提 ollama: %s", msg)
+	}
+	if !strings.Contains(msg, "dump-config") {
+		t.Fatalf("应提示查看配置: %s", msg)
 	}
 }

@@ -27,6 +27,7 @@ type liveSession struct {
 	undo   *undoStack
 	store  *session.Store
 	loader func(recs []session.Record) *core.Session
+	writer *session.Writer // 会话记录（REPL 路径必须落盘）
 
 	// goal 模式（docs/14 §4）
 	goalObjective string
@@ -40,12 +41,18 @@ func (l *liveSession) Run(ctx context.Context, text string) core.TurnResult {
 	s := l.sess
 	mode := l.mode
 	goalObj := l.goalObjective
+	w := l.writer
 	l.mu.Unlock()
 
+	// 记录用户输入（REPL 路径必须落盘，否则 --last 无效）
+	if w != nil {
+		_ = w.Append(session.Record{T: "user", Text: text})
+	}
+
+	var res core.TurnResult
 	if mode == "goal" {
 		obj := goalObj
 		if obj == "" {
-			// 进入 goal 模式后第一条消息即判据（docs/14 §4.2 方式二）
 			obj = text
 			l.mu.Lock()
 			l.goalObjective = obj
@@ -54,13 +61,31 @@ func (l *liveSession) Run(ctx context.Context, text string) core.TurnResult {
 				l.onGoalSet(obj)
 			}
 		}
-		res, met := s.RunGoal(ctx, text, core.GoalConfig{Objective: obj, MaxTurns: 200})
+		var met bool
+		res, met = s.RunGoal(ctx, text, core.GoalConfig{Objective: obj, MaxTurns: 200})
 		if l.onGoalDone != nil {
 			l.onGoalDone(met)
 		}
-		return res
+	} else {
+		res = s.Run(ctx, text)
 	}
-	return s.Run(ctx, text)
+
+	// 记录 assistant 输出并更新索引
+	if w != nil {
+		w.NoteTurn(text)
+		_ = w.Append(session.Record{T: "assistant", Text: res.Final, Reason: res.Reason})
+		if l.store != nil {
+			_ = l.store.SetLast(w.ID())
+		}
+	}
+	return res
+}
+
+// SetWriter 绑定会话写入器。
+func (l *liveSession) SetWriter(w *session.Writer) {
+	l.mu.Lock()
+	l.writer = w
+	l.mu.Unlock()
 }
 
 // SetGoalObjective 设定 goal 判据（/mode goal <判据>）。

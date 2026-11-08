@@ -164,7 +164,7 @@ func (c *Client) Stream(ctx context.Context, req llm.Request) (<-chan llm.Delta,
 
 	resp, err := c.HTTP.Do(httpReq)
 	if err != nil {
-		return nil, err
+		return nil, friendlyConnErr(c.BaseURL, err)
 	}
 	if resp.StatusCode != http.StatusOK {
 		defer resp.Body.Close()
@@ -235,8 +235,7 @@ func parseSSE(ctx context.Context, r io.Reader, ch chan<- llm.Delta) {
 	}
 }
 
-func mapFinish(s string) llm.StopReason {
-	switch s {
+func mapFinish(s string) llm.StopReason {	switch s {
 	case "stop":
 		return llm.StopEnd
 	case "length":
@@ -248,4 +247,18 @@ func mapFinish(s string) llm.StopReason {
 	default:
 		return llm.StopNone
 	}
+}
+
+// friendlyConnErr 把底层连接错误翻译成可操作提示（本地模型端点常见）。
+func friendlyConnErr(baseURL string, err error) error {
+	isLocal := strings.Contains(baseURL, "127.0.0.1") || strings.Contains(baseURL, "localhost")
+	if !isLocal {
+		return fmt.Errorf("无法连接模型端点 %s: %w\n"+
+			"请检查网络与 base_url 配置（happy --dump-config 可查看当前值）", baseURL, err)
+	}
+	return fmt.Errorf("无法连接本地模型端点 %s: %w\n"+
+		"排查：① 本地服务是否已启动（如 `ollama serve`）② 端口是否一致 "+
+		"③ 用 `curl %s/models` 确认可达\n"+
+		"注：本地小模型的工具调用支持有限，happy 当前按原生 tool calling 调用，未做提示词降级",
+		baseURL, err, strings.TrimSuffix(baseURL, "/"))
 }

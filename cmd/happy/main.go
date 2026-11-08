@@ -445,8 +445,10 @@ func run(args []string) int {
 			fmt.Fprintf(os.Stderr, "[session] 无法记录会话: %v\n", wErr)
 		}
 		writer = nil
+	} else {
+		live.SetWriter(writer)
+		defer writer.Close()
 	}
-	_ = writer
 	if err := repl.Loop(ctx); err != nil {
 		fmt.Fprintf(os.Stderr, "REPL 错误: %v\n", err)
 		return 1
@@ -562,6 +564,9 @@ func dump(cfg *config.Config, root string) {
 	fmt.Printf("modes.mode: %s\n", cfg.Mode)
 	fmt.Printf("limits.max_turns: %d\n", cfg.MaxTurns)
 	fmt.Printf("limits.max_output: %d\n", cfg.MaxOutput)
+	fmt.Printf("context.budget: %d\n", cfg.ContextBudget)
+	fmt.Printf("context.repo_map: %v (budget %d)\n", cfg.RepoMap, cfg.RepoMapBudget)
+	fmt.Printf("context.subagent: %v\n", cfg.Subagent)
 	if len(cfg.Providers) > 0 {
 		fmt.Print("已配置供应商: ")
 		names := make([]string, 0, len(cfg.Providers))
