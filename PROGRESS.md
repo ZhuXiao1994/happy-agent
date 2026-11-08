@@ -511,6 +511,38 @@ Unix 绝对路径、Windows 绝对路径、重定向写）全部被拦；工作�
 原因：编造场景依赖我的想象力，而对照文档依赖**文档的完整度**。
 文档里写了那么多「所有 X 都受 Y 约束」的承诺，逐条验证就能挖出缺口。
 
+## 里程碑 16 · 文档承诺逐条验证（权限部分）—— 全部成立
+
+延续上一轮的「对照文档审计」方法，本轮验证 `05-permissions.md` 的书面承诺。
+**结果全部成立，未发现新缺陷**（与上一轮发现安全漏洞形成对比）。
+
+### 已验证的承诺
+
+| 文档承诺 | 验证方式 | 结果 |
+|---|---|---|
+| §3.5「`yolo` 不能跳过越界写授权」 | `TestYoloCannotSkipOutOfWorkspaceWrite`（nil approver 下必须报错） | ✅ |
+| §3.5「`goal` 同样不能跳过」 | `TestGoalCannotSkipOutOfWorkspaceWrite` | ✅ |
+| §3.5 Bash 重定向写越界也要拦 | `TestYoloBashRedirectOutsideBlocked` | ✅ |
+| yolo 下工作区内写入应放行 | `TestYoloAllowsInsideWorkspaceWrite` | ✅ |
+| default 下工作区内写入要询问 | `TestDefaultAsksInsideWorkspace` | ✅ |
+| §3.6 系统保护目录写永久 Deny | 7 个路径（Windows/Program Files/boot/Recovery/ProgramData） | ✅ |
+| §3.6 系统目录**读**允许 | `TestSystemProtectedDirsReadable` | ✅ |
+| §3.6 普通用户目录不误伤 | `TestUserDirNotProtected` | ✅ |
+| §3.3 逃逸场景表（6 条） | `dotdot`/`system32`/`subdir`/前缀陷阱/**UNC 长路径**/工作区内绝对路径 | ✅ |
+
+### 另两项审计
+
+| 文档 | 承诺 | 结果 |
+|---|---|---|
+| `03` §4「所有工具输出走统一截断」 | Grep/Bash 直接调用 `truncate()`；Read 用分页、Glob 用 200 条上限、Edit/Write 返回短摘要 | **实质成立**（实现方式不同，效果一致） |
+| `04` §3.5「压缩后必须校验序列合法性」 | MicroCompact 路径显式 `Sanitize`；摘要路径在 `ReplaceWithSummary` 内部 `Sanitize` | ✅ |
+| 同上（最终判据） | `TestSummaryCompactionProducesUsableSequence`：压缩后逐条检查「tool 消息必有对应 tool_call」，并确认能继续驱动主循环 | ✅ |
+
+### 一个副作用（已清理）
+
+`Glob` 压力测试用 `os.MkdirTemp("")` 造了 1000 个文件，在当前沙箱下落进了仓库根目录。
+已全部删除。教训：**测试不要用系统临时目录写文件**，应用 `t.TempDir()`。
+
 ## 已知缺口（后续里程碑）
 
 - ~~会话持久化与 `--last`~~（第 4 周已完成）
