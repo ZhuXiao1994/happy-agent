@@ -1,0 +1,196 @@
+//go:build e2e
+
+package main
+
+// 交互路径回归测试：覆盖刻意的"异常路径"——MCP 崩溃、权限拒绝、
+// 跨进程 undo 等。这些路径平时不会被用户主动触发，但一旦出错
+// 就是挂起或崩溃，因此必须固化。
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+// TestMCPCrashDoesNotHang 验证 MCP server 崩溃时快速返回错误，不挂起。
+func TestMCPCrashDoesNotHang(t *testing.T) {
+	root := repoRoot(t)
+	bin := filepath.Join(root, "happy.exe")
+	if _, err := os.Stat(bin); err != nil {
+		t.Skipf("先 build: %v", err)
+	}
+
+	// 造一个收到 call 就退出的 MCP server
+	srvDir := t.TempDir()
+	writeMCPStub(t, srvDir, `os.Exit(3)`, "boom")
+	exe := filepath.Join(srvDir, "stub.exe")
+	buildStub(t, srvDir, exe)
+
+	home := t.TempDir()
+	cfg := "[[mcp.servers]]\nname = \"crash\"\ncommand = \"" +
+		strings.ReplaceAll(exe, `\`, `\\`) + "\"\nargs = []\nenabled = true\n"
+	os.WriteFile(filepath.Join(home, "config.toml"), []byte(cfg), 0o644)
+
+	// mock provider：第一轮要求调用工具，第二轮给出答案
+	var calls int32
+	mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := atomic.AddInt32(&calls, 1)
+		w.Header().Set("Content-Type", "text/event-stream")
+		if n == 1 {
+			fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"crash__boom\",\"arguments\":\"{}\"}}]}}]}\n\n")
+			fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n")
+		} else {
+			fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"已处理\"}}]}\n\n")
+			fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n")
+		}
+		fmt.Fprint(w, "data: [DONE]\n\n")
+	}))
+	defer mock.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, bin, "--root", t.TempDir(), "--yolo", "调用 crash__boom")
+	cmd.Env = append(os.Environ(),
+		"HAPPY_HOME="+home, "HAPPY_BASE_URL="+mock.URL, "HAPPY_MODEL=mock", "NO_COLOR=1")
+	out, _ := cmd.CombinedOutput()
+
+	if ctx.Err() != nil {
+		t.Fatalf("MCP 崩溃导致挂起（超时）:\n%s", out)
+	}
+	s := string(out)
+	if !strings.Contains(s, "已处理") && !strings.Contains(s, "失败") && !strings.Contains(s, "断开") {
+		t.Fatalf("应给出错误或继续，实得:\n%s", s)
+	}
+}
+
+// TestDeniedWriteDoesNotCrash 验证权限拒绝后进程正常结束（不崩溃、不死循环）。
+func TestDeniedWriteDoesNotCrash(t *testing.T) {
+	root := repoRoot(t)
+	bin := filepath.Join(root, "happy.exe")
+	if _, err := os.Stat(bin); err != nil {
+		t.Skipf("先 build: %v", err)
+	}
+
+	var calls int32
+	mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := atomic.AddInt32(&calls, 1)
+		w.Header().Set("Content-Type", "text/event-stream")
+		if n == 1 {
+			fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"Write\",\"arguments\":\"{\\\"path\\\":\\\"a.txt\\\",\\\"content\\\":\\\"x\\\"}\"}}]}}]}\n\n")
+			fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n")
+		} else {
+			fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"被拒绝了，我没改成\"}}]}\n\n")
+			fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n")
+		}
+		fmt.Fprint(w, "data: [DONE]\n\n")
+	}))
+	defer mock.Close()
+
+	ws := t.TempDir()
+	os.WriteFile(filepath.Join(ws, "a.txt"), []byte("原始"), 0o644)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	// single task + 管道 stdio → DenyApprover
+	cmd := exec.CommandContext(ctx, bin, "--root", ws, "--mode", "default", "写文件")
+	cmd.Env = append(os.Environ(),
+		"HAPPY_HOME="+t.TempDir(), "HAPPY_BASE_URL="+mock.URL, "HAPPY_MODEL=mock", "NO_COLOR=1")
+	out, _ := cmd.CombinedOutput()
+
+	if ctx.Err() != nil {
+		t.Fatalf("权限拒绝后挂起:\n%s", out)
+	}
+	// 文件必须未被修改
+	data, _ := os.ReadFile(filepath.Join(ws, "a.txt"))
+	if string(data) != "原始" {
+		t.Fatalf("被拒绝的写入却生效了: %q", data)
+	}
+	if n := atomic.LoadInt32(&calls); n > 5 {
+		t.Fatalf("拒绝后不应无限重试，实际调用了 %d 次", n)
+	}
+}
+
+// ---- 辅助 ----
+
+func repoRoot(t *testing.T) string {
+	t.Helper()
+	wd, _ := os.Getwd()
+	return filepath.Dir(filepath.Dir(wd))
+}
+
+// writeMCPStub 生成一个最小 MCP server 源码，onCall 是 tools/call 的处理语句。
+func writeMCPStub(t *testing.T, dir, onCall, toolName string) {
+	t.Helper()
+	src := `package main
+
+import (
+	"bufio"
+	"encoding/json"
+	"fmt"
+	"os"
+)
+
+type req struct {
+	JSONRPC string          ` + "`json:\"jsonrpc\"`" + `
+	ID      *int64          ` + "`json:\"id\"`" + `
+	Method  string          ` + "`json:\"method\"`" + `
+	Params  json.RawMessage ` + "`json:\"params\"`" + `
+}
+
+func main() {
+	sc := bufio.NewScanner(os.Stdin)
+	out := bufio.NewWriter(os.Stdout)
+	for sc.Scan() {
+		var r req
+		if json.Unmarshal(sc.Bytes(), &r) != nil || r.ID == nil {
+			continue
+		}
+		var res string
+		switch r.Method {
+		case "initialize":
+			res = ` + "`{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{},\"serverInfo\":{\"name\":\"stub\",\"version\":\"1\"}}`" + `
+		case "tools/list":
+			res = ` + "`" + `{"tools":[{"name":"TOOLNAME","description":"stub","inputSchema":{"type":"object","properties":{}}}]}` + "`" + `
+		case "tools/call":
+			ONCALL
+			res = ` + "`{\"content\":[{\"type\":\"text\",\"text\":\"ok\"}]}`" + `
+		default:
+			res = ` + "`{}`" + `
+		}
+		fmt.Fprintf(out, ` + "`{\"jsonrpc\":\"2.0\",\"id\":%d,\"result\":%s}`" + `+"\n", *r.ID, res)
+		out.Flush()
+	}
+}
+`
+	src = strings.ReplaceAll(src, "ONCALL", onCall)
+	src = strings.ReplaceAll(src, "TOOLNAME", toolName)
+	os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module stub\n\ngo 1.21\n"), 0o644)
+	os.WriteFile(filepath.Join(dir, "main.go"), []byte(src), 0o644)
+}
+
+func buildStub(t *testing.T, dir, out string) {
+	t.Helper()
+	cache := filepath.Join(dir, ".gocache")
+	tmp := filepath.Join(dir, ".gotmp")
+	os.MkdirAll(cache, 0o755)
+	os.MkdirAll(tmp, 0o755)
+	cmd := exec.Command("go", "build", "-o", out, ".")
+	cmd.Dir = dir
+	cmd.Env = append(os.Environ(), "GOCACHE="+cache, "GOTMPDIR="+tmp)
+	if b, err := cmd.CombinedOutput(); err != nil {
+		t.Skipf("构建 stub 失败: %v\n%s", err, b)
+	}
+}
+
+var _ = bufio.NewReader
+var _ = json.Marshal
