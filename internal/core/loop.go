@@ -29,6 +29,8 @@ type LoopConfig struct {
 	RequestHook func(req ModelRequest)
 	// Guard 是可选的破甲 guard（docs/11 §6）。为 nil 时不启用。
 	Guard Guard
+	// Summarizer 是第二级压缩用的模型（nil 则只做 MicroCompact）。
+	Summarizer *Summarizer
 	// SessionID 用于 guard 计数隔离。
 	SessionID string
 	MaxTurns    int // 0 => 200
@@ -56,7 +58,8 @@ type Session struct {
 	cfg      LoopConfig
 	history  *History
 	turn     int
-	compactor *Compactor
+	compactor   *Compactor
+	lastSummary string // 上一次压缩产出的摘要（累积用，docs/04 §3.6）
 }
 
 // NewSession 创建会话。
@@ -74,8 +77,9 @@ func NewSession(cfg LoopConfig) *Session {
 func (s *Session) History() *History { return s.history }
 
 // ensureBudget 在请求前做上下文压缩（docs/04 §3.1）。
+// 两级：① MicroCompact（免费）② 模型摘要（付费）。
 // 返回发往模型的消息列表。
-func (s *Session) ensureBudget() ([]Message, bool) {
+func (s *Session) ensureBudget(ctx context.Context) ([]Message, bool) {
 	msgs := s.history.Snapshot()
 	if s.cfg.ContextBudget <= 0 {
 		return msgs, false
@@ -84,16 +88,47 @@ func (s *Session) ensureBudget() ([]Message, bool) {
 		return msgs, false
 	}
 	before := tokensOf(msgs)
+	target := int(float64(s.cfg.ContextBudget) * 0.6)
+
 	// 第一级：MicroCompact（不花钱）
-	compacted, changed := s.compactor.MicroCompact(msgs, int(float64(s.cfg.ContextBudget)*0.6))
+	compacted, changed := s.compactor.MicroCompact(msgs, target)
 	if changed {
 		compacted = Sanitize(compacted)
 		s.history.ReplaceAll(compacted)
+	}
+
+	// 第二级：仍超预算则做模型摘要（docs/04 §3.3）
+	if tokensOf(s.history.Snapshot()) > target && s.cfg.Summarizer != nil {
+		if sum, err := s.compactWithSummary(ctx); err == nil && sum != "" {
+			s.emit(Event{Kind: EvCompacted, Turn: s.turn,
+				Text: &TextDelta{Delta: sum}})
+			changed = true
+		}
+	}
+
+	after := tokensOf(s.history.Snapshot())
+	if changed {
 		s.emit(Event{Kind: EvUsage, Turn: s.turn, Usage: &UsageInfo{
-			InputTokens: tokensOf(compacted), OutputTokens: before,
+			InputTokens: after, OutputTokens: before,
 		}})
 	}
 	return s.history.Snapshot(), changed
+}
+
+// compactWithSummary 用模型把旧历史压成交接摘要（docs/04 §3.4）。
+func (s *Session) compactWithSummary(ctx context.Context) (string, error) {
+	msgs := s.history.Snapshot()
+	head, tail := SplitForSummary(msgs, s.compactor.KeepRecentTurns)
+	if len(head) == 0 {
+		return "", nil
+	}
+	sum, err := s.cfg.Summarizer.Summarize(ctx, s.lastSummary, head)
+	if err != nil {
+		return "", err
+	}
+	s.lastSummary = sum
+	s.history.ReplaceAll(ReplaceWithSummary(sum, tail))
+	return sum, nil
 }
 
 // Run 处理一条用户消息，推进主循环直到自然完成或触发终止条件（docs/02 §3-4）。
@@ -122,7 +157,7 @@ func (s *Session) Run(ctx context.Context, userText string) TurnResult {
 		turnsRun++
 
 		// 上下文预算检查 + 压缩
-		msgs, _ := s.ensureBudget()
+		msgs, _ := s.ensureBudget(ctx)
 
 		specs := s.cfg.Tools.Specs()
 		if s.cfg.PlanMode {

@@ -18,8 +18,12 @@ type Hook struct {
 	Snap *session.Snapshot
 	Root string
 
-	saved map[string]bool // 同一文件在本次 turn 只快照一次
+	saved    map[string]bool // 同一文件在本次 turn 只快照一次
+	observer func(path string) // 每次写入前通知（用于 undo 栈，docs/08 §3.4）
 }
+
+// SetObserver 设置写入前观察者。
+func (h *Hook) SetObserver(f func(path string)) { h.observer = f }
 
 // NewHook 创建钩子。
 func NewHook(gate *perm.Gate, snap *session.Snapshot, root string) *Hook {
@@ -71,6 +75,10 @@ func (h *Hook) snapshotOnce(abs string) {
 		return
 	}
 	h.saved[abs] = true
+	if h.observer != nil {
+		h.observer(abs)
+		return
+	}
 	if _, err := h.Snap.Save(abs); err != nil {
 		// 快照失败不阻断执行，但会记录（用户可通过 git 兜底）
 		_ = err

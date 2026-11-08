@@ -140,6 +140,24 @@
   - `--mode goal` → 改代码 + 运行验证 + `<goal_check> status: met` → **🎯 goal 达成**
 - goal 判据解析、blocked 处理、缺判定块继续推进均有单测
 
+## 里程碑 6 · 补齐承诺但缺失的功能 —— 已达成
+
+上一轮汇报"项目完成"时遗漏了 5 个文档承诺过的功能，本轮补齐：
+
+| 缺口 | 状态 | 验证 |
+|---|---|---|
+| 第二级压缩（模型摘要） | ✅ | `summary.go`：`Summarizer`/`SplitForSummary`/`ReplaceWithSummary`，累积摘要 |
+| subagent 未接入 main | ✅ | 独立只读 registry + `Task` 工具，真实 LLM 调用成功 |
+| `/undo` 回滚 | ✅ | 跨进程持久化（`undo-index.json`），进程 A 改、进程 B 回滚实测通过 |
+| `/sessions` 会话切换 | ✅ | 列出历史会话 + `/resume <前缀>` |
+| goal 在 REPL 可用 | ✅ | `/mode goal <判据>`，判据写入 system prompt |
+
+### 本轮修复的 3 个真实 bug
+
+1. **快照备份文件重名覆盖**：同一文件多次快照用 `sha256(path)` 命名，后一次覆盖前一次，导致**多轮回滚失效**（回滚 2 轮只回到 1 轮前）。改为带递增序号。
+2. **`/undo` 跨进程丢失**：undo 栈只在内存，退出再开会话就回滚不了。改为持久化到 `undo-index.json`。
+3. **`RunGoal` 外层无限循环**：`RunGoal` 反复调用 `s.Run`，但自身没有总轮数上限——判据永不满足时会无限跑。加了 `outer > maxOuter` 保护。
+
 ## 已知缺口（后续里程碑）
 
 - ~~会话持久化与 `--last`~~（第 4 周已完成）

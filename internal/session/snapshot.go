@@ -35,6 +35,7 @@ func (s *Snapshot) dir() string {
 }
 
 // Save 在执行写操作前保存文件原内容。文件不存在时记录 Existed=false。
+// 备份文件名带递增序号，避免同一文件多次快照互相覆盖（否则多轮回滚会失效）。
 func (s *Snapshot) Save(path string) (*Entry, error) {
 	abs, err := filepath.Abs(path)
 	if err != nil {
@@ -57,8 +58,17 @@ func (s *Snapshot) Save(path string) (*Entry, error) {
 		return nil, err
 	}
 	sum := sha256.Sum256([]byte(abs))
-	name := hex.EncodeToString(sum[:8]) + filepath.Ext(abs)
-	backup := filepath.Join(s.dir(), name)
+	base := hex.EncodeToString(sum[:8])
+	// 找一个未被占用的备份名
+	var backup string
+	for i := 0; ; i++ {
+		name := fmt.Sprintf("%s-%d%s", base, i, filepath.Ext(abs))
+		candidate := filepath.Join(s.dir(), name)
+		if _, err := os.Stat(candidate); os.IsNotExist(err) {
+			backup = candidate
+			break
+		}
+	}
 	if err := os.WriteFile(backup, data, 0o600); err != nil {
 		return nil, err
 	}

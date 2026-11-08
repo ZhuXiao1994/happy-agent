@@ -91,7 +91,21 @@ func (s *Session) RunGoal(ctx context.Context, userText string, gcfg GoalConfig)
 		maxTurns = 200
 	}
 
+	// 外层循环保护：RunGoal 可能反复调用 s.Run，
+	// 必须有自己的总轮数上限，否则判据永不满足时会无限循环（真实风险）。
+	maxOuter := gcfg.MaxTurns
+	if maxOuter <= 0 {
+		maxOuter = 200
+	}
+	outer := 0
+
 	for {
+		outer++
+		if outer > maxOuter {
+			res := TurnResult{Reason: "max-turns", TurnsRun: outer}
+			res.Final = "（goal 达到外层轮次上限，停止）"
+			return res, false
+		}
 		res := s.Run(ctx, userText)
 		if res.Reason == "error" {
 			return res, false

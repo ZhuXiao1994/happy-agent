@@ -26,6 +26,7 @@ type Config struct {
 	RepoMap       bool // 是否附加 repo map
 	RepoMapBudget int  // repo map token 预算
 	ContextBudget int  // 历史可用 token 上限（0 = 按 ContextSize 推算）
+	Subagent     bool // 是否启用 subagent（Task 工具）
 
 	// MCP servers（docs/09 §3）
 	MCPServers []MCPServerConfig
@@ -152,6 +153,7 @@ func defaults() *Config {
 		RepoMap:       true,
 		RepoMapBudget: 3000,
 		ContextBudget: 0,
+		Subagent:     true,
 	}
 }
 
@@ -304,6 +306,8 @@ func setKey(cfg *Config, section, key, val, path string, ln int) error {
 		cfg.RepoMap = val == "true" || val == "1"
 	case "context.repo_map_budget_tokens":
 		cfg.RepoMapBudget = atoiOr(cfg.RepoMapBudget, val)
+	case "context.subagent":
+		cfg.Subagent = val == "true" || val == "1"
 	case "context.budget":
 		cfg.ContextBudget = atoiOr(cfg.ContextBudget, val)
 	default:

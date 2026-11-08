@@ -157,6 +157,23 @@ func run(args []string) int {
 	registry.Add(&tools.Write{Root: root})
 	registry.Add(&tools.Bash{Root: root})
 
+	// subagent（docs/04 §4）：独立只读工具集，上下文隔离
+	if cfg.Subagent {
+		subTools := tools.NewRegistry()
+		subTools.Add(&tools.Read{Root: root})
+		subTools.Add(&tools.Glob{Root: root})
+		subTools.Add(&tools.Grep{Root: root})
+		registry.Add(&subagentTool{
+			cfg: core.SubagentConfig{
+				Model:         model,
+				Tools:         tools.AsRunner(subTools),
+				MaxTurns:      30,
+				MaxTokens:     cfg.MaxOutput,
+				ContextBudget: cfg.Provider.ContextSize * 60 / 100,
+			},
+		})
+	}
+
 	// MCP servers（docs/09）
 	ctx := context.Background()
 	var mcpClients []*mcp.Client
@@ -213,6 +230,8 @@ func run(args []string) int {
 	}
 	gate := perm.NewGate(guard, approver, perm.Mode(cfg.Mode))
 	hook := policy.NewHook(gate, snap, root)
+	undo := NewUndoStack(snap, filepath.Join(snapDir, "undo-index.json"))
+	hook.SetObserver(func(path string) { undo.Note(path) })
 
 	planMode := cfg.Mode == "plan"
 
@@ -356,7 +375,10 @@ func run(args []string) int {
 	}
 
 	// REPL
-	live := &liveSession{mode: cfg.Mode, boundary: boundaryArg, pojia: pojiaState.Enabled}
+	live := &liveSession{
+		mode: cfg.Mode, boundary: boundaryArg, pojia: pojiaState.Enabled,
+		undo: undo, store: store,
+	}
 
 	// 记录型 session 工厂：每次 Run 前重建，以便模式切换生效
 	var makeSess func(mode string, sink func(core.Event)) *core.Session
@@ -382,6 +404,29 @@ func run(args []string) int {
 	sess := makeSess(cfg.Mode, sink)
 	live.sess = sess
 	live.rebuild = func(mode string) *core.Session { return makeSess(mode, sink) }
+	// goal 模式：判据变化时重建 session 的 system prompt（docs/14 §4.2）
+	live.onGoalSet = func(obj string) {
+		if obj == "" {
+			return
+		}
+		base := pojia.BuildText(pojiaState, middle)
+		withGoal := core.BuildGoalSystem(base, obj)
+		s := core.NewSession(core.LoopConfig{
+			Model: model, Tools: runner, System: withGoal,
+			MaxTurns: cfg.MaxTurns, MaxTokens: cfg.MaxOutput,
+			ContextBudget: budget, Guard: pojiaGuard, SessionID: sid,
+			OnEvent: sink,
+		})
+		restoreHistory(s, restored)
+		live.mu.Lock()
+		live.sess = s
+		live.mu.Unlock()
+	}
+	live.loader = func(recs []session.Record) *core.Session {
+		s := makeSess(live.Mode(), sink)
+		restoreHistory(s, recs)
+		return s
+	}
 
 	// 欢迎页
 	repl.Banner = tui.RenderWelcome(tui.WelcomeInfo{

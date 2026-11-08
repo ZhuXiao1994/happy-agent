@@ -172,3 +172,23 @@ func TestSubagentMissingArg(t *testing.T) {
 		t.Fatal("缺 description 应报错")
 	}
 }
+
+// 外层循环必须有上限，否则判据永不满足会无限循环
+func TestRunGoalOuterLimit(t *testing.T) {
+	calls := 0
+	m := &stubModel{onStream: func(req ModelRequest) []ModelDelta {
+		calls++
+		return []ModelDelta{{Text: "<goal_check>\nstatus: not_met\nevidence: never\n</goal_check>"}, {Stop: "stop"}}
+	}}
+	s := NewSession(LoopConfig{Model: m, Tools: &stubRunner{outcomes: map[string]ToolOutcome{}}, MaxTurns: 100})
+	res, met := s.RunGoal(context.Background(), "do", GoalConfig{Objective: "x", MaxTurns: 3})
+	if met {
+		t.Fatal("永不满足不应判定达成")
+	}
+	if res.Reason != "max-turns" {
+		t.Fatalf("reason=%s want max-turns", res.Reason)
+	}
+	if calls > 3 {
+		t.Fatalf("外层调用应受 MaxTurns=3 限制，实际 %d 次", calls)
+	}
+}

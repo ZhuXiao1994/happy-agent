@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
 
 	"happy-agent/internal/core"
@@ -21,6 +22,22 @@ type Session interface {
 	Boundary() string
 	SetPojia(on bool) bool
 	Pojia() bool
+	// Undo 回滚最近 n 轮文件改动，返回回滚文件数（docs/08 §3.4）
+	Undo(n int) (int, error)
+	// Sessions 列出可恢复的会话（docs/08 §1.5）
+	Sessions() []SessionInfo
+	// Resume 按 id 前缀恢复会话
+	Resume(prefix string) error
+	// SetGoalObjective 设定 goal 判据（docs/14 §4.2）
+	SetGoalObjective(obj string)
+}
+
+// SessionInfo 是会话列表项。
+type SessionInfo struct {
+	ID      string
+	Title   string
+	Updated string
+	Turns   int
 }
 
 // REPL 是交互式终端。
@@ -183,13 +200,60 @@ func (r *REPL) handleCommand(cmd string) bool {
 		fmt.Fprint(r.out, helpText())
 		r.out.Flush()
 
+	case "/undo":
+		n := 1
+		if arg != "" {
+			if v, err := strconv.Atoi(arg); err == nil && v > 0 {
+				n = v
+			}
+		}
+		cnt, err := r.Sess.Undo(n)
+		if err != nil {
+			fmt.Fprintf(r.out, "%s\n", style.FG(style.Error, "回滚失败: "+err.Error()))
+		} else {
+			fmt.Fprintf(r.out, "%s\n", style.FG(style.Accent, fmt.Sprintf("已回滚 %d 个文件（最近 %d 轮）", cnt, n)))
+		}
+		r.out.Flush()
+
+	case "/sessions":
+		list := r.Sess.Sessions()
+		if len(list) == 0 {
+			fmt.Fprintln(r.out, "本工作区没有历史会话")
+		} else {
+			fmt.Fprintln(r.out, style.FG(style.Muted, "  历史会话（最近优先）:"))
+			for _, s := range list {
+				fmt.Fprintf(r.out, "    %s  %s  %d 轮  %s\n",
+					style.FG(style.Accent, s.ID), style.FG(style.Muted, s.Updated),
+					s.Turns, style.FG(style.Assistant, s.Title))
+			}
+			fmt.Fprintln(r.out, style.FG(style.Muted, "  用 /sessions <id前缀> 恢复"))
+		}
+		r.out.Flush()
+
+	case "/resume":
+		if arg == "" {
+			fmt.Fprintln(r.out, "用法: /resume <id前缀>")
+		} else if err := r.Sess.Resume(arg); err != nil {
+			fmt.Fprintf(r.out, "%s\n", style.FG(style.Error, err.Error()))
+		} else {
+			fmt.Fprintf(r.out, "%s\n", style.FG(style.Accent, "已恢复会话 "+arg))
+		}
+		r.out.Flush()
+
 	case "/mode":
 		if arg == "" {
 			fmt.Fprintf(r.out, "当前模式: %s\n可用: plan | default | yolo | goal\n",
 				style.FG(style.Accent, r.Sess.Mode()))
 		} else {
 			r.Sess.SetMode(arg)
-			fmt.Fprintf(r.out, "%s\n", style.FG(style.Accent, "模式已切换为 "+arg))
+			msg := "模式已切换为 " + arg
+			// /mode goal <判据>
+			if arg == "goal" && len(parts) > 2 {
+				obj := strings.Join(parts[2:], " ")
+				r.Sess.SetGoalObjective(obj)
+				msg += "，判据: " + obj
+			}
+			fmt.Fprintf(r.out, "%s\n", style.FG(style.Accent, msg))
 		}
 		r.out.Flush()
 
@@ -236,6 +300,9 @@ func helpText() string {
   /mode [plan|default|yolo|goal]   切换运行模式（默认 default）
   /perm [global|workspace]         切换文件边界
   /pojia [on|off]                  切换破甲
+  /undo [n]                        回滚最近 n 轮文件改动（默认 1）
+  /sessions                        列出历史会话
+  /resume <id前缀>                 恢复指定会话
   /help                            本帮助
   /quit                            退出
 `
