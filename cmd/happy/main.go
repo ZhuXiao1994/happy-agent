@@ -501,24 +501,44 @@ func run(args []string) int {
 			}
 		}
 
-		// 工具调用也落盘：否则 /resume / --last 恢复后 agent 不知道自己读过什么
-		var toolRecs []session.Record
+		// 会话记录器要在 session 之前就绪——工具调用需要**即时落盘**。
+		//
+		// 里程碑 92 的教训：原来把 tool_call 堆在内存里，等 Run 结束才写。
+		// 但 Ctrl+C / 超时强杀时进程到不了收尾逻辑，记录全丢。
+		// 单次任务路径当时漏改，本轮补上。
+		var writer *session.Writer
+		if wr, wErr := store.NewSession(root, cfg.Provider.Model); wErr != nil {
+			if verbose {
+				fmt.Fprintf(os.Stderr, "[session] 无法记录会话: %v\n", wErr)
+			}
+		} else {
+			writer = wr
+			if err := writer.Append(session.Record{T: "user", Text: single}); err != nil {
+				fmt.Fprintf(os.Stderr, "[警告] 无法记录用户输入: %v\n", err)
+			}
+		}
+		recOrder := 0
 		recSink := func(e core.Event) {
-			switch e.Kind {
-			case core.EvToolStart:
-				if e.ToolStart != nil {
-					toolRecs = append(toolRecs, session.Record{
-						T: "tool_call", CallID: e.ToolStart.CallID,
-						ID: e.ToolStart.Name, Text: e.ToolStart.Args,
-					})
+			if writer != nil {
+				var r session.Record
+				switch e.Kind {
+				case core.EvToolStart:
+					if e.ToolStart != nil {
+						r = session.Record{T: "tool_call", CallID: e.ToolStart.CallID,
+							ID: e.ToolStart.Name, Text: e.ToolStart.Args}
+					}
+				case core.EvToolEnd:
+					if e.ToolEnd != nil {
+						r = session.Record{T: "tool_result", CallID: e.ToolEnd.CallID,
+							ID: e.ToolEnd.Name, Content: e.ToolEnd.Content,
+							IsError: e.ToolEnd.IsError}
+					}
 				}
-			case core.EvToolEnd:
-				if e.ToolEnd != nil {
-					toolRecs = append(toolRecs, session.Record{
-						T: "tool_result", CallID: e.ToolEnd.CallID,
-						ID: e.ToolEnd.Name, Content: e.ToolEnd.Content,
-						IsError: e.ToolEnd.IsError,
-					})
+				if r.T != "" {
+					if err := writer.Append(r); err != nil && recOrder == 0 {
+						recOrder = 1
+						fmt.Fprintf(os.Stderr, "[警告] 工具记录写入失败: %v\n", err)
+					}
 				}
 			}
 			if sink != nil {
@@ -542,18 +562,6 @@ func run(args []string) int {
 		})
 		restoreHistory(sess, restored)
 
-		writer, wErr := store.NewSession(root, cfg.Provider.Model)
-		if wErr != nil {
-			if verbose {
-				fmt.Fprintf(os.Stderr, "[session] 无法记录会话: %v\n", wErr)
-			}
-			writer = nil
-		} else {
-			if err := writer.Append(session.Record{T: "user", Text: single}); err != nil {
-				fmt.Fprintf(os.Stderr, "[警告] 无法记录用户输入: %v\n", err)
-			}
-		}
-
 		var res core.TurnResult
 		if cfg.Mode == "goal" && goalObjective != "" {
 			var met bool
@@ -571,14 +579,10 @@ func run(args []string) int {
 		w.Flush()
 
 		if writer != nil {
-			// 会话记录写不进去 = 这次对话没保存，必须让用户知道，
+			// 工具调用已在 recSink 里即时写过，这里只补收尾记录。
+			// 写不进去 = 这次对话没保存，必须让用户知道，
 			// 而不是等到想 --last / --resume 时才发现（里程碑 69）。
 			var recFailed error
-			for _, tr := range toolRecs {
-				if err := writer.Append(tr); err != nil && recFailed == nil {
-					recFailed = err
-				}
-			}
 			writer.NoteTurn(single)
 			if err := writer.Append(session.Record{T: "assistant", Text: res.Final, Reason: res.Reason}); err != nil && recFailed == nil {
 				recFailed = err
