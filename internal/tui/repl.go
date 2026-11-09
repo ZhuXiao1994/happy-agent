@@ -28,6 +28,10 @@ type Session interface {
 	Undo(n int) (int, error)
 	// PendingChanges 列出本会话尚未回滚的文件改动（docs/08 §3.4 /diff）
 	PendingChanges() []PendingChange
+	// SnapshotUsage 返回快照占用的文件数与字节数（/clean 用）
+	SnapshotUsage() (int, int64)
+	// CleanSnapshots 清理过期且无引用的快照，返回清理统计
+	CleanSnapshots() (int, int64)
 	// Sessions 列出可恢复的会话（docs/08 §1.5）
 	Sessions() []SessionInfo
 	// Resume 按 id 前缀恢复会话
@@ -265,6 +269,34 @@ func (r *REPL) handleCommand(cmd string) bool {
 		fmt.Fprint(r.out, helpText())
 		r.out.Flush()
 
+	case "/clean":
+		// docs/08 §1.4：删除必须二次确认并显示将删除的文件总大小。
+		files, bytes := r.Sess.SnapshotUsage()
+		if files == 0 {
+			fmt.Fprintln(r.out, style.FG(style.Muted, "没有快照文件"))
+			r.out.Flush()
+			break
+		}
+		fmt.Fprintf(r.out, "快照目录：%d 个文件，共 %s\n", files, humanBytes(bytes))
+		fmt.Fprintf(r.out, "将清理：超过 14 天且未被 undo 索引引用的备份\n")
+		fmt.Fprintf(r.out, "确认清理？输入 yes 继续：")
+		r.out.Flush()
+
+		var answer string
+		if err := r.readAnswer(&answer); err != nil || answer != "yes" {
+			fmt.Fprintln(r.out, style.FG(style.Muted, "已取消"))
+			r.out.Flush()
+			break
+		}
+		n, freed := r.Sess.CleanSnapshots()
+		if n == 0 {
+			fmt.Fprintln(r.out, style.FG(style.Muted, "没有可清理的内容（都还在保留期内或被 undo 引用）"))
+		} else {
+			fmt.Fprintf(r.out, "%s\n", style.FG(style.Accent,
+				fmt.Sprintf("已清理 %d 个文件，释放 %s", n, humanBytes(freed))))
+		}
+		r.out.Flush()
+
 	case "/diff":
 		// docs/08 §3.4：显示本会话所有未回滚的改动。
 		// 痛点：/undo 存在，但用户不知道"现在攒了几轮、改了哪些文件"，
@@ -432,6 +464,7 @@ func helpText() string {
   /perm [global|workspace]         切换文件边界
   /pojia [on|off|stats]            切换破甲 / 查看注入计数
   /diff                            列出本会话未回滚的文件改动
+  /clean                           清理过期快照备份（需确认）
   /undo [n]                        回滚最近 n 轮文件改动（默认 1）
   /sessions                        列出历史会话
   /resume <id前缀>                 恢复指定会话
@@ -460,4 +493,28 @@ func clipRunes(s string, n int) string {
 		return s
 	}
 	return string(r[:n]) + "…"
+}
+
+// readAnswer 读取一行确认输入。
+func (r *REPL) readAnswer(out *string) error {
+	line, err := r.in.ReadString('\n')
+	if err != nil && line == "" {
+		return err
+	}
+	*out = strings.TrimSpace(line)
+	return nil
+}
+
+// humanBytes 把字节数转成可读大小。
+func humanBytes(b int64) string {
+	const unit = 1024
+	if b < unit {
+		return fmt.Sprintf("%d B", b)
+	}
+	div, exp := int64(unit), 0
+	for n := b / unit; n >= unit; n /= unit {
+		div *= unit
+		exp++
+	}
+	return fmt.Sprintf("%.1f %cB", float64(b)/float64(div), "KMGT"[exp])
 }

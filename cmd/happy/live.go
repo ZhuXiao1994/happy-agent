@@ -40,6 +40,7 @@ type liveSession struct {
 	// goal 模式（docs/14 §4）
 	goalObjective  string
 	pojiaGuardImpl *pojia.Guard // 具体类型引用，供 /pojia stats 读计数
+	snapDir        string       // 快照目录（/clean 用）
 	sessionID      string
 	goalMaxMinutes int
 	onGoalSet      func(obj string)
@@ -358,4 +359,26 @@ func (l *liveSession) PendingChanges() []tui.PendingChange {
 		out = append(out, tui.PendingChange{Path: p.Path, Existed: p.Existed, Turn: p.Turn})
 	}
 	return out
+}
+
+// SnapshotUsage 返回快照占用（/clean 展示用）。
+func (l *liveSession) SnapshotUsage() (int, int64) {
+	if l.snapDir == "" {
+		return 0, 0
+	}
+	return session.SnapshotSize(l.snapDir)
+}
+
+// CleanSnapshots 清理过期且无引用的快照。
+func (l *liveSession) CleanSnapshots() (int, int64) {
+	if l.snapDir == "" {
+		return 0, 0
+	}
+	keep := referencedBackups(l.snapDir)
+	rep, err := session.Clean(l.snapDir, snapshotRetention, keep)
+	if err != nil {
+		return 0, 0
+	}
+	session.PruneEmptyDirs(l.snapDir)
+	return rep.RemovedFiles, rep.RemovedBytes
 }

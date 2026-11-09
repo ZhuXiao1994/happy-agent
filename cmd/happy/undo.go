@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 
 	"happy-agent/internal/session"
@@ -244,4 +245,34 @@ func (u *undoStack) FinalizeTurn() {
 		u.current = nil
 	}
 	u.save()
+}
+
+// referencedBackups 返回所有 undo 索引里还引用着的备份路径（这些不能删）。
+func referencedBackups(indexDir string) map[string]bool {
+	keep := map[string]bool{}
+	entries, err := os.ReadDir(indexDir)
+	if err != nil {
+		return keep
+	}
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".json") || !strings.HasPrefix(e.Name(), "undo-index-") {
+			continue
+		}
+		data, err := os.ReadFile(filepath.Join(indexDir, e.Name()))
+		if err != nil {
+			continue
+		}
+		var turns [][]*session.Entry
+		if json.Unmarshal(data, &turns) != nil {
+			continue
+		}
+		for _, g := range turns {
+			for _, en := range g {
+				if en != nil && en.Backup != "" {
+					keep[en.Backup] = true
+				}
+			}
+		}
+	}
+	return keep
 }

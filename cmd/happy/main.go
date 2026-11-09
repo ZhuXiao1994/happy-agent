@@ -243,6 +243,11 @@ func run(args []string) int {
 	// 所有项目共用一个回滚栈。实测在项目 B 里执行 /undo，
 	// **回滚了项目 A 的文件**——用户以为在操作 B，实际改了 A。
 	undoIdxName := "undo-index-" + workspaceKey(root) + ".json"
+
+	// 快照自动清理（docs/08 §1.4）。
+	// 背景：备份只增不减，实测改一个 5KB 文件 30 轮就积累 287KB。
+	// 只删"超过保留期且没有被任何 undo 索引引用"的备份——可回滚的必须留着。
+	autoCleanSnapshots(snapDir)
 	undo := NewUndoStack(snap, filepath.Join(snapDir, undoIdxName))
 	hook.SetObserver(func(path string) { undo.Note(path) })
 
@@ -442,7 +447,7 @@ func run(args []string) int {
 	live := &liveSession{
 		mode: cfg.Mode, boundary: boundaryArg, pojia: pojiaState.Enabled,
 		undo: undo, store: store, goalMaxMinutes: cfg.GoalMaxMinutes,
-		pojiaGuardImpl: pojiaGuardImpl, sessionID: sid,
+		pojiaGuardImpl: pojiaGuardImpl, sessionID: sid, snapDir: snapDir,
 	}
 
 	// session 工厂：模式切换时重建，但必须**继承当前对话历史**，
@@ -878,4 +883,20 @@ func reasonText(r *core.TurnResult) string {
 func workspaceKey(root string) string {
 	sum := sha256.Sum256([]byte(strings.ToLower(filepath.Clean(root))))
 	return hex.EncodeToString(sum[:8])
+}
+
+// snapshotRetention 是快照备份的保留期。
+const snapshotRetention = 14 * 24 * time.Hour
+
+// autoCleanSnapshots 在启动时清理过期且无引用的快照备份。
+// 静默执行：不留可回滚改动的用户不会察觉，也不会被打扰。
+func autoCleanSnapshots(snapDir string) {
+	keep := referencedBackups(snapDir)
+	rep, err := session.Clean(snapDir, snapshotRetention, keep)
+	if err != nil {
+		return
+	}
+	if rep.RemovedFiles > 0 {
+		session.PruneEmptyDirs(snapDir)
+	}
 }
