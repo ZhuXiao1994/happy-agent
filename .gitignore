@@ -33,3 +33,6 @@
 *.exe
 /.realrepo-tmp/
 /.realrepo/
+# AB 实验临时产物
+ab-samples/
+ab1-result.json
