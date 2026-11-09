@@ -36,3 +36,9 @@
 # AB 实验临时产物
 ab-samples/
 ab1-result.json
+# 测试临时工作区
+.ab-ws/
+.f-ws/
+.p-ws/
+.bx-ws/
+.mcp-ws/
