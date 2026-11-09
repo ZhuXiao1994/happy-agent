@@ -458,7 +458,13 @@ func run(args []string) int {
 					f, s := rm.Stats()
 					fmt.Fprintf(os.Stderr, "[repomap] %d 文件, %d 符号\n", f, s)
 				}
+			} else if verbose {
+				fmt.Fprintf(os.Stderr, "[repomap] 没有找到可索引的符号（目录是空的，或全是未支持的语言）\n")
 			}
+		} else if verbose {
+			// 里程碑 103：原来这里静默丢弃 error，用户配错 root 时
+			// 只会看到"项目里没有符号"，无法判断是路径问题还是真没符号。
+			fmt.Fprintf(os.Stderr, "[repomap] %v\n", err)
 		}
 	}
 

@@ -75,11 +75,27 @@ var skipDirs = map[string]bool{
 }
 
 // Build 扫描 root 构建符号地图。
+//
+// root 不可达（不存在 / 无权读取 / 不是目录）时返回明确错误。
+//
+// 缺陷来源（里程碑 103，happy 静态审查时指出）：
+// 原来 WalkDir 回调里 `if err != nil { return nil }` 把"根目录打不开"
+// 也一并吞掉了，于是 root 传错时返回 `(&Map{}, nil)`——
+// **"空仓库"和"读不到"完全无法区分**。调用方 `if err == nil` 拿到空地图，
+// 用户看到的是"项目里没有符号"，而不是"你配的路径不对"。
+//
+// 单文件级的失败仍然吞掉（best-effort：一个文件坏不该毁掉整张地图），
+// 但根目录本身不可用必须上报。
 func Build(root string) (*Map, error) {
 	m := &Map{}
 	absRoot, err := filepath.Abs(root)
 	if err != nil {
 		return nil, err
+	}
+	if info, statErr := os.Stat(absRoot); statErr != nil {
+		return nil, fmt.Errorf("扫描仓库地图失败：%w", statErr)
+	} else if !info.IsDir() {
+		return nil, fmt.Errorf("扫描仓库地图失败：%s 不是目录", absRoot)
 	}
 	err = filepath.WalkDir(absRoot, func(path string, d os.DirEntry, err error) error {
 		if err != nil {
