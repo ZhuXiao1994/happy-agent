@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -69,27 +70,46 @@ func main() {
 }
 `
 
+// fakeServerExe 缓存编译结果，整个测试进程只编译一次。
+//
+// 里程碑 120：原来每个测试都调 t.TempDir() 重新编译一遍。
+// 实测单次编译 18–27 秒，7 个测试累加超过 300 秒，
+// 整个 mcp 包在 -timeout 300s 下直接超时失败。
+var (
+	fakeServerOnce sync.Once
+	fakeServerPath string
+	fakeServerErr  string
+)
+
 func buildFakeServer(t *testing.T) string {
 	t.Helper()
-	dir := t.TempDir()
-	src := filepath.Join(dir, "main.go")
-	if err := os.WriteFile(src, []byte(fakeServerSrc), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	gemod := filepath.Join(dir, "go.mod")
-	os.WriteFile(gemod, []byte("module fakeserver\n\ngo 1.21\n"), 0o644)
+	fakeServerOnce.Do(func() {
+		dir, err := os.MkdirTemp("", "mcpfake-")
+		if err != nil {
+			fakeServerErr = err.Error()
+			return
+		}
+		src := filepath.Join(dir, "main.go")
+		if err := os.WriteFile(src, []byte(fakeServerSrc), 0o644); err != nil {
+			fakeServerErr = err.Error()
+			return
+		}
+		os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module fakeserver\n\ngo 1.21\n"), 0o644)
 
-	exe := filepath.Join(dir, "fakeserver.exe")
-	if _, err := os.Stat(exe); os.IsNotExist(err) {
+		exe := filepath.Join(dir, "fakeserver.exe")
 		cmd := exec.Command("go", "build", "-o", exe, ".")
 		cmd.Dir = dir
 		cmd.Env = os.Environ()
-		out, err := cmd.CombinedOutput()
-		if err != nil {
-			t.Skipf("无法构建测试用 MCP server: %v\n%s", err, out)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			fakeServerErr = fmt.Sprintf("%v\n%s", err, out)
+			return
 		}
+		fakeServerPath = exe
+	})
+	if fakeServerErr != "" {
+		t.Skipf("无法构建测试用 MCP server: %s", fakeServerErr)
 	}
-	return exe
+	return fakeServerPath
 }
 
 func TestConnectAndListTools(t *testing.T) {
