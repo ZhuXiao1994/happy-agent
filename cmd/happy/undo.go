@@ -70,8 +70,16 @@ func (u *undoStack) save() {
 	if err != nil {
 		return
 	}
-	os.MkdirAll(filepath.Dir(u.index), 0o755)
-	os.WriteFile(u.index, data, 0o644)
+	_ = os.MkdirAll(filepath.Dir(u.index), 0o755)
+	// 原子写：先写 .tmp 再 rename。
+	// 原实现直接 os.WriteFile 覆盖，进程在写入中途被杀会留下半截 JSON，
+	// 下次 load() 解析失败 → 静默丢失整个回滚历史。
+	tmp := u.index + ".tmp"
+	if os.WriteFile(tmp, data, 0o644) == nil {
+		if os.Rename(tmp, u.index) != nil {
+			_ = os.Remove(tmp)
+		}
+	}
 }
 
 // Note 记录一次写入前的快照。
