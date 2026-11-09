@@ -135,6 +135,7 @@ func (l *liveSession) Run(ctx context.Context, text string) core.TurnResult {
 	// 本轮结束：回填"agent 改完后"的文件哈希，供之后 /undo 做冲突检测。
 	if l.undo != nil {
 		l.undo.FinalizeTurn()
+
 	}
 	return res
 }
@@ -390,4 +391,12 @@ func (l *liveSession) CleanSnapshots() (int, int64) {
 		}
 	}
 	return files, freed
+}
+
+// SnapshotError 返回最近一次快照失败的原因（/undo 能否工作的前提）。
+func (l *liveSession) SnapshotError() error {
+	if l.undo == nil {
+		return nil
+	}
+	return l.undo.LastError()
 }

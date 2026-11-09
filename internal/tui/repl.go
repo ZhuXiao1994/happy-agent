@@ -32,6 +32,8 @@ type Session interface {
 	SnapshotUsage() (int, int64)
 	// CleanSnapshots 清理过期且无引用的快照，返回清理统计
 	CleanSnapshots() (int, int64)
+	// SnapshotError 返回最近一次快照失败的原因（nil 表示正常）
+	SnapshotError() error
 	// Sessions 列出可恢复的会话（docs/08 §1.5）
 	Sessions() []SessionInfo
 	// Resume 按 id 前缀恢复会话
@@ -235,9 +237,11 @@ func (r *REPL) Loop(ctx context.Context) error {
 			r.out.Flush()
 			// 判据通常就是任务本身，直接执行——否则用户要把同一句话打两遍。
 			r.Sess.Run(ctx, text)
+			r.reportSnapshotError()
 			continue
 		}
 		r.Sess.Run(ctx, text)
+		r.reportSnapshotError()
 	}
 }
 
@@ -517,4 +521,13 @@ func humanBytes(b int64) string {
 		exp++
 	}
 	return fmt.Sprintf("%.1f %cB", float64(b)/float64(div), "KMGT"[exp])
+}
+
+// reportSnapshotError 在快照失败时提示用户——
+// 没有快照就没有 /undo，这必须让人知道。
+func (r *REPL) reportSnapshotError() {
+	if err := r.Sess.SnapshotError(); err != nil {
+		fmt.Fprintf(r.out, "\n%s\n", style.FG(style.Warn, "⚠ "+err.Error()))
+		r.out.Flush()
+	}
 }

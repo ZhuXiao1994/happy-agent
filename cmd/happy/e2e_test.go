@@ -59,10 +59,14 @@ func TestE2E(t *testing.T) {
 	defer cancel()
 
 	cmd := exec.CommandContext(cmdCtx, bin, "--root", root, "这个项目的入口在哪")
+	// HAPPY_HOME 必须隔离：否则会写用户真实的 ~/.happy，
+	// 而某些环境（沙箱、只读家目录）下那个位置不可写，
+	// 里程碑 68 加的启动校验会直接拦下。
 	cmd.Env = append(os.Environ(),
 		"HAPPY_BASE_URL="+srv.URL,
 		"HAPPY_MODEL=mock",
 		"HAPPY_MODEL_UNUSED=x",
+		"HAPPY_HOME="+t.TempDir(),
 	)
 	// 本地 mock 不需要 key，但 needsKey 对 127.0.0.1 返回 false
 	out, err := cmd.CombinedOutput()

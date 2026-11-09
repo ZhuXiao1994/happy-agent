@@ -341,6 +341,18 @@ func run(args []string) int {
 		fmt.Fprintf(os.Stderr, "初始化权限守卫失败: %v\n", err)
 		return 1
 	}
+	// 数据目录必须可用，否则 agent 会"正常工作"但什么都没存下来。
+	//
+	// 真实缺陷（里程碑 68）：HAPPY_HOME 指向一个文件（或没有写权限）时，
+	// agent 照常改文件、工具照常显示"✓ 完成"，但快照、会话、undo 索引
+	// 全部静默丢失——用户以为一切正常，实际 /undo 和 /resume 都用不了。
+	if err := ensureDataDir(happyHome()); err != nil {
+		fmt.Fprintf(os.Stderr, "数据目录不可用：%v\n", err)
+		fmt.Fprintf(os.Stderr, "  happy 需要在这里保存会话与快照（用于 /undo 和 /resume）\n")
+		fmt.Fprintf(os.Stderr, "  检查 HAPPY_HOME 是否指向了一个文件，或该位置是否有写权限\n")
+		return 1
+	}
+
 	snapDir := filepath.Join(happyHome(), "snapshots")
 	snap := session.NewSnapshot(snapDir, fmt.Sprintf("s%d", time.Now().Unix()))
 
@@ -1029,4 +1041,30 @@ func describeProvider(cfg *config.Config) string {
 		name = "默认"
 	}
 	return fmt.Sprintf("%s · %s · %s", name, cfg.Provider.Model, cfg.Provider.BaseURL)
+}
+
+// ensureDataDir 确认数据目录存在、是目录、且可写。
+//
+// 为什么要做写测试而不只看权限位：Windows 的 ACL 与 Unix 权限位语义不同，
+// 只有真写一个文件才能确定"能存"。
+func ensureDataDir(dir string) error {
+	if dir == "" {
+		return fmt.Errorf("路径为空")
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return fmt.Errorf("无法创建 %s: %w", dir, err)
+	}
+	info, err := os.Stat(dir)
+	if err != nil {
+		return fmt.Errorf("无法访问 %s: %w", dir, err)
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("%s 不是一个目录", dir)
+	}
+	probe := filepath.Join(dir, ".happy-write-probe")
+	if err := os.WriteFile(probe, []byte("ok"), 0o644); err != nil {
+		return fmt.Errorf("%s 不可写: %w", dir, err)
+	}
+	_ = os.Remove(probe)
+	return nil
 }

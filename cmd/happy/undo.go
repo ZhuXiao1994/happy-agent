@@ -17,6 +17,7 @@ type undoStack struct {
 	mu      sync.Mutex
 	snap    *session.Snapshot
 	index   string             // 持久化索引文件路径
+	lastErr error              // 最近一次快照失败
 	turns   [][]*session.Entry // 每个 turn 一组
 	current []*session.Entry
 }
@@ -92,10 +93,20 @@ func (u *undoStack) Note(path string) {
 	}
 	e, err := u.snap.Save(path)
 	if err != nil {
+		// 快照失败意味着这次写没有安全网：/undo 回不去了。
+		// 不能静默——记下来，由 UI 提示用户（里程碑 68）。
+		u.lastErr = fmt.Errorf("快照 %s 失败，本次改动无法回滚: %w", filepath.Base(path), err)
 		return
 	}
 	u.current = append(u.current, e)
 	u.save()
+}
+
+// LastError 返回最近一次快照失败的原因（nil 表示正常）。
+func (u *undoStack) LastError() error {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	return u.lastErr
 }
 
 // BeginTurn 开始新的一轮。
