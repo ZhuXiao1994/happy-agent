@@ -5425,6 +5425,93 @@ sse: 流在中途结束（未收到 finish_reason），响应可能不完整
 判断测试有效性的唯一办法是**让它失败一次**（变异、改断言、喂坏数据）。
 "跑通了"从来不是证据。
 
+## 里程碑 109 · 查测试跳过时，挖出一个真实的边界绕过漏洞
+
+上轮查"永远通过的测试"。这轮查**被跳过的测试**——跳过意味着那里没有保护。
+
+### 先看跳过了什么
+
+全量测试 395 PASS / **2 SKIP**：
+
+| 跳过的测试 | 原因 |
+|---|---|
+| `TestE2EMidStreamDisconnect` | 需要先 build 二进制 |
+| **`TestS2_SymlinkEscape`** | **本平台不支持创建符号链接** |
+
+`S2` 是 `docs/05` 里的安全判据：**符号链接逃逸必须被拒绝**。
+它在本机一直被跳过——也就是说**这条安全特性从未在 Windows 上被真实验证过**。
+
+### 顺着查，发现 Go 和 Windows 之间的一个坑
+
+| 手段 | 是否需要管理员 | 结果 |
+|---|---|---|
+| `os.Symlink`（Go 标准库） | 需要 | `A required privilege is not held by the client` |
+| `mklink /D`（符号链接） | 需要 | 同上 |
+| **`mklink /J`（目录联接 junction）** | **不需要** | 成功 |
+
+也就是说：**普通用户建不了符号链接，但能建 junction**，而 junction 同样能指向任意目录。
+
+### 🔴 实测：junction 能完全绕过工作区边界
+
+```
+工作区 root: .../inside
+junction:    .../inside/link  →  .../outside
+目标文件:    .../inside/link/secret.txt （内容是 TOP SECRET）
+
+guard.Read("link/secret.txt") → allow   ❌ 应该 Deny
+```
+
+### 根因：`EvalSymlinks` 对 junction 静默不解析
+
+实测三条：
+
+```
+EvalSymlinks(junction 目录本身) = "inside\link"   err=nil   ← 原样返回，未解析
+EvalSymlinks(junction/文件)     = ""              err="cannot find the path specified"
+os.Readlink(junction)           = \\?\Global\C:\...\outside   ← 只有它能读出目标
+```
+
+旧逻辑在 `EvalSymlinks` 失败时走"对最近存在的祖先求值"分支，
+而祖先就是工作区内的目录 → 判定为"在工作区内" → **放行**。
+
+### 修复
+
+junction 在 `os.Lstat` 下的模式带 **`ModeIrregular`**（普通目录是 `ModeDir`），
+这是可靠的判别特征。新增：
+
+```go
+func isJunction(path string) bool {
+    info, err := os.Lstat(path)
+    if err != nil { return false }
+    return info.Mode()&os.ModeIrregular != 0
+}
+
+func resolveJunction(path string) string {
+    r, _ := os.Readlink(path)          // \\?\Global\C:\... 形式
+    r = strings.TrimPrefix(r, `\\?\Global\`)
+    ...
+}
+```
+
+`evalSymlinksForTarget` 现在遇到 junction 会**读出它的真实目标**再继续判定。
+
+### 验证
+
+| 测试 | 结果 |
+|---|---|
+| `TestS2_JunctionEscape`（外部 junction） | ✓ 拦截 |
+| `TestJunctionInsideWorkspaceAllowed`（内部 junction） | ✓ 正常放行，不误伤 |
+| `TestJunctionCannotWriteSystemDir` | 跳过（指向 `C:\Windows` 建 junction 需要更高权限） |
+
+### 这轮的意义
+
+我本来只是想看看"跳过的测试有没有问题"，结果发现**跳过的那条恰好是一个真实漏洞**。
+
+`TestS2_SymlinkEscape` 从项目第一天起就在 Windows 上跳过。
+如果不是这轮去问"为什么跳"，这个洞会一直留着。
+
+**跳过的测试不是"待办"，是"未知"。**
+
 ## 已知缺口（后续里程碑）
 
 - ~~会话持久化与 `--last`~~（第 4 周已完成）

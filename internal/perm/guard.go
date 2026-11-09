@@ -163,15 +163,35 @@ func (g *Guard) GrantDir(dir string) {
 
 // evalSymlinksForTarget 对目标求符号链接；目标不存在时对最近存在的祖先求值
 // （docs/05 §3.2：Write 新文件场景）。
+//
+// 里程碑 109：**必须额外处理 Windows junction**。
+//
+// 实测（Go 1.26 / Windows）：
+//   - `mklink /J` 创建目录联接**不需要管理员权限**，普通用户就能建
+//   - `filepath.EvalSymlinks` 对 junction **不做解析**，原样返回
+//   - 对 junction 下的文件则直接报 "cannot find the path specified"
+//   - 于是旧逻辑走进"祖先求值"分支，把未解析的路径当成工作区内 → **边界被绕过**
+//
+// junction 在 Lstat 下表现为 ModeIrregular（普通目录是 ModeDir）。
+// 非 Windows 平台不会出现这种形态，检查是安全的。
 func evalSymlinksForTarget(target string) string {
 	if r, err := filepath.EvalSymlinks(target); err == nil {
-		return r
+		if !isJunction(r) {
+			return r
+		}
+		target = r
 	}
 	dir := filepath.Dir(target)
 	base := filepath.Base(target)
 	for {
-		if r, err := filepath.EvalSymlinks(dir); err == nil {
+		if r, err := filepath.EvalSymlinks(dir); err == nil && !isJunction(r) {
 			return filepath.Join(r, base)
+		}
+		// 这一级是 junction：读出它指向的真实目录，再继续
+		if isJunction(dir) {
+			if real := resolveJunction(dir); real != "" {
+				return filepath.Join(real, base)
+			}
 		}
 		parent := filepath.Dir(dir)
 		if parent == dir {
@@ -180,6 +200,35 @@ func evalSymlinksForTarget(target string) string {
 		base = filepath.Join(filepath.Base(dir), base)
 		dir = parent
 	}
+}
+
+// isJunction 判断路径是否是一个 Windows 目录联接。
+//
+// junction 的 Lstat 模式带 ModeIrregular 且不是普通目录/文件。
+// 这在 Windows 上稳定可判；其它平台不会产生这种形态。
+func isJunction(path string) bool {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return false
+	}
+	return info.Mode()&os.ModeIrregular != 0
+}
+
+// resolveJunction 返回 junction 指向的真实路径（未解析到最终根，只解一层）。
+//
+// 用 os.Readlink 读；Windows 上会返回 `\\?\Global\C:\...` 这种前缀形式，
+// 需要剥掉。失败返回空串，调用方应当按"无法确认"处理。
+func resolveJunction(path string) string {
+	r, err := os.Readlink(path)
+	if err != nil {
+		return ""
+	}
+	r = strings.TrimPrefix(r, `\\?\Global\`)
+	r = strings.TrimPrefix(r, `\\?\`)
+	if !filepath.IsAbs(r) {
+		return ""
+	}
+	return filepath.Clean(r)
 }
 
 // isWithin 判断 target 是否在 root 之下（防前缀陷阱 C:\proj-evil vs C:\proj）。
