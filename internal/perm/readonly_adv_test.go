@@ -123,7 +123,11 @@ func TestReadOnly_ReadCommandsAllowed(t *testing.T) {
 	misjudged := 0
 	for _, c := range readers {
 		if !IsReadOnlyCommand(c) {
-			t.Logf("只读命令被判为写（体验问题，非缺陷）: %q", c)
+			// 里程碑 108：这里原来只 t.Logf，等于**没有断言**——
+			// 只读命令被判成写命令时测试照样通过。
+			// 而 plan 模式下，被误判的只读命令会被直接拒绝，
+			// agent 连 `ls` 都跑不了。这是体验问题，但必须能被发现。
+			t.Errorf("只读命令被判为写命令: %q（plan 模式下会被拒绝）", c)
 			misjudged++
 		}
 	}

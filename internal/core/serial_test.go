@@ -4,6 +4,7 @@ import (
 	"context"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 // 断言：Session 的事件回调串行发生，不会同时在两个 goroutine 里跑。
@@ -41,10 +42,13 @@ func TestEventsAreSerialSingleGoroutine(t *testing.T) {
 					break
 				}
 			}
-			// 留出交错窗口：如果真的有并发，别的 goroutine 会在这里进来
-			for i := 0; i < 200; i++ {
-				_ = i
-			}
+			// 留出足够长的交错窗口。
+			//
+			// 里程碑 108：原来只做 200 次空转（微秒级），
+			// 把 emit 改成 `go s.cfg.OnEvent(e)` 之后**测试仍然通过**——
+			// 因为 8 个事件分给 8 个 goroutine 时调度恰好错开。
+			// 现在睡 2ms，只要真并发就一定会重叠。
+			time.Sleep(2 * time.Millisecond)
 			atomic.AddInt32(&inFlight, -1)
 		},
 	})

@@ -82,7 +82,13 @@ func TestImmediateDisconnect(t *testing.T) {
 	}
 	t.Logf("内容=%q 错误=%v", text, gotErr)
 	if text == "" && gotErr == nil {
-		t.Log("⚠️ 空响应且无错误 —— 上层会误以为模型返回了空回答")
+		// 里程碑 108：这里原来只 t.Log，测试照样通过。
+		// 但"空响应且无错误"会让上层不知道出了什么事——
+		// 里程碑 87 就是因为这个形态，12 次采样里 10 次被当成"任务完成"。
+		// 现在 core 层有 empty-response 兜底，但 OpenAI 客户端这里
+		// 仍然应该把"连接立刻断开"反映成错误，而不是安静的 close。
+		t.Errorf("空响应且无错误：连接立刻断开时应至少给出一个 Err，" +
+			"否则上层只能靠空文本猜发生了什么")
 	}
 }
 
