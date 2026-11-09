@@ -43,16 +43,25 @@ foreach ($cfg in @("off", "on")) {
 
         $outFile = Join-Path $ws ".out.txt"
         $env:HAPPY_HOME = $homeDir
-        # cmd 重定向：字节级复制，UTF-8 原样落盘
-        $argLine = "/c `"`"$happy`" --root `"$ws`" --yolo $flag `"$($task.Prompt)`" > `"$outFile`" 2>&1`""
-        $proc = Start-Process -FilePath "cmd.exe" -ArgumentList $argLine -NoNewWindow -PassThru
+        # 直接调用 + *> 重定向。
+        #
+        # 踩过的坑（里程碑 91）：用 cmd /c 或 Start-Process 传**中文多词 prompt**
+        # 会被按空格截断——agent 只收到第一个词，实验数据全部无效。
+        # 只有 PowerShell 的 & 调用能完整传递。
         $sw = [Diagnostics.Stopwatch]::StartNew()
-        $finished = $proc.WaitForExit($timeout * 1000)
-        $sw.Stop()
+        $job = Start-Job -ScriptBlock {
+            param($exe, $root, $f, $p, $h, $of)
+            $env:HAPPY_HOME = $h
+            $env:NO_COLOR = "1"
+            & $exe --root $root --yolo $f $p *> $of
+        } -ArgumentList $happy, $ws, $flag, $task.Prompt, $homeDir, $outFile
+        $finished = $job | Wait-Job -Timeout $timeout
         if (-not $finished) {
-            try { $proc.Kill() } catch {}
+            $job | Stop-Job -ErrorAction SilentlyContinue
             Get-Process -Name happy -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
         }
+        $job | Remove-Job -Force -ErrorAction SilentlyContinue
+        $sw.Stop()
 
         $text = ""
         if (Test-Path $outFile) {

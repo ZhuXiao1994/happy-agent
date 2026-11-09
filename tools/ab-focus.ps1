@@ -55,8 +55,13 @@ foreach ($cfg in @("off", "on")) {
         $outFile = Join-Path $ws ".out.txt"
         $env:HAPPY_HOME = $homeDir
 
-        $argLine = "/c `"`"$happy`" --root `"$ws`" --yolo $flag `"$task`" > `"$outFile`" 2>&1`""
-        $proc = Start-Process -FilePath "cmd.exe" -ArgumentList $argLine -NoNewWindow -PassThru
+        # 直接调用 + 重定向：cmd / Start-Process 传中文多词 prompt 会被按空格截断
+        $job = Start-Job -ScriptBlock {
+            param($exe, $root, $f, $p, $h, $of)
+            $env:HAPPY_HOME = $h
+            $env:NO_COLOR = "1"
+            & $exe --root $root --yolo $f $p *> $of
+        } -ArgumentList $happy, $ws, $flag, $task.Prompt, $homeDir, $outFile
         $sw = [Diagnostics.Stopwatch]::StartNew()
         $finished = $proc.WaitForExit($timeout * 1000)
         $sw.Stop()
