@@ -106,7 +106,9 @@ func (s *Session) RunGoal(ctx context.Context, userText string, gcfg GoalConfig)
 			res.Final = "（goal 达到外层轮次上限，停止）"
 			return res, false
 		}
+		s.hideGoalCheck = true
 		res := s.Run(ctx, userText)
+		s.hideGoalCheck = false
 		if res.Reason == "error" {
 			return res, false
 		}

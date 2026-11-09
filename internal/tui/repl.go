@@ -193,6 +193,8 @@ func (r *REPL) Loop(ctx context.Context) error {
 			r.Sess.SetGoalObjective(text)
 			fmt.Fprintf(r.out, "%s\n", style.FG(style.Goal, "已设定判据: "+text))
 			r.out.Flush()
+			// 判据通常就是任务本身，直接执行——否则用户要把同一句话打两遍。
+			r.Sess.Run(ctx, text)
 			continue
 		}
 		r.Sess.Run(ctx, text)

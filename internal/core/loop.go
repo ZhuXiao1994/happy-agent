@@ -68,6 +68,9 @@ type Session struct {
 	compactor   *Compactor
 	lastSummary string       // 上一次压缩产出的摘要（累积用，docs/04 §3.6）
 	cost        *CostTracker // T5 成本预算（nil 表示不限制）
+	// hideGoalCheck 为 true 时不把 <goal_check> 块流式输出给用户
+	//（它是内部协议，由 RunGoal 解析后从 Final 里剥掉）。
+	hideGoalCheck bool
 }
 
 // NewSession 创建会话。
@@ -346,14 +349,21 @@ func (s *Session) callModel(ctx context.Context, req ModelRequest, turn int) (Ch
 	}
 	bufs := map[int]*buf{}
 	var order []int
-
+	// goal 模式下抑制 <goal_check> 块的流式输出（见 Session.hideGoalCheck）。
+	gc := &goalCheckFilter{}
 	for d := range stream {
 		if d.Err != nil {
 			return res, d.Err
 		}
 		if d.Text != "" {
 			res.Text += d.Text
-			s.emit(textEvent(turn, d.Text))
+			visible := d.Text
+			if s.hideGoalCheck {
+				visible = gc.filter(d.Text)
+			}
+			if visible != "" {
+				s.emit(textEvent(turn, visible))
+			}
 		}
 		if d.HasUsage {
 			res.Usage = Usage{InputTokens: d.UsageIn, OutputTokens: d.UsageOut}
@@ -379,6 +389,12 @@ func (s *Session) callModel(ctx context.Context, req ModelRequest, turn int) (Ch
 				b.name += d.ToolName
 			}
 			b.args = append(b.args, d.ToolArgs...)
+		}
+	}
+	// 流结束：吐出 goal 过滤器的暂扣内容（否则末尾几个字符会丢失）
+	if s.hideGoalCheck {
+		if rest := gc.flush(); rest != "" {
+			s.emit(textEvent(turn, rest))
 		}
 	}
 	for i, idx := range order {

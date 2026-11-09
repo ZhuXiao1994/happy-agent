@@ -1271,6 +1271,55 @@ after=12 changed=true
 `TestResumeRestoresToolContext`（e2e）：跑真实二进制，断言落盘记录里有
 `tool_call`、`tool_result`，且 `tool_result` 含实际文件内容。
 
+## 里程碑 32 · goal 模式验证 —— 修 2 个缺陷
+
+### ✅ 先确认的
+
+- `--last` 恢复：正确答出 `OMEGA-9`，上一轮的工具记录修复在这条路径同样生效
+- goal 模式（单次任务路径）：7.4 秒完成，`counter.txt` 内容正确
+
+### 🔴 缺陷 1：`<goal_check>` 被流式打印给用户
+
+`RunGoal` 在拿到结果后会对 `res.Final` 调 `StripGoalCheck`，
+但 UI 是**边流式边打印**的——等 Final 被剥时，标签早已显示在屏幕上：
+
+```
+已创建 `x.txt`，内容为 `hello`。
+
+<goal_check>
+status: met
+evidence: 用 Write 创建 x.txt ...
+</goal_check>
+
+🎯 goal 达成
+```
+
+修复：在 `callModel` 的流式层就抑制。新增 `goalCheckFilter`，
+逐 delta 过滤并**维护状态**——因为标签可能被任意切分（`<goal` + `_check>`），
+不能对每个 delta 做简单替换。不确定时暂扣尾部 `len(tag)-1` 个字符，流结束时 flush。
+
+测试：逐字符喂入、整体喂入、无标签、标签未闭合四种情况。
+
+### 🔴 缺陷 2：goal 判据要打两遍
+
+`/mode goal` 后，下一条消息被当作判据后 `continue`，**不执行**。
+用户必须再发一条同样的话才会开始跑。
+
+实测这个过程还会误导 agent——它收到的只有"开始执行"四个字，
+而判据在 system prompt 里，于是它反复 `ls` 探查环境、50 次工具调用也没做成。
+
+修复：设定判据后**直接执行**这条消息（判据通常就是任务本身）。
+
+### 一次判断失误
+
+我一开始把"50 次 Bash 没做成"当成 agent 能力问题，
+但它的诊断说明很清楚：
+
+> 用户消息里的需求内容为空，仅「开始执行」与「继续推进目标」
+
+**是我的测试方式错了**——判据和任务写成了两句不同的话。
+agent 的诊断是对的。
+
 ## 已知缺口（后续里程碑）
 
 - ~~会话持久化与 `--last`~~（第 4 周已完成）
