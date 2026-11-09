@@ -11,6 +11,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -488,12 +489,59 @@ func friendlyConnErr(baseURL string, err error) error {
 	}
 
 	if !isLocal {
-		return fmt.Errorf("无法连接模型端点 %s: %w\n"+
-			"请检查网络与 base_url 配置（happy --dump-config 可查看当前值）", baseURL, err)
+		// 附上 DNS 诊断。
+		//
+		// 为什么需要（里程碑 85）：Go 在"连上了但被中间人断开"的情况下
+		// 只会返回一个裸 EOF——实测 HTTPS 请求一个不存在的域名，
+		// 错误就是 `Post "...": EOF`，没有任何线索。
+		//
+		// 根因常见于 TUN 模式代理（Clash/sing-box 等）：
+		// 它们把**所有**域名劫持到 198.18.0.0/15，不认识的域名直接断连。
+		// 用户看到 EOF 无从判断是"域名写错"还是"代理没配好"。
+		//
+		// 这里把域名解析结果附在错误里——如果解析出 198.18.x.x，
+		// 用户立刻能看出"被代理接管了"。
+		return fmt.Errorf("无法连接模型端点 %s: %w\n%s\n"+
+			"请检查网络与 base_url 配置（happy --dump-config 可查看当前值）",
+			baseURL, err, dnsHint(baseURL))
 	}
 	return fmt.Errorf("无法连接本地模型端点 %s: %w\n"+
 		"排查：① 本地服务是否已启动（如 `ollama serve`）② 端口是否一致 "+
 		"③ 用 `curl %s/models` 确认可达\n"+
 		"注：本地小模型的工具调用支持有限，happy 当前按原生 tool calling 调用，未做提示词降级",
 		baseURL, err, strings.TrimSuffix(baseURL, "/"))
+}
+
+// dnsHint 解析 baseURL 的域名并生成诊断提示。
+//
+// 只在连接失败后调用——正常路径不做任何额外网络操作。
+// 用途见 friendlyConnErr 里的说明。
+func dnsHint(baseURL string) string {
+	u, err := url.Parse(baseURL)
+	if err != nil {
+		return "诊断：base_url 无法解析为 URL（检查是否漏了 https://）"
+	}
+	host := u.Hostname()
+	if host == "" {
+		return "诊断：base_url 里没有域名（检查是否漏了 https:// 和主机名）"
+	}
+	ips, lookupErr := net.LookupHost(host)
+	if lookupErr != nil {
+		return fmt.Sprintf("诊断：域名 %s 解析失败（%v）——检查拼写或 DNS 设置", host, lookupErr)
+	}
+	// RFC 2544 段：TUN 模式代理的典型特征
+	proxied := false
+	for _, ip := range ips {
+		if strings.HasPrefix(ip, "198.18.") || strings.HasPrefix(ip, "198.19.") {
+			proxied = true
+			break
+		}
+	}
+	if proxied {
+		return fmt.Sprintf("诊断：%s 被解析到 %s（198.18.0.0/15 是 TUN 代理的保留段）。\n"+
+			"  连接由本地代理接管；如果代理不认识这个域名就会返回 EOF。\n"+
+			"  排查：确认代理已连接、该域名在代理规则内，或把代理切到全局/直连再试",
+			host, strings.Join(ips, ", "))
+	}
+	return fmt.Sprintf("诊断：%s 解析到 %s", host, strings.Join(ips, ", "))
 }

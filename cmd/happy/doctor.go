@@ -2,6 +2,8 @@ package main
 
 import (
 	"fmt"
+	"net"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -92,6 +94,34 @@ func runDoctor(cfg *config.Config, root string) int {
 		line("ok", "api key", "本地端点不需要")
 	}
 	line("ok", "provider", cfg.Provider.BaseURL+" · "+cfg.Provider.Model)
+
+	// 代理检测：域名是否被 TUN 代理接管。
+	//
+	// 意义（里程碑 85）：TUN 模式代理会把所有域名劫持到 198.18.0.0/15。
+	// 一旦代理不认某个域名，请求会得到裸 EOF——用户在 doctor 阶段
+	// 就能看到"原来是代理在中间"，不用等到跑任务时才发现。
+	if u, err := url.Parse(cfg.Provider.BaseURL); err == nil {
+		if host := u.Hostname(); host != "" && net.ParseIP(host) == nil {
+			if ips, err := net.LookupHost(host); err == nil {
+				tunneled := false
+				for _, ip := range ips {
+					if strings.HasPrefix(ip, "198.18.") || strings.HasPrefix(ip, "198.19.") {
+						tunneled = true
+						break
+					}
+				}
+				if tunneled {
+					line("warn", "network",
+						fmt.Sprintf("%s 解析到 %s —— 由 TUN 代理接管，连不上时先查代理规则",
+							host, strings.Join(ips, ", ")))
+				} else {
+					line("ok", "network", fmt.Sprintf("%s → %s", host, strings.Join(ips, ", ")))
+				}
+			} else {
+				line("warn", "network", fmt.Sprintf("%s 解析失败: %v", host, err))
+			}
+		}
+	}
 
 	// 数据目录可写
 	probe := filepath.Join(home, ".doctor-probe")
