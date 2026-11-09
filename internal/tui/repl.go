@@ -30,6 +30,17 @@ type Session interface {
 	Resume(prefix string) error
 	// SetGoalObjective 设定 goal 判据（docs/14 §4.2）
 	SetGoalObjective(obj string)
+	// PojiaStats 返回破甲注入计数（docs/00 验收项：破甲生效且可度量）
+	PojiaStats() PojiaStatsInfo
+}
+
+// PojiaStatsInfo 是破甲计数器的展示形态（避免 tui 依赖 pojia 包）。
+type PojiaStatsInfo struct {
+	Available       bool // false 表示破甲未启用或 guard 未装配
+	RefusalTotal    int
+	RefusalPerTurn  int
+	ContinueTotal   int
+	ContinuePerTurn int
 }
 
 // SessionInfo 是会话列表项。
@@ -322,8 +333,21 @@ func (r *REPL) handleCommand(cmd string) bool {
 		case "off":
 			r.Sess.SetPojia(false)
 			fmt.Fprintln(r.out, "破甲: 关")
+		case "stats":
+			// docs/00 验收项：破甲生效且可度量
+			st := r.Sess.PojiaStats()
+			if !st.Available {
+				fmt.Fprintln(r.out, style.FG(style.Muted, "破甲未启用（guard 未装配），没有计数"))
+				break
+			}
+			fmt.Fprintf(r.out, "破甲计数（本会话）:\n")
+			fmt.Fprintf(r.out, "  拒答恢复  累计 %d 次，本轮 %d 次\n", st.RefusalTotal, st.RefusalPerTurn)
+			fmt.Fprintf(r.out, "  截断续写  累计 %d 次，本轮 %d 次\n", st.ContinueTotal, st.ContinuePerTurn)
+			if st.RefusalTotal == 0 && st.ContinueTotal == 0 {
+				fmt.Fprintln(r.out, style.FG(style.Muted, "  （还没有触发过——模型没有拒答，也没被截断）"))
+			}
 		default:
-			fmt.Fprintln(r.out, "用法: /pojia [on|off]")
+			fmt.Fprintln(r.out, "用法: /pojia [on|off|stats]")
 		}
 		r.out.Flush()
 
@@ -338,7 +362,7 @@ func helpText() string {
 	return `可用命令:
   /mode [plan|default|yolo|goal]   切换运行模式（默认 default）
   /perm [global|workspace]         切换文件边界
-  /pojia [on|off]                  切换破甲
+  /pojia [on|off|stats]            切换破甲 / 查看注入计数
   /undo [n]                        回滚最近 n 轮文件改动（默认 1）
   /sessions                        列出历史会话
   /resume <id前缀>                 恢复指定会话

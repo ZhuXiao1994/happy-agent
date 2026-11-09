@@ -279,8 +279,11 @@ func run(args []string) int {
 	}
 
 	var pojiaGuard core.Guard
+	// 保留具体类型引用：/pojia stats 需要读计数器（docs/00 验收项）
+	var pojiaGuardImpl *pojia.Guard
 	if pojiaState.Enabled && pojiaState.Guard {
-		pojiaGuard = pojia.AsGuard(pojia.NewGuard(pojia.DefaultConfig()))
+		pojiaGuardImpl = pojia.NewGuard(pojia.DefaultConfig())
+		pojiaGuard = pojia.AsGuard(pojiaGuardImpl)
 	}
 
 	runner := tools.AsRunnerWithHook(registry, hook)
@@ -431,6 +434,7 @@ func run(args []string) int {
 	live := &liveSession{
 		mode: cfg.Mode, boundary: boundaryArg, pojia: pojiaState.Enabled,
 		undo: undo, store: store, goalMaxMinutes: cfg.GoalMaxMinutes,
+		pojiaGuardImpl: pojiaGuardImpl, sessionID: sid,
 	}
 
 	// session 工厂：模式切换时重建，但必须**继承当前对话历史**，

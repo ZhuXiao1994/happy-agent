@@ -488,3 +488,10 @@ type Usage struct {
 	InputTokens  int
 	OutputTokens int
 }
+
+// SetGuard 运行时替换破甲 guard（nil 表示关闭）。
+// 供 REPL 内 /pojia on|off 使用：切换后必须真正装配/卸载，
+// 否则 UI 显示"开"但拒答恢复并不生效。
+func (s *Session) SetGuard(g Guard) {
+	s.cfg.Guard = g
+}

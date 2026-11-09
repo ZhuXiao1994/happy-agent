@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"happy-agent/internal/core"
+	"happy-agent/internal/pojia"
 	"happy-agent/internal/session"
 	"happy-agent/internal/tui"
 )
@@ -38,6 +39,8 @@ type liveSession struct {
 
 	// goal 模式（docs/14 §4）
 	goalObjective  string
+	pojiaGuardImpl *pojia.Guard // 具体类型引用，供 /pojia stats 读计数
+	sessionID      string
 	goalMaxMinutes int
 	onGoalSet      func(obj string)
 	onGoalDone     func(met bool)
@@ -203,7 +206,26 @@ func (l *liveSession) Boundary() string {
 func (l *liveSession) SetPojia(on bool) bool {
 	l.mu.Lock()
 	l.pojia = on
+	g := l.pojiaGuardImpl
+	s := l.sess
 	l.mu.Unlock()
+
+	// 真实缺陷：原实现只改 l.pojia 这个显示状态，
+	// REPL 内 /pojia on 之后 guard 并没装配 → 拒答恢复/截断续写都不生效，
+	// 但 UI 显示"开"。现在同步装配/卸载。
+	if on && g == nil {
+		g = pojia.NewGuard(pojia.DefaultConfig())
+		l.mu.Lock()
+		l.pojiaGuardImpl = g
+		l.mu.Unlock()
+	}
+	if s != nil {
+		var coreGuard core.Guard
+		if on {
+			coreGuard = pojia.AsGuard(g)
+		}
+		s.SetGuard(coreGuard)
+	}
 	return on
 }
 
@@ -303,5 +325,24 @@ func (l *liveSession) RecordToolEvent(e core.Event) {
 			})
 			l.toolRecMu.Unlock()
 		}
+	}
+}
+
+// PojiaStats 返回破甲计数器（docs/00 验收项）。
+func (l *liveSession) PojiaStats() tui.PojiaStatsInfo {
+	l.mu.Lock()
+	g := l.pojiaGuardImpl
+	sid := l.sessionID
+	l.mu.Unlock()
+	if g == nil {
+		return tui.PojiaStatsInfo{}
+	}
+	st := g.GetStats(sid)
+	return tui.PojiaStatsInfo{
+		Available:       true,
+		RefusalTotal:    st.RefusalTotal,
+		RefusalPerTurn:  st.RefusalPerTurn,
+		ContinueTotal:   st.ContinueTotal,
+		ContinuePerTurn: st.ContinuePerTurn,
 	}
 }
