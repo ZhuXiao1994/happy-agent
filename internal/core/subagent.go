@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"time"
 )
 
 // SubagentConfig 是 subagent 的配置（docs/04 §4）。
@@ -14,6 +15,8 @@ type SubagentConfig struct {
 	MaxTurns      int
 	MaxTokens     int
 	ContextBudget int
+	// MaxDuration 是子代理的时长上限；<=0 用 defaultSubagentTimeout（5 分钟）。
+	MaxDuration time.Duration
 }
 
 // SubagentResult 是探索结果。
@@ -43,11 +46,25 @@ Your final answer MUST be a structured report:
 Be concise. Your entire report must be under 500 words.
 Do not include large code blocks.`
 
+// defaultSubagentTimeout 是子代理的默认时长上限。
+//
+// 子代理原本只有 30 轮上限，没有墙钟约束——30 轮各等一次慢模型响应，
+// 主 agent 会被卡住很久且无法中断（用户只能 Ctrl+C 杀掉整轮）。
+const defaultSubagentTimeout = 5 * time.Minute
+
 // RunExplore 跑一次探索型 subagent（上下文隔离，docs/04 §4.2）。
 func RunExplore(ctx context.Context, cfg SubagentConfig, question string) SubagentResult {
 	if cfg.MaxTurns <= 0 {
 		cfg.MaxTurns = 30
 	}
+	timeout := cfg.MaxDuration
+	if timeout <= 0 {
+		timeout = defaultSubagentTimeout
+	}
+	// 同时尊重调用方更短的 deadline
+	subCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
 	sys := cfg.System
 	if sys == "" {
 		sys = exploreSystem
@@ -61,7 +78,7 @@ func RunExplore(ctx context.Context, cfg SubagentConfig, question string) Subage
 		ContextBudget: cfg.ContextBudget,
 		// 不传 Guard：subagent 不做破甲兜底
 	})
-	res := s.Run(ctx, question)
+	res := s.Run(subCtx, question)
 	return SubagentResult{
 		Report: res.Final,
 		Tokens: s.History().Tokens(),

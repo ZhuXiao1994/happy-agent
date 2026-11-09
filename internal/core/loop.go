@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"fmt"
+	"time"
 )
 
 // ToolRunner 是 core 依赖的工具执行接口（由 tools.Registry 适配）。
@@ -44,6 +45,9 @@ type LoopConfig struct {
 	MaxTokens int  // 单次输出上限
 	PlanMode  bool // true => 只暴露只读工具
 	OnEvent   func(Event)
+	// MaxDuration 是单轮任务的墙钟上限（0 => defaultTurnMaxDuration）。
+	// 只有轮次上限时，慢模型下 200 轮可能跑数小时。
+	MaxDuration time.Duration
 }
 
 // Guard 是 core 依赖的破甲接口（由 pojia.Guard 实现）。
@@ -155,6 +159,10 @@ func (s *Session) compactWithSummary(ctx context.Context) (string, error) {
 	return sum, nil
 }
 
+// defaultTurnMaxDuration 是单轮任务的默认墙钟上限。
+// 依据：实测正常任务最长 240s，给 30 分钟足够宽松。
+const defaultTurnMaxDuration = 30 * time.Minute
+
 // Run 处理一条用户消息，推进主循环直到自然完成或触发终止条件（docs/02 §3-4）。
 func (s *Session) Run(ctx context.Context, userText string) TurnResult {
 	s.history.Append(Message{Role: RoleUser, Text: userText, Meta: Meta{Timestamp: now()}})
@@ -162,6 +170,12 @@ func (s *Session) Run(ctx context.Context, userText string) TurnResult {
 
 	turnsRun := 0
 	stall := newStallTracker()
+	// 墙钟上限：只有轮次上限时，慢模型下 200 轮可能跑数小时。
+	maxDur := s.cfg.MaxDuration
+	if maxDur <= 0 {
+		maxDur = defaultTurnMaxDuration
+	}
+	deadline := time.Now().Add(maxDur)
 	for {
 		select {
 		case <-ctx.Done():
@@ -173,6 +187,13 @@ func (s *Session) Run(ctx context.Context, userText string) TurnResult {
 
 		if turnsRun >= s.cfg.MaxTurns {
 			r := TurnResult{Reason: "max-turns", TurnsRun: turnsRun}
+			s.emit(Event{Kind: EvTurnFinished, Finished: &r})
+			return r
+		}
+
+		if time.Now().After(deadline) {
+			r := TurnResult{Reason: "turn-timeout", TurnsRun: turnsRun}
+			r.Final = fmt.Sprintf("（本轮已运行超过 %s，停止。长任务请用 goal 模式，或拆成更小的步骤）", maxDur)
 			s.emit(Event{Kind: EvTurnFinished, Finished: &r})
 			return r
 		}

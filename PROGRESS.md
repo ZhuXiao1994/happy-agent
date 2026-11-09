@@ -1357,6 +1357,49 @@ agent 的诊断是对的。
 访问不存在资源的场景会主动报 `blocked` 而非死循环——说明 `blocked` 判定是有效的，
 超时上限只是兜底。
 
+## 里程碑 34 · 资源失控排查 —— 补齐两处墙钟上限
+
+上一轮结论是「agent 能力比预期高，系统保护比预期弱」。本轮顺着这条线排查**所有**可能失控的循环。
+
+### 排查结果
+
+| 组件 | 原有限制 | 结论 |
+|---|---|---|
+| `RunGoal` 外层循环 | maxOuter × MaxTurns，无墙钟 | ✅ 上轮已加（20 分钟） |
+| **`Session.Run` 主循环** | 200 轮 + T9，**无墙钟** | 🔴 **本轮修** |
+| **`RunExplore` 子代理** | 30 轮，**无墙钟** | 🔴 **本轮修** |
+| MCP 调用 | 15 秒超时 | ✅ 正常 |
+| Bash 执行 | 120 秒默认，600 秒上限 | ✅ 正常 |
+
+### 🔴 主循环：200 轮 × 慢响应 = 最长数小时
+
+`T9 无进展` 保护只看**轮次计数**（idle ≥ 10 且 attempts ≥ 40），不看时间。
+慢模型下 40 次尝试可能要几十分钟以上。
+
+修复：`LoopConfig.MaxDuration`，默认 **30 分钟**。
+依据实测：正常任务最长 240s（真实仓库），30 分钟足够宽松。
+超时返回 `turn-timeout`，提示用户改用 goal 模式或拆分任务。
+
+### 🔴 子代理：30 轮 × 慢响应，主 agent 被卡住且无法中断
+
+`RunExplore` 直接透传调用方 ctx，没有自己的时限。30 轮各等一次慢响应，
+主 agent 会一直阻塞——用户只能 Ctrl+C 杀掉整个任务。
+
+修复：`SubagentConfig.MaxDuration`，默认 **5 分钟**；
+同时尊重调用方更短的 deadline（`context.WithTimeout` 取两者较小值）。
+
+### 测试
+
+- `TestRunRespectsMaxDuration`：300ms 上限下 303ms 停止，10 轮
+- `TestRunNormalTaskUnaffected`：正常任务不受影响
+- `TestSubagentRespectsTimeout`：300ms 上限下 303ms 停止，6 轮
+- `TestSubagentRespectsParentDeadline`：父 ctx 200ms 优先生效
+
+### 真实验证
+
+加了上限后重跑真实仓库任务（33.7s）与两个基准用例（25s / 41s），全部正常通过，
+没有误伤。
+
 ## 已知缺口（后续里程碑）
 
 - ~~会话持久化与 `--last`~~（第 4 周已完成）

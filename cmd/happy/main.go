@@ -843,6 +843,8 @@ func reasonText(r *core.TurnResult) string {
 		return "目标受阻，已停止"
 	case "goal-timeout":
 		return "goal 已达时长上限，停止"
+	case "turn-timeout":
+		return "本轮已运行过久，停止（长任务请用 --mode goal）"
 	case "budget-exceeded":
 		return "成本预算已用完，停止"
 	case "error":

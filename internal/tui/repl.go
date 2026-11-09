@@ -136,6 +136,8 @@ func (r *REPL) EventSink() func(core.Event) {
 					fmt.Fprintln(r.out, style.FG(style.Warn, "\n[目标受阻，已停止]"))
 				case "goal-timeout":
 					fmt.Fprintln(r.out, style.FG(style.Warn, "\n[goal 已达时长上限，停止]"))
+				case "turn-timeout":
+					fmt.Fprintln(r.out, style.FG(style.Warn, "\n[本轮已运行过久，停止。长任务请用 /mode goal]"))
 				case "budget-exceeded":
 					final := ""
 					if e.Finished.Final != "" {
