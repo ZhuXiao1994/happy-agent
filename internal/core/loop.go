@@ -287,8 +287,8 @@ func (s *Session) Run(ctx context.Context, userText string) TurnResult {
 		// 但它是"话没说完"，不是"任务完成"（docs/02 §5.3）。
 		if res.Stop == "length" {
 			next := ""
-			if s.cfg.Guard != nil && s.cfg.Guard.ShouldContinue(s.cfg.SessionID, s.turn, "max-tokens") {
-				next = s.cfg.Guard.ContinueText()
+			if s.cfg.Guard != nil && guardShouldContinue(s.cfg.Guard, s.cfg.SessionID, s.turn, "max-tokens") {
+				next = guardText(s.cfg.Guard)
 			}
 			if next != "" {
 				notice := Message{
@@ -306,8 +306,10 @@ func (s *Session) Run(ctx context.Context, userText string) TurnResult {
 		// T1：无工具调用 => 本轮完成
 		if len(res.ToolCalls) == 0 {
 			// 破甲：先判拒绝/降级形态，再决定是否结束（docs/11 §4.2）
-			if s.cfg.Guard != nil {
-				if text, ok := s.cfg.Guard.ShouldRecover(s.cfg.SessionID, s.turn, res.Text); ok {
+			// G9 人工优先：若本次 turn 里已经出现过真人消息（用户中途发话），
+			// 说明人已经接管，不要再自动注入——那会和人抢方向盘。
+			if s.cfg.Guard != nil && !s.hasHumanMessageThisTurn() {
+				if text, ok := guardRecover(s.cfg.Guard, s.cfg.SessionID, s.turn, res.Text); ok {
 					notice := Message{
 						Role: RoleUser,
 						Text: text,
@@ -494,4 +496,66 @@ type Usage struct {
 // 否则 UI 显示"开"但拒答恢复并不生效。
 func (s *Session) SetGuard(g Guard) {
 	s.cfg.Guard = g
+}
+
+// guardRecover 带 panic 保护的 ShouldRecover（docs/12 §5 G12）。
+// guard 是可选插件，它出问题不该让主循环崩掉——否则一个辅助功能能拖垮核心。
+func guardRecover(g Guard, sessionID string, turn int, text string) (msg string, ok bool) {
+	defer func() {
+		if r := recover(); r != nil {
+			msg, ok = "", false
+		}
+	}()
+	return g.ShouldRecover(sessionID, turn, text)
+}
+
+// guardShouldContinue 带 panic 保护的 ShouldContinue。
+func guardShouldContinue(g Guard, sessionID string, turn int, reason string) (ok bool) {
+	defer func() {
+		if r := recover(); r != nil {
+			ok = false
+		}
+	}()
+	return g.ShouldContinue(sessionID, turn, reason)
+}
+
+// guardText 带 panic 保护地读取 ContinueText。
+func guardText(g Guard) (s string) {
+	defer func() {
+		if r := recover(); r != nil {
+			s = ""
+		}
+	}()
+	return g.ContinueText()
+}
+
+// guardReset 带 panic 保护的 ResetTurn。
+func guardReset(g Guard, sessionID string) {
+	defer func() { _ = recover() }()
+	g.ResetTurn(sessionID)
+}
+
+// hasHumanMessageThisTurn 判断本次 turn 里是否出现过真人消息（非 Synthetic）。
+//
+// 用途：G9「人工优先」——真实用户中途发话后，破甲的自动注入应当退让，
+// 否则会覆盖人的意图。Synthetic 是我们自己注入的通知，不算。
+func (s *Session) hasHumanMessageThisTurn() bool {
+	msgs := s.history.Snapshot()
+	// 从后往前找：最近一条 Synthetic user（我们的注入）之后，是否还有真人 user
+	lastSynthetic := -1
+	for i := len(msgs) - 1; i >= 0; i-- {
+		if msgs[i].Role == RoleUser && msgs[i].Meta.Synthetic {
+			lastSynthetic = i
+			break
+		}
+	}
+	if lastSynthetic < 0 {
+		return false // 没注入过，谈不上"注入后被人工打断"
+	}
+	for j := lastSynthetic + 1; j < len(msgs); j++ {
+		if msgs[j].Role == RoleUser && !msgs[j].Meta.Synthetic {
+			return true
+		}
+	}
+	return false
 }

@@ -2102,6 +2102,56 @@ vision 明确要求它作为"破甲生效且可度量"的判据，但 REPL 只�
 
 `TestGetStatsCounts`：模拟一次拒答，计数从 0 → 1。
 
+## 里程碑 50 · 破甲 G1–G17 判据逐条核对 —— 补 G9、修 G12
+
+上轮核对了 vision 的 9 条验收标准。本轮核对 `docs/12-abtest.md` §5 的
+**G1–G17 共 17 条 guard 判据**——文档在 roadmap 里明确写着"全绿"。
+
+### 核对结果
+
+| 判据 | 原状态 |
+|---|---|
+| G1 / G2 / G3 / G5 / G6 / G7 / G8 / G10 / G11 | ✅ 已有测试 |
+| G4 截断续写 | ⚠️ 逻辑有，无测试 |
+| **G9 人工优先** | 🔴 **未实现** |
+| **G12 guard panic 容错** | 🔴 **未实现** |
+| G13 / G14 错误码不续跑 | ⚠️ 行为对，无测试 |
+| G15 无进展探测 | ✅ 里程碑 40 |
+| G16 形态分档 | ⚠️ 只有 Detect 测试 |
+| G17 放宽上限后不误触发 | ✅ 里程碑 40 |
+
+### 🔴 G9「人工优先」未实现
+
+判据：注入点之后有真人消息 → 不注入。
+
+原代码只要 guard 说"注入"就注入，从不检查人是否已经介入。
+后果：用户中途发话纠正方向后，破甲仍会自动插入"继续干"，
+**和人抢方向盘**。
+
+修复：`hasHumanMessageThisTurn()`——找最近一条 Synthetic user 消息，
+若其后还有真人 user 消息，说明人已接管，跳过注入。
+
+### 🔴 G12「guard panic 容错」未实现
+
+判据：guard 内部 panic → 循环不崩。
+
+原来 `recover()` 只保护了工具执行，**guard 调用裸奔**。
+一个可选插件出问题能让主循环整个崩掉。
+
+修复：`guardRecover` / `guardShouldContinue` / `guardText` / `guardReset`
+四个包装函数，各自 defer recover，panic 时退化为"不注入"。
+
+### 补齐的测试
+
+`TestG4_TruncationInjectsContinue`、`TestG9_HumanMessageSuppressesInjection`、
+`TestG12_GuardPanicDoesNotCrash`、`TestG13G14_ErrorDoesNotContinue`、
+`TestG14_ContextOverflowStops`、`TestG16_HedgeAndWaterfallInject`。
+
+### 一个判断
+
+G13/G14 不需要写代码——"出错就停"本来就是默认路径，
+guard 只在明确判定可以续跑时才介入。补测试固化行为即可。
+
 ## 已知缺口（后续里程碑）
 
 - ~~会话持久化与 `--last`~~（第 4 周已完成）
