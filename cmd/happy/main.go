@@ -228,6 +228,13 @@ func run(args []string) int {
 		return 1
 	}
 	if modeArg != "" {
+		// 和 REPL 的 /mode 一致：非法模式名必须拒绝。
+		// 接受它会让 Gate 里 plan/yolo 的判断全部落空，行为退化成 default，
+		// 而用户以为自己指定了 yolo（里程碑 89）。
+		if err := validateMode(modeArg); err != nil {
+			fmt.Fprintf(os.Stderr, "%v\n", err)
+			return 1
+		}
 		cfg.Mode = modeArg
 	}
 	if provArg != "" {
@@ -1085,4 +1092,17 @@ func ensureDataDir(dir string) error {
 	}
 	_ = os.Remove(probe)
 	return nil
+}
+
+// validateMode 校验模式名。
+//
+// Gate 里对 plan / yolo / goal 的判断都是精确匹配，
+// 未知值会静默退化成 default——那会让"我以为切到了 yolo"落空。
+// REPL 的 /mode 和命令行的 --mode 都走这里。
+func validateMode(m string) error {
+	switch m {
+	case "plan", "default", "yolo", "goal":
+		return nil
+	}
+	return fmt.Errorf("未知模式 %q，可用: plan | default | yolo | goal", m)
 }

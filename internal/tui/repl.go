@@ -353,7 +353,14 @@ func (r *REPL) handleCommand(cmd string) bool {
 		}
 		cnt, err := r.Sess.Undo(n)
 		if err != nil {
-			fmt.Fprintf(r.out, "%s\n", style.FG(style.Error, "回滚失败: "+err.Error()))
+			// "没有可回滚的改动"是正常状态，不是错误。
+			// 用 "回滚失败 + 红色" 会让用户以为出了问题。
+			msg := err.Error()
+			if strings.Contains(msg, "没有可回滚") {
+				fmt.Fprintf(r.out, "%s\n", style.FG(style.Muted, "没有可回滚的改动（本会话还没改过文件，或已经全部回滚）"))
+			} else {
+				fmt.Fprintf(r.out, "%s\n", style.FG(style.Error, "回滚失败: "+msg))
+			}
 		} else {
 			fmt.Fprintf(r.out, "%s\n", style.FG(style.Accent, fmt.Sprintf("已回滚 %d 个文件（最近 %d 轮）", cnt, n)))
 		}
@@ -388,6 +395,15 @@ func (r *REPL) handleCommand(cmd string) bool {
 		if arg == "" {
 			fmt.Fprintf(r.out, "当前模式: %s\n可用: plan | default | yolo | goal\n",
 				style.FG(style.Accent, r.Sess.Mode()))
+		} else if arg != "plan" && arg != "default" && arg != "yolo" && arg != "goal" {
+			// 非法模式名必须拒绝。
+			//
+			// 缺陷（里程碑 89）：原来直接把 arg 塞给 SetMode 并回显
+			// "模式已切换为 badmode"，用户以为切到了某个模式，
+			// 实际 Gate 里 plan/yolo 的判断全不匹配，退化成 default。
+			// 行为虽然偏保守（不会放开权限），但**显示与实际不一致**。
+			fmt.Fprintf(r.out, "%s\n", style.FG(style.Error,
+				"未知模式 "+arg+"，未切换。可用: plan | default | yolo | goal"))
 		} else {
 			r.Sess.SetMode(arg)
 			msg := "模式已切换为 " + arg
@@ -443,7 +459,8 @@ func (r *REPL) handleCommand(cmd string) bool {
 			// docs/00 验收项：破甲生效且可度量
 			st := r.Sess.PojiaStats()
 			if !st.Available {
-				fmt.Fprintln(r.out, style.FG(style.Muted, "破甲未启用（guard 未装配），没有计数"))
+				fmt.Fprintln(r.out, style.FG(style.Muted,
+					"破甲未启用，没有计数。\n  开启方式：/pojia on（本次会话），或启动时加 --pojia"))
 				break
 			}
 			fmt.Fprintf(r.out, "破甲计数（本会话）:\n")
