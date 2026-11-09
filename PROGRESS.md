@@ -2940,6 +2940,68 @@ Sprintf → "map[a:1]"          ← 完全不受影响
 第一次 `/resume` 时 `$sid` 变量取错了会话，我一度以为是 `/resume` 有 bug。
 核实后确认 `/resume` 正常显示传入的前缀，**是脚本变量写错了**。
 
+## 里程碑 66 · 全新用户首次体验 —— 错误提示把人带偏
+
+前面 65 轮测的都是"功能对不对"。本轮测**第一件会发生的事**：
+一个全新用户拿到二进制之后会看到什么。
+
+### 🔴 缺陷：API key 提示指向了错误的 provider
+
+用户配置了 `default_provider = "commandcode"`，但缺 key 时的提示是：
+
+```
+缺少 API key：请设置环境变量 DEEPSEEK_API_KEY
+```
+
+实测：照这个提示设置了 `DEEPSEEK_API_KEY`，key 被发往 **commandcode** 端点，
+直接返回 `401 authentication_error`。
+
+**提示把人带偏了。** 用户会以为"提示让我设的，怎么还是失败"。
+
+修复：提示里带上当前 provider 的三元组（名称 · 模型 · 端点）、
+两种配置方式、配置文件路径，以及自定义端点下的额外说明。
+
+```
+缺少 API key（当前 provider: commandcode · deepseek/deepseek-v4.1-flash · https://api.commandcode.ai/provider/v1）
+  方式一：在配置里给这个 provider 加 api_key
+  方式二：设置环境变量 DEEPSEEK_API_KEY
+    （变量名是默认值；它的值会发给上面这个端点）
+  配置文件：~/.happy/config.toml
+  查看当前合并后的配置：happy --dump-config
+```
+
+### 补：`config.example.toml`
+
+全新用户没有任何配置示例可参照。补了一份，但**写示例本身就是个坑**：
+我第一版写错了 4 处字段（`[limits] mode`、`context.repo_map_budget`、
+`boundary` 当作配置项、`[[mcp_servers]]`），全部被"未知配置项"检查抓了出来。
+
+逐个实测后的正确结论：
+
+| 项 | 正确写法 |
+|---|---|
+| 模式 | `mode = "default"`（**顶层**，不是 `[limits]` 下） |
+| 路径边界 | **不是配置项**，只能命令行 `--boundary` |
+| 上下文预算 | `[context] budget = 0` |
+| repo map 预算 | **不可配置**（内部默认 3000） |
+| MCP | `[[mcp.servers]]`（不是 `[[mcp_servers]]`） |
+| 破甲状态 | **不在配置文件里**，在 `~/.happy/pojia/state.json` |
+
+最终版把每一行都实测过，**全部注释展开后能通过校验**。
+
+### 一个 TOML 陷阱
+
+`default_provider` 和 `mode` 必须写在**任何 `[段]` 之前**——
+TOML 的段一旦开始，后面的键就归属该段，会报
+`未知配置项 "providers.deepseek.default_provider"`。
+
+这个陷阱示例里专门标注了。
+
+### 为什么这类问题前 65 轮找不到
+
+我一直在用**已配置好的环境**测试。全新用户的空白状态从没模拟过。
+而"第一次体验"恰恰是决定用户会不会继续用下去的地方。
+
 ## 已知缺口（后续里程碑）
 
 - ~~会话持久化与 `--last`~~（第 4 周已完成）

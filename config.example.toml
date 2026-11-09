@@ -1,0 +1,84 @@
+# happy 配置文件示例
+#
+# 放置位置（二选一）：
+#   全局   ~/.happy/config.toml
+#   项目   <工作区>/.happy/settings.toml（只对该工作区生效，优先级更高）
+#
+# 查看合并后的最终配置：happy --dump-config
+# 检查环境是否就绪：    happy --doctor
+#
+# 注意：字段名必须完全正确，拼错会启动失败并报出行号：
+#       config.toml:7 未知配置项 "limits.max_turn"（检查拼写）
+#
+# 本文件的每一行都经过实测验证，可直接取消注释使用。
+
+# ──────────────────────────────────────────────────────────
+# 模式（顶层键，必须写在任何 [段] 之前）
+# ──────────────────────────────────────────────────────────
+# mode = "default"      # plan（只读）| default（默认）| yolo（跳过确认）| goal（跑到达标）
+#
+# 路径边界不在配置文件里，用命令行指定：
+#   happy --boundary workspace   # 默认，只能改工作区
+#   happy --boundary global      # 可改全盘，但系统目录永久禁止写入
+
+# ──────────────────────────────────────────────────────────
+# 供应商（至少配一个）
+# ──────────────────────────────────────────────────────────
+
+# 配多个 provider 时，用 default_provider 指定默认用哪个。
+# 注意它必须在**任何 [providers.*] 段之前**（TOML 的段一旦开始，
+# 后面的键就归属该段了）。
+#
+# default_provider = "myendpoint"
+
+# [providers.deepseek]
+# base_url    = "https://api.deepseek.com/v1"
+# model       = "deepseek-chat"
+# api_key     = "sk-..."                   # 或改用下面的 api_key_env
+# api_key_env = "DEEPSEEK_API_KEY"
+
+# [providers.myendpoint]
+# base_url    = "https://your-endpoint.example/v1"
+# model       = "your-model-name"
+# api_key_env = "MY_API_KEY"
+
+
+# ──────────────────────────────────────────────────────────
+# 限制
+# ──────────────────────────────────────────────────────────
+# [limits]
+# max_turns        = 200    # 单次任务最多跑多少轮
+# max_output       = 8192   # 单次回复最大 token
+# max_budget_usd   = 0      # 成本上限（美元），0 = 不限制
+# goal_max_minutes = 20     # goal 模式最长运行时间（分钟）
+# price_in_per_m   = 0      # 每百万输入 token 单价，用于成本估算
+# price_out_per_m  = 0      # 每百万输出 token 单价
+
+# ──────────────────────────────────────────────────────────
+# 上下文
+# ──────────────────────────────────────────────────────────
+# [context]
+# budget   = 0        # token 上限，0 = 按模型上限的 70% 自动推算
+# repo_map = true     # 是否把仓库结构摘要放进系统提示词
+# subagent = true     # 是否启用 Task 子代理工具
+
+# ──────────────────────────────────────────────────────────
+# 破甲
+# ──────────────────────────────────────────────────────────
+# 破甲状态**不在这个文件里**——它存在 ~/.happy/pojia/state.json，
+# 与工作区无关（是个全局偏好）。
+#
+# 开启方式：启动时加 --pojia，或在会话里输入 /pojia on
+# 查看计数：/pojia stats
+#
+# 破甲只影响「模型说什么」，不影响「程序做什么」——
+# 权限、路径守卫、危险命令拦截全部照常生效。
+
+# ──────────────────────────────────────────────────────────
+# MCP 服务器（可选）
+# ──────────────────────────────────────────────────────────
+# [[mcp.servers]]
+# name    = "filesystem"
+# command = "npx"
+# args    = ["-y", "@modelcontextprotocol/server-filesystem", "/some/path"]
+# enabled = true

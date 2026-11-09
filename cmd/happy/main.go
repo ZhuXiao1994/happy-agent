@@ -219,9 +219,27 @@ func run(args []string) int {
 	}
 
 	if cfg.Provider.APIKey == "" && needsKey(cfg.Provider.BaseURL) {
-		fmt.Fprintf(os.Stderr, "缺少 API key：请设置环境变量 %s\n", cfg.Provider.APIKeyEnv)
-		fmt.Fprintf(os.Stderr, "  Windows:  setx %s \"your-key\"\n", cfg.Provider.APIKeyEnv)
-		fmt.Fprintf(os.Stderr, "  Unix:     export %s=your-key\n", cfg.Provider.APIKeyEnv)
+		// 提示必须和"当前使用的 provider"对齐。
+		//
+		// 真实缺陷（里程碑 66）：用户配了 default_provider = "commandcode"，
+		// 提示仍写 DEEPSEEK_API_KEY。用户照着设了，key 被发往 commandcode
+		// 端点，直接 401——提示把人带偏了。
+		env := cfg.Provider.APIKeyEnv
+		if env == "" {
+			env = "DEEPSEEK_API_KEY"
+		}
+		fmt.Fprintf(os.Stderr, "缺少 API key（当前 provider: %s）\n", describeProvider(cfg))
+		fmt.Fprintf(os.Stderr, "  方式一：在配置里给这个 provider 加 api_key\n")
+		fmt.Fprintf(os.Stderr, "  方式二：设置环境变量 %s\n", env)
+		fmt.Fprintf(os.Stderr, "    Windows:  setx %s \"your-key\"\n", env)
+		fmt.Fprintf(os.Stderr, "    Unix:     export %s=your-key\n", env)
+		// 自定义 provider 沿用默认环境变量名会让人以为"这是 DeepSeek 专用的"，
+		// 说清楚它只是 key 的来源，内容由 provider 决定。
+		if !strings.Contains(strings.ToLower(cfg.Provider.BaseURL), "deepseek") {
+			fmt.Fprintf(os.Stderr, "    （变量名是默认值；它的值会发给上面这个端点）\n")
+		}
+		fmt.Fprintf(os.Stderr, "\n  配置文件：%s\n", filepath.Join(happyHome(), "config.toml"))
+		fmt.Fprintf(os.Stderr, "  查看当前合并后的配置：happy --dump-config\n")
 		return 1
 	}
 
@@ -975,4 +993,13 @@ func autoCleanSnapshots(snapDir string) {
 	if rep.RemovedFiles > 0 {
 		session.PruneEmptyDirs(snapDir)
 	}
+}
+
+// describeProvider 生成"名称 · 模型 · 端点"的可读描述，供错误提示使用。
+func describeProvider(cfg *config.Config) string {
+	name := cfg.DefaultProvider
+	if name == "" {
+		name = "默认"
+	}
+	return fmt.Sprintf("%s · %s · %s", name, cfg.Provider.Model, cfg.Provider.BaseURL)
 }
