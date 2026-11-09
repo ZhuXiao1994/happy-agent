@@ -110,7 +110,7 @@
 | 带锁结构体的人工核对 | 7 个逐个核对 |
 | **map 并发竞态** | **有可用的检测手段**：Go 运行时会 `fatal error: concurrent map read and map write`。用它做压力测试（100 goroutine × 60000 次调用）并通过变异验证了检测有效性 |
 | 跨 goroutine 的 map 全部审计 | `Guard.ref/con`、`Client.pending` 有锁；`Hook.saved` 无锁但工具执行完全串行（`loop.go` 中 `go func` 数为 0） |
-| **struct 字段竞态** | ❌ **无检测手段**，只能靠推理。里程碑 105 的 `Writer.NoteTurn` 属于此类 |
+| **struct 字段竞态** | 无运行时检测；可用"成对写 + 一致性检查"的探针手法（实测不加锁时能检出 8395 次撕裂）。**当前代码库里没有此类竞态**：Core 的事件回调与工具执行完全串行（`TestEventsAreSerialSingleGoroutine` 断言最大并发回调数 = 1）|
 
 有 C 编译器条件时应补跑：`CGO_ENABLED=1 go test -race ./...`。
 

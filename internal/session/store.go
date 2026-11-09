@@ -140,9 +140,16 @@ func (w *Writer) Append(r Record) error {
 
 // NoteTurn 更新索引中的轮次与标题。
 //
-// 必须加锁：`Close` 会在锁内读 `w.entry`，而 `Append` 是被 sink 所在的
-// goroutine 调用的（里程碑 92 改成即时落盘之后）。
-// 主循环一边记轮次、sink 一边记工具调用时，两者会真的并发。
+// 加锁是**防御性**的，不是当前必需的。
+//
+// 里程碑 105 我判断"Append 由 sink 的 goroutine 调用，会与 NoteTurn 并发"，
+// 里程碑 107 追查后**这个判断是错的**：
+//   - `Session.emit` 是同步直接调用 sink，没有额外 goroutine
+//   - `loop.go` 里 `go func` 数量为 0，工具执行完全串行
+//   - `Append` 与 `NoteTurn` 因此都在同一个 goroutine 上顺序执行
+//
+// 锁保留的原因：`Writer` 是导出类型，将来若有人从别的 goroutine 调它，
+// 至少不会静默出错。注释写清楚比留个错误的"必须加锁"更有用。
 func (w *Writer) NoteTurn(title string) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
