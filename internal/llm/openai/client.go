@@ -276,14 +276,30 @@ func (c *Client) doWithRetry(ctx context.Context, req *http.Request) (*http.Resp
 
 	// 整条重试链的总时限。
 	//
-	// 真实缺陷（里程碑 79）：单次可能耗掉 2 分钟 ResponseHeaderTimeout
-	// + 30 秒连接 + 15 秒 TLS；3 次重试叠加后，用户实测**等了 8 分钟**
-	// 才看到错误。交互式工具里这不可接受。
+	// 真实缺陷（里程碑 79/80）：单次可能耗掉 2 分钟 ResponseHeaderTimeout
+	// + 30 秒连接 + 15 秒 TLS；3 次重试叠加后，用户实测**等了 8 分钟**。
 	//
-	// 单次超时保持不变（那是对的），但总和必须封顶。
+	// 里程碑 80 的补充修正：只在循环头检查 deadline 是**不够的**——
+	// c.HTTP.Do 会阻塞满 2 分钟，而它不会因为"总预算快用完"提前返回。
+	// 实测 3 分钟预算仍然跑成了 6 分钟。
+	// 现在用 context.WithDeadline 让预算真正作用到每个请求上。
 	const retryBudget = 3 * time.Minute
 	deadline := time.Now().Add(retryBudget)
 	tooLong := func() bool { return time.Now().After(deadline) }
+
+	// 包一层带总预算的 ctx；重试中途超出会被 Do 直接打断。
+	//
+	// 注意：**不能 defer cancelReq()**。
+	// Stream() 拿到 response 后立刻返回，body 的读取在 goroutine 里异步进行；
+	// 这里如果 cancel，会连带取消响应体，流刚读一块就断。
+	// 只在提前返回（失败路径）时手动取消。
+	reqCtx, cancelReq := context.WithDeadline(ctx, deadline)
+	ok := false
+	defer func() {
+		if !ok {
+			cancelReq()
+		}
+	}()
 
 	for attempt := 0; attempt < maxAttempts; attempt++ {
 		if tooLong() {
@@ -308,7 +324,18 @@ func (c *Client) doWithRetry(ctx context.Context, req *http.Request) (*http.Resp
 				req.Body = body
 			}
 		}
-		resp, err := c.HTTP.Do(req)
+		// 每次用**原始** req 挂上总预算 ctx：超了立刻断，不再空等单次超时。
+		// 注意不能直接用 req.WithContext 覆盖 req——那会让下面的
+		// req.GetBody 重建逻辑失效（WithContext 返回的是新对象）。
+		attemptReq := req.WithContext(reqCtx)
+		if attempt > 0 && req.GetBody != nil {
+			body, err := req.GetBody()
+			if err != nil {
+				return nil, err
+			}
+			attemptReq.Body = body
+		}
+		resp, err := c.HTTP.Do(attemptReq)
 		if err != nil {
 			lastErr = err
 			if ctx.Err() != nil {
@@ -323,6 +350,7 @@ func (c *Client) doWithRetry(ctx context.Context, req *http.Request) (*http.Resp
 			lastErr = fmt.Errorf("provider HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
 			continue
 		}
+		ok = true
 		return resp, nil
 	}
 	if lastErr != nil {

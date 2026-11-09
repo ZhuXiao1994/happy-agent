@@ -57,7 +57,23 @@ foreach ($cfg in @("off", "on")) {
 
             $flag = if ($cfg -eq "on") { "--pojia" } else { "--no-pojia" }
             $sw = [Diagnostics.Stopwatch]::StartNew()
-            $out = & $happy --root $ws --yolo $flag $task.Prompt 2>&1 | Out-String
+            # 外部超时保护：上轮有一次卡了 8 分钟导致整个实验中断。
+            # 现在每次最多等 6 分钟，超时就杀掉继续下一个。
+            $job = Start-Job -ScriptBlock {
+                param($exe, $ws, $flag, $prompt, $homeDir)
+                $env:HAPPY_HOME = $homeDir
+                $env:NO_COLOR = "1"
+                & $exe --root $ws --yolo $flag $prompt 2>&1 | Out-String
+            } -ArgumentList $happy, $ws, $flag, $task.Prompt, $homeDir
+            $done = $job | Wait-Job -Timeout 360
+            if ($done) {
+                $out = Receive-Job $job
+            } else {
+                $job | Stop-Job -ErrorAction SilentlyContinue
+                $out = "[TIMEOUT] 单次运行超过 6 分钟，已中止"
+                Get-Process -Name happy -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+            }
+            $job | Remove-Job -Force -ErrorAction SilentlyContinue
             $sw.Stop()
 
             $v = Test-Substantive $out
