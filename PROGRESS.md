@@ -5225,6 +5225,64 @@ PE 类型: PE32+
 这是环境限制，不是项目缺陷。记录在案，有条件时应补跑：
 `CGO_ENABLED=1 go test -race ./...`
 
+## 里程碑 106 · 给"没有 -race"找一个替代手段 —— map 竞态其实能测
+
+上轮发现项目缺 `-race` 验证，并发正确性只能靠推理。这轮试着补。
+
+### 先试能不能装上 race 需要的编译器
+
+| 尝试 | 结果 |
+|---|---|
+| gcc / clang / mingw | 都不在 PATH，也没有常见安装目录 |
+| **MSVC 2022 BuildTools 的 `cl.exe`** | **找到了**，`vcvars64.bat` 也存在 |
+| `CGO_ENABLED=1 CC=cl` 编译 cgo 程序 | 失败：`cl: 无效的数值参数 "/Werror"` |
+| 清空 `CGO_CFLAGS` 后普通 cgo 编译 | **成功** |
+| 同上再加 `-race` | 仍然失败于 `/Werror` |
+
+`-race` 会额外传入 gcc 风格的 `/Werror`，MSVC 不认。**这条路走不通。**
+
+装 mingw 会改动系统环境，**我没有擅自动用户的机器**。
+
+### 但发现了一个真能用的替代品
+
+Go 运行时会检测 **map 的并发读写**并直接 `fatal error`：
+
+```
+fatal error: concurrent map read and map write
+```
+
+这不能 `recover`，进程直接崩。**对测试来说这正是想要的效果**——
+如果代码里有没加锁的 map 访问，压力测试会当场崩出来。
+
+### 用它审计项目里所有跨 goroutine 的 map
+
+| map | 保护 | 结论 |
+|---|---|---|
+| `pojia.Guard.ref` / `.con` | `g.mu` 全程持锁 | ✓ |
+| `mcp.Client.pending` | `c.mu`，且 `fail()` 在锁内换新 map、锁外遍历 | ✓ 写法正确 |
+| `policy.Hook.saved` | **无锁**，但工具执行完全串行（`loop.go` 里 `go func` 数量 = **0**） | ✓ 设计如此 |
+
+### 压力测试 + 变异验证
+
+`TestGuardMapSafetyStress`：100 goroutine × 30 轮 × 20 会话 = **60000 次调用**，通过。
+
+然后做变异：
+
+| 变异 | 结果 |
+|---|---|
+| 去掉 `ShouldRecover` 的锁（含 map 写） | **✓ 崩出 `concurrent map read and map write`** |
+| 只去掉 map 读的锁 | ⚠️ 未触发（Go 对并发读不报错） |
+
+**结论**：这个手段对 map 类的竞态**确实有效**，而且我用变异证明了它有效——
+不是"跑通了所以没问题"，是"能崩出来所以检测有效"。
+
+### 剩下的真实缺口
+
+上轮修的 `Writer.NoteTurn` 是 **struct 字段**竞态，不是 map 竞态——
+这一轮的手段**检测不到它**。那类问题仍然只有 `-race` 能确诊。
+
+所以验收报告里的表述要精确：**map 竞态已有可用的检测手段，struct 字段竞态没有。**
+
 ## 已知缺口（后续里程碑）
 
 - ~~会话持久化与 `--last`~~（第 4 周已完成）

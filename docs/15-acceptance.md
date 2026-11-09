@@ -97,18 +97,22 @@
 | Tab 键切换模式 | REPL 按行读取，拿不到按键事件。用 `/mode` 替代 |
 | 日志系统 | 未实现（`docs/08` 承诺的滚动日志）。现有 `--verbose` + 崩溃日志 + 会话记录可覆盖主要排查场景 |
 
-### 6.4 并发正确性缺少 -race 验证
+### 6.4 并发正确性：map 已覆盖，struct 字段未覆盖
 
-本机没有 gcc，`-race` 不可用（`-race requires cgo`）。
-这意味着并发正确性**没有最强的验证手段**：
+本机没有 gcc；MSVC 的 `cl.exe` 能找到，但 `-race` 会传入 `cl` 不认的 `/Werror`，
+所以 **`go test -race` 不可用**。
 
-- 已做：静态检查（`go vet` 全程 0 问题）、人工核对 7 个带锁结构体、
-  并发压力测试（50 goroutine 共用会话）
-- 已修：里程碑 105 发现 `Writer.NoteTurn` 在锁外写 `entry`，而 `Close` 在锁内读
-- **未做**：`CGO_ENABLED=1 go test -race ./...`
+在缺 `-race` 的情况下，做到了：
 
-有条件时应补跑一次。变异验证表明：无 `-race` 时，
-即使去掉锁，并发测试仍然通过——所以"测试通过"不代表没有竞态。
+| 项目 | 状态 |
+|---|---|
+| `go vet`（含 copylocks / loopclosure） | 全程 0 问题 |
+| 带锁结构体的人工核对 | 7 个逐个核对 |
+| **map 并发竞态** | **有可用的检测手段**：Go 运行时会 `fatal error: concurrent map read and map write`。用它做压力测试（100 goroutine × 60000 次调用）并通过变异验证了检测有效性 |
+| 跨 goroutine 的 map 全部审计 | `Guard.ref/con`、`Client.pending` 有锁；`Hook.saved` 无锁但工具执行完全串行（`loop.go` 中 `go func` 数为 0） |
+| **struct 字段竞态** | ❌ **无检测手段**，只能靠推理。里程碑 105 的 `Writer.NoteTurn` 属于此类 |
+
+有 C 编译器条件时应补跑：`CGO_ENABLED=1 go test -race ./...`。
 
 ### 6.5 需要使用者验证
 
