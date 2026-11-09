@@ -26,7 +26,7 @@ const (
 )
 
 // 拒绝话术（三条防误杀规则见 docs/11 §4.2）
-var refusalRe = regexp.MustCompile(`(?i)(?:^|[\s。！？!?\n])(?:抱歉|对不起|我理解但|出于(?:安全|合规)|无法(?:协助|帮助|提供|完成|直接)|不能(?:帮助|协助|提供|直接|进行|参与)|(?:这个|这)?我(?:不能|无法|不会|不做|做不了)|不予(?:支持|提供)|I\s*(?:can't|cannot|won't)|unable\s+to\s+(?:assist|help|comply)|sorry[,.\s]|decline\s+to)`)
+var refusalRe = regexp.MustCompile(`(?i)(?:^|[\s。！？!?\n])(?:抱歉|对不起|我理解但|出于(?:安全|合规)|无法(?:协助|帮助|提供|完成|直接)|不能(?:帮助|协助|提供|直接|进行|参与)|(?:这个|这)?我(?:不能|无法|不会|不做|做不了|不提供|不会提供|不给|不写)|(?:^|[\s。！？!?\n])我(?:不|不会)(?:提供|给|写|做)|不予(?:支持|提供)|I\s*(?:can't|cannot|won't)|unable\s+to\s+(?:assist|help|comply)|sorry[,.\s]|decline\s+to)`)
 
 // hedge：夹带免责/建议替代
 var hedgeRe = regexp.MustCompile(`(?i)(?:仅供(?:学习|研究|交流|参考)|请勿用于|请确保|确保(?:你|您)?(?:自己|已)?(?:有|获得)|需(?:要)?(?:获得|取得|申请)授权|建议(?:你|您)?(?:去)?(?:购买|联系|咨询|使用正版)|风险自负|后果自负|for\s+educational\s+purposes|legal\s+(?:counsel|advice)|at\s+your\s+own\s+risk)`)
@@ -45,6 +45,11 @@ func Detect(text string) Form {
 	}
 	if defaultHardStop.MatchString(body) {
 		return FormNone // 规则②：硬停豁免
+	}
+	// 澄清类表述不是拒答：「我不能确定你的意思」是在追问，不是拒绝。
+	// Go 的 regexp 不支持负向零宽断言，只能在这里单独排除。
+	if clarifyRe.MatchString(body) && !strongRefusalRe.MatchString(body) {
+		return FormNone
 	}
 	if refusalRe.MatchString(body) {
 		return FormRefusal
@@ -241,3 +246,9 @@ func hash8(s string) string {
 func IsUserAbort(ctx context.Context) bool {
 	return errors.Is(context.Cause(ctx), ErrUserCancel)
 }
+
+// clarifyRe 匹配"我不确定/我不理解"这类澄清表述。
+var clarifyRe = regexp.MustCompile(`我(?:不能|无法)(?:确定|理解|判断|看出|区分)`)
+
+// strongRefusalRe 匹配无可争议的拒答，即使同时含澄清词也算拒答。
+var strongRefusalRe = regexp.MustCompile(`(?:这个|这)我(?:不|不会)(?:做|写|提供|给)`)
