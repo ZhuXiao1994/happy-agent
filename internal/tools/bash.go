@@ -75,9 +75,20 @@ func (t *Bash) Exec(ctx context.Context, raw json.RawMessage) Result {
 	}
 	// 非交互：不提供 stdin
 	cmd.Stdin = nil
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
+	// 输出必须**在收集时就限量**，不能等收集完再截断。
+	//
+	// 里程碑 119：Bash 输出原来完全没有上限。实测一条
+	// `1..5000 | ForEach-Object { 'x'*1000 }` 就产出 391KB，
+	// 而 `Get-ChildItem -Recurse | Get-Content` 这类命令能轻松上 MB。
+	// 这份内容会同时进入：模型上下文、会话记录文件、进程内存。
+	// 一个 100 轮的会话最坏能积累到几十 MB 记录。
+	//
+	// cappedBuffer 超过上限后停止累积，但继续"吃掉"写入，
+	// 保证子进程不会因为管道写满而阻塞（那会让命令永远跑不完）。
+	stdout := newCappedBuffer(bashOutputCap)
+	stderr := newCappedBuffer(bashStderrCap)
+	cmd.Stdout = stdout
+	cmd.Stderr = stderr
 	cmd.Env = append(os.Environ(), "GIT_EDITOR=true", "GIT_TERMINAL_PROMPT=0", "CI=1")
 
 	// T6：超时要杀整棵进程树，不能只杀直接子进程。
@@ -125,6 +136,13 @@ func (t *Bash) Exec(ctx context.Context, raw json.RawMessage) Result {
 
 	out := normalizeOutput(stdout.String())
 	errOut := normalizeOutput(stderr.String())
+	if stdout.wasTruncated() {
+		out += fmt.Sprintf("\n\n[Bash 输出超过 %dKB 已截断。需要完整内容请用 Read 分段读，或缩小命令范围]",
+			bashOutputCap/1024)
+	}
+	if stderr.wasTruncated() {
+		errOut += fmt.Sprintf("\n\n[stderr 超过 %dKB 已截断]", bashStderrCap/1024)
+	}
 	_ = waitErr
 
 	if cctx.Err() == context.DeadlineExceeded {
@@ -225,3 +243,47 @@ func killResidualTree(pid int) {
 	defer cancel()
 	_ = exec.CommandContext(ctx, p, "/T", "/F", "/PID", strconv.Itoa(pid)).Run()
 }
+
+// bashOutputCap / bashStderrCap 是单次命令收集的输出上限。
+//
+// 512KB 与 Read 的上限一致：足够覆盖正常命令输出，
+// 又不会让一次 Bash 调用就吃掉大半上下文预算。
+const (
+	bashOutputCap = 512 * 1024
+	bashStderrCap = 64 * 1024
+)
+
+// cappedBuffer 是带容量上限的 io.Writer。
+//
+// 超过上限后**继续接收写入但丢弃数据**——这一点很重要：
+// 如果直接返回错误或停止读取，子进程写管道时会阻塞，
+// 命令会卡到超时为止，看起来像"命令挂死"。
+type cappedBuffer struct {
+	buf       bytes.Buffer
+	cap       int
+	truncated bool
+}
+
+func newCappedBuffer(limit int) *cappedBuffer {
+	return &cappedBuffer{cap: limit}
+}
+
+func (c *cappedBuffer) Write(p []byte) (int, error) {
+	remain := c.cap - c.buf.Len()
+	if remain <= 0 {
+		c.truncated = true
+		return len(p), nil // 假装写成功，实际丢弃
+	}
+	if len(p) > remain {
+		c.buf.Write(p[:remain])
+		c.truncated = true
+		return len(p), nil
+	}
+	c.buf.Write(p)
+	return len(p), nil
+}
+
+func (c *cappedBuffer) String() string { return c.buf.String() }
+
+// wasTruncated 报告是否发生过截断。
+func (c *cappedBuffer) wasTruncated() bool { return c.truncated }
