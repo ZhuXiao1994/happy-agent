@@ -37,6 +37,12 @@ type Entry struct {
 	// /undo 前用它判断"这次改动之后是否又被外部改过"——
 	// 若当前内容 != AfterHash，说明有人在我们之后动过文件，恢复会覆盖别人。
 	AfterHash string `json:"afterHash,omitempty"`
+	// ReadOnly 记录快照时该文件是否带只读属性。
+	//
+	// 缺陷来源（里程碑 64）：agent 为了让 Edit 能写入，会用 Bash 去掉只读属性。
+	// 但 /undo 只恢复内容、不恢复属性——用户回滚后文件仍是可写的，
+	// 和原来的状态不一致。回滚是数据安全功能，不做半吊子。
+	ReadOnly bool `json:"readOnly,omitempty"`
 }
 
 func (s *Snapshot) dir() string {
@@ -68,6 +74,8 @@ func (s *Snapshot) Save(path string) (*Entry, error) {
 	}
 	h := sha256.Sum256(data)
 	entry.SavedHash = hex.EncodeToString(h[:])
+	// 记录只读属性，供 /undo 时恢复（见 Entry.ReadOnly 的说明）
+	entry.ReadOnly = isReadOnly(info)
 	sum := sha256.Sum256([]byte(abs))
 	base := hex.EncodeToString(sum[:8])
 	// 找一个未被占用的备份名
@@ -105,7 +113,29 @@ func (s *Snapshot) Restore(e *Entry) error {
 	if err != nil {
 		return fmt.Errorf("读取备份失败: %w", err)
 	}
-	return os.WriteFile(e.Path, data, 0o644)
+	// 先清掉只读属性再写：原文件是只读的话，直接 WriteFile 会失败。
+	if e.ReadOnly {
+		_ = os.Chmod(e.Path, 0o644)
+	}
+	if err := os.WriteFile(e.Path, data, 0o644); err != nil {
+		return err
+	}
+	// 内容恢复完再把只读属性还回去，保持回滚前的状态一致。
+	if e.ReadOnly {
+		_ = os.Chmod(e.Path, 0o444)
+	}
+	return nil
+}
+
+// isReadOnly 判断文件是否带只读属性。
+//
+// Unix 上通过权限位判断；Windows 上 Go 的 ModePerm 里 0200（写位）被清掉
+// 就代表 ReadOnly 属性，所以同一个判断两边都适用。
+func isReadOnly(info os.FileInfo) bool {
+	if info == nil {
+		return false
+	}
+	return info.Mode().Perm()&0o200 == 0
 }
 
 // SetAfterHash 记录某个文件在 agent 写入后的内容哈希。
