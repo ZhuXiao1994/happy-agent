@@ -3177,6 +3177,81 @@ _ = store.SetLast(writer.ID())
 
 > 失败被吞掉 → 用户以为正常 → 直到需要某个功能时才发现数据没了
 
+## 里程碑 70 · 10 个任务批量统计 —— 10/10 通过，暴露一次"绕远路"
+
+前 69 轮都是"我猜哪里有问题"。本轮反过来：**跑一批同类任务，看统计结果说话**。
+
+### 结果
+
+| 任务 | 结果 | 耗时 |
+|---|---|---|
+| 创建单文件 | PASS | 10.6s |
+| 创建多文件（3 个） | PASS | 27.8s |
+| **修改已有文件** | PASS | 7.7s |
+| 删除文件 | PASS | 18.6s |
+| 追加内容 | PASS | 19.5s |
+| **重命名** | PASS | 7.9s |
+| 创建嵌套目录结构 | PASS | 30.5s |
+| **修复语法错误** | PASS | **72.6s** |
+| 查找并统计 | PASS | 12.9s |
+| **多步组合** | PASS | 8.4s |
+
+**10/10 通过，平均 21.6 秒。**
+
+每个任务都有客观验证（文件存在性、内容匹配、`ast.parse` 通过），
+不是"看输出像不像对的"。
+
+### 异常：修复语法错误用了 17 次工具调用
+
+其他任务只要 2–10 次，这一个用了 17 次、72.6 秒。查了完整调用序列：
+
+```
+Read      → 读到 broken.py 的语法错误
+Edit      → 1 次就改对了
+Bash      → python -c ...
+Bash      → py -c ...
+Bash      → python3 -c ...
+Bash      → cmd /c "python -c ..."
+Bash      → Start-Process ...
+Bash      → Get-Content broken.py   ← 想确认改了没有
+Bash      → $env:PYTHONIOENCODING=...
+Bash      → （共 12 次尝试）
+```
+
+**修复本身只用 1 步，后面 12 次全在验证。**
+
+### 根因不是 agent 的问题
+
+抓到真实报错：
+
+```
+ResourceUnavailable: Program 'python.exe' failed to run:
+An error occurred trying to start process
+'C:\Users\94438\AppData\Local\Programs\Python\Python311\python.exe'...
+拒绝访问
+```
+
+这是 Windows App Execution Alias 与当前沙箱的交互问题——
+PATH 里的 `python.exe` 存在但启动时被拒绝访问。**真实机器上不会出现。**
+
+agent 的反应是合理的：换了 5 种不同写法尝试绕过。
+
+### 判定：不改代码
+
+| 考虑 | 结论 |
+|---|---|
+| 错误信息是否够用 | 够——含 `ResourceUnavailable`、完整路径、"拒绝访问" |
+| 是否真实环境问题 | 是，沙箱特有 |
+| agent 的应对 | 合理（多方案尝试） |
+| `stallTracker` 是否该介入 | 不该——Edit 确认产生了进展，重试属于正常验证 |
+
+### 这轮的价值
+
+**从"猜"变成"量"。** 10 个任务的统计里，9 个都在 8–30 秒，
+只有 1 个异常突出——这个异常才值得深挖。
+
+如果只看通过率（10/10），会得出"一切正常"的结论，错过那次绕远路。
+
 ## 已知缺口（后续里程碑）
 
 - ~~会话持久化与 `--last`~~（第 4 周已完成）
