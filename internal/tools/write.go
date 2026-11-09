@@ -49,7 +49,7 @@ func (t *Write) Exec(ctx context.Context, raw json.RawMessage) Result {
 		existed = true
 	}
 	if err := os.WriteFile(abs, []byte(a.Content), 0o644); err != nil {
-		return Result{IsError: true, Content: fmt.Sprintf("Error: 写入 %s 失败: %v", a.Path, err)}
+		return Result{IsError: true, Content: describeWriteErr(a.Path, err)}
 	}
 	verb := "新建"
 	if existed {

@@ -69,7 +69,7 @@ func (t *Read) Exec(ctx context.Context, raw json.RawMessage) Result {
 			return Result{IsError: true, Content: fmt.Sprintf(
 				"Error: file not found: %s\n该路径不存在。可用 Glob 按文件名查找，或 Grep 搜索内容。", a.Path)}
 		}
-		return Result{IsError: true, Content: fmt.Sprintf("Error: 无法打开 %s: %v", a.Path, err)}
+		return Result{IsError: true, Content: "无法打开：" + friendlyIOError(a.Path, err)}
 	}
 	defer f.Close()
 
@@ -161,7 +161,7 @@ func readByChunk(abs, displayPath string, offset int) Result {
 	buf := make([]byte, chunkLimit)
 	n, err := f.Read(buf)
 	if err != nil && err != io.EOF {
-		return Result{IsError: true, Content: fmt.Sprintf("Error: 读取 %s 失败: %v", path, err)}
+		return Result{IsError: true, Content: "读取失败：" + friendlyIOError(path, err)}
 	}
 	if n <= 0 {
 		return Result{Content: fmt.Sprintf("(文件 %s 在第 %d 块处已结束)", path, offset)}

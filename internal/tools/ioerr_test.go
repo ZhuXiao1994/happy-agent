@@ -1,0 +1,57 @@
+package tools
+
+import (
+	"context"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+// 只读文件的写入错误应给人话 + 建议，而不是英文 Access is denied。
+func TestIOErr_ReadOnlyFile(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, "ro.txt")
+	os.WriteFile(p, []byte("orig"), 0o444)
+	defer os.Chmod(p, 0o644)
+
+	w := &Write{Root: dir}
+	args, _ := json.Marshal(map[string]any{"path": "ro.txt", "content": "x"})
+	res := w.Exec(context.Background(), args)
+
+	if !res.IsError {
+		t.Skip("当前环境下只读文件可写（可能以管理员运行）")
+	}
+	if !strings.Contains(res.Content, "权限") {
+		t.Errorf("应提到权限，实得: %s", res.Content)
+	}
+	if !strings.Contains(res.Content, "只读") || !strings.Contains(res.Content, "attrib") {
+		t.Errorf("应给出解决建议，实得: %s", res.Content)
+	}
+	t.Logf("只读文件错误: %s", res.Content)
+}
+
+// 读不存在的文件应给出寻找建议。
+func TestIOErr_MissingFile(t *testing.T) {
+	dir := t.TempDir()
+	r := &Read{Root: dir}
+	args, _ := json.Marshal(map[string]any{"path": "nope.txt"})
+	res := r.Exec(context.Background(), args)
+	if !res.IsError {
+		t.Fatal("不存在应报错")
+	}
+	if !strings.Contains(res.Content, "不存在") || !strings.Contains(res.Content, "Glob") {
+		t.Errorf("应提示不存在并建议用 Glob，实得: %s", res.Content)
+	}
+	t.Logf("缺文件错误: %s", res.Content)
+}
+
+// 上级目录不存在时的写入
+func TestIOErr_MissingParentDir(t *testing.T) {
+	dir := t.TempDir()
+	w := &Write{Root: dir}
+	args, _ := json.Marshal(map[string]any{"path": "no/such/dir/a.txt", "content": "x"})
+	res := w.Exec(context.Background(), args)
+	t.Logf("父目录缺失: isErr=%v %s", res.IsError, res.Content)
+}

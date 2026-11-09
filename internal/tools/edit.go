@@ -63,7 +63,7 @@ func (t *Edit) Exec(ctx context.Context, raw json.RawMessage) Result {
 			return Result{IsError: true, Content: fmt.Sprintf(
 				"Error: file not found: %s\n编辑前必须先 Read 该文件；新文件请用 Write。", a.Path)}
 		}
-		return Result{IsError: true, Content: fmt.Sprintf("Error: 读取 %s 失败: %v", a.Path, err)}
+		return Result{IsError: true, Content: "读取失败：" + friendlyIOError(a.Path, err)}
 	}
 	content := string(data)
 
@@ -79,7 +79,7 @@ func (t *Edit) Exec(ctx context.Context, raw json.RawMessage) Result {
 
 	updated := strings.Replace(content, a.OldString, a.NewString, 1)
 	if err := os.WriteFile(abs, []byte(updated), 0o644); err != nil {
-		return Result{IsError: true, Content: fmt.Sprintf("Error: 写入 %s 失败: %v", a.Path, err)}
+		return Result{IsError: true, Content: describeWriteErr(a.Path, err)}
 	}
 
 	return Result{Content: fmt.Sprintf("已修改 %s：\n%s", a.Path, miniDiff(a.OldString, a.NewString))}
