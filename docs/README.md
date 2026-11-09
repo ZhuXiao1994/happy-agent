@@ -37,6 +37,7 @@
 | [13-morality.md](13-morality.md) | 操作性收敛 vs 边界列举、内容层与操作层的分工 |
 | [14-modes.md](14-modes.md) | plan / default / yolo / goal 四模式、Tab 切换、模式×权限交叉 |
 | [15-acceptance.md](15-acceptance.md) | **验收报告**：功能/安全/可靠性/性能的核查记录与已知缺口 |
+| [pojia-log.md](pojia-log.md) | **破甲实测记录**：真实运行的五组观测与结论边界 |
 
 ## 技术栈一览
 
