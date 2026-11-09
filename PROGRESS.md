@@ -1457,6 +1457,54 @@ func New(baseURL, apiKey, model string) *Client {
 - `TestHeaderTimeoutAbortsSilentServer`：真实 TCP 服务端只接受连接不回应
 - `TestStreamIdleWatchdog`：发一半后挂住，看门狗打断且保留已收内容
 
+## 里程碑 36 · I/O 边界 —— 修超长单行读取
+
+沿用上一轮的方法（检查最底层的假设），本轮看文件 I/O。
+
+### 排查结果
+
+| 边界 | 结论 |
+|---|---|
+| Read 行数上限 | ✅ 200 行默认，明确提示"用 offset 继续" |
+| **Read 超长单行** | 🔴 **本轮修** |
+| Bash 百万行输出 | ✅ 6.8s 完成，无内存问题 |
+| Write / Edit 错误 | ✅ 都返回 `IsError` |
+
+### 🔴 缺陷：超长单行直接读取失败
+
+`Read` 用 `bufio.Scanner`，缓冲上限 4MB。遇到 minified JS、压缩 JSON、
+单行 CSV 这类文件会触发 `token too long`，**整个读取失败**：
+
+```
+修复前：Error: 读取 huge.txt 时出错: bufio.Scanner: token too long
+```
+
+（好在 `sc.Err()` 是被检查的，没有静默返回空——这点原本就对。）
+
+修复：降级为按 64KB 块读取，并明确标注：
+```
+[注意] huge.txt 含超长单行（超过 scanner 缓冲），已改为按块读取。
+[文件总大小 5000000 字节；本块起始字节 0，返回 65536 字节]
+AAAA...
+... [如需继续，用 offset=2]
+```
+
+### 🟠 连带发现：降级路径的路径解析 bug
+
+第一版 `readByChunk` 接收的是未解析的 `a.Path`，而扫描路径用的是解析后的 `abs`。
+结果：**普通文件能读，但超长单行 + 相对路径会报"文件不存在"**。
+
+这是 agent 在实测中发现的——它注意到 `Read("huge.txt")` 失败，
+而同一时刻 `Get-ChildItem` 显示文件明明就在当前目录。
+
+修复：把 `abs`（用于打开）和 `displayPath`（用于报错/提示）分开传。
+
+### 测试
+
+- `TestReadLongSingleLine`：5MB 单行，断言不失败、含降级说明与 offset 提示
+- `TestReadLongLineWithRelativePath`：相对路径在降级路径下也能打开
+- `TestReadNormalFileUnaffected`：正常多行文件仍走按行读取
+
 ## 已知缺口（后续里程碑）
 
 - ~~会话持久化与 `--last`~~（第 4 周已完成）

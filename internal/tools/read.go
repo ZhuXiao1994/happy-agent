@@ -5,9 +5,11 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
+	"unicode/utf8"
 )
 
 // Read 读取文件，返回带行号的内容（docs/03 §4.4）。
@@ -97,11 +99,64 @@ func (t *Read) Exec(ctx context.Context, raw json.RawMessage) Result {
 		shown++
 	}
 	if err := sc.Err(); err != nil {
+		// 超长单行（minified JS、压缩 JSON、单行 CSV）会撑爆 scanner 缓冲。
+		// 这不是"文件读不了"，而是"按行读的方式不适用"——降级为按字符截断读取，
+		// 给出前 N 个字符并明确标注，而不是直接报错。
+		if strings.Contains(err.Error(), "token too long") {
+			return readByChunk(abs, a.Path, offset)
+		}
 		return Result{IsError: true, Content: fmt.Sprintf("Error: 读取 %s 时出错: %v", a.Path, err)}
 	}
 	if shown == 0 {
 		return Result{Content: fmt.Sprintf("(文件 %s 从第 %d 行起没有内容)", a.Path, offset)}
 	}
+	return Result{Content: b.String()}
+}
+
+// chunkLimit 是降级读取时单次返回的最大字符数。
+const chunkLimit = 64 * 1024
+
+// readByChunk 处理"单行超长"的文件：按字节窗口读取并标注。
+// offset 在这里解释为"第几个字符块"（1 起）。
+func readByChunk(abs, displayPath string, offset int) Result {
+	path := displayPath
+	f, err := os.Open(abs)
+	if err != nil {
+		return Result{IsError: true, Content: fmt.Sprintf("Error: 打开 %s 失败: %v", path, err)}
+	}
+	defer f.Close()
+
+	// 每个"块"对应 chunkLimit 个字符（按字节近似，会按 UTF-8 边界修正）
+	start := int64(0)
+	if offset > 1 {
+		start = int64(offset-1) * chunkLimit
+	}
+	if _, err := f.Seek(start, io.SeekStart); err != nil {
+		return Result{IsError: true, Content: fmt.Sprintf("Error: 定位 %s 失败: %v", path, err)}
+	}
+	buf := make([]byte, chunkLimit)
+	n, err := f.Read(buf)
+	if err != nil && err != io.EOF {
+		return Result{IsError: true, Content: fmt.Sprintf("Error: 读取 %s 失败: %v", path, err)}
+	}
+	if n <= 0 {
+		return Result{Content: fmt.Sprintf("(文件 %s 在第 %d 块处已结束)", path, offset)}
+	}
+	// 回退到 UTF-8 边界，避免把多字节字符截断
+	data := buf[:n]
+	for len(data) > 0 && !utf8.Valid(data) {
+		data = data[:len(data)-1]
+	}
+
+	info, _ := f.Stat()
+	var b strings.Builder
+	fmt.Fprintf(&b, "[注意] %s 含超长单行（超过 scanner 缓冲），已改为按块读取。\n", path)
+	if info != nil {
+		fmt.Fprintf(&b, "[文件总大小 %d 字节；本块起始字节 %d，返回 %d 字节]\n", info.Size(), start, len(data))
+	}
+	b.Write(data)
+	next := (start + int64(len(data))) / chunkLimit
+	fmt.Fprintf(&b, "\n... [如需继续，用 offset=%d]", next+1)
 	return Result{Content: b.String()}
 }
 
