@@ -26,7 +26,7 @@
 | 5 | 作者日常使用时间 > 其它 agent | ⏳ | **需要使用者自己判断** |
 | 6 | 场景 2、5（跨文件重构 + 修测试到全绿） | ✅ | 真实项目 `go-spew` 跨文件重构实测 |
 | 7 | 长任务（>50 轮）不崩上下文 | ✅ | 40 轮 / 10 轮会话实测；压缩三级策略 |
-| 8 | 接 ≥1 个外部 MCP server | ⚠️ | 代码就绪、11 项测试通过；**本机受代理限制未能端到端验证** |
+| 8 | 接 ≥1 个外部 MCP server | ✅ | 自写 probe server 走完 config→连接→调用全链路（里程碑 97）；未接真实第三方 server |
 | 9 | 破甲可度量（`/pojia stats` 有数据） | ⚠️ | 命令已实现，**AB-1 实验尚未得出可信结论** |
 
 ## 3. 安全属性
@@ -80,12 +80,15 @@
 - 工具已就绪：`tools/ab-sample.ps1`（人工核对）、`ab-focus.ps1`（单任务重复）
 - **结论：不声称破甲有效，也不声称无效**
 
-### 6.2 MCP 端到端未验证
+### 6.2 MCP：已验证，但没接过真实的第三方 server
 
-- 代码路径完整，11 项测试覆盖连接/列工具/调工具/崩溃恢复
-- 本机因 npm 缓存目录不可写（沙箱限制）无法真正拉起外部 server
-- 已修复两个相关问题：`buildEnv` 缺 `APPDATA`、server stderr 被丢弃
-- **需要用真实环境复验一次**
+里程碑 97 用自写的 probe server 走完了完整路径（config → 连接 → 发现工具 → 模型调用 → 权限确认），
+全部通过。MCP 是 JSON-RPC over stdio，**不依赖 npm 或网络**，所以这条链路不构成缺口。
+
+仍未验证的是：与真实的第三方 server（如 `@modelcontextprotocol/server-filesystem`）
+的兼容性——它们的 schema 更复杂、可能用到 notification / resource 等本次没覆盖的消息类型。
+
+已修复的两个相关问题：`buildEnv` 缺 `APPDATA`、server stderr 被丢弃。
 
 ### 6.3 架构限制
 

@@ -4697,6 +4697,75 @@ Go 的 regexp 不支持负向零宽断言，改用 `clarifyRe` + `strongRefusalR
 
 写测试时按字面判据写（而不是按我理解的"应该怎样"），才没把正确实现误判成 bug。
 
+## 里程碑 97 · MCP 端到端 —— 补上了 14 轮前就断言"修好了"的那个洞
+
+验收报告把 MCP 列为"端到端未验证"。本轮证明那个说法**过于保守**：
+MCP 是 JSON-RPC over stdio，**不需要 npm、不需要网络**，
+任何能读写管道的进程都能当 server。
+
+### 用一个自写的 probe server 走完真实路径
+
+```
+config.toml 里 [[mcp.servers]] → happy 启动 → 连接 → 发现工具 → 模型调用
+```
+
+| 环节 | 结果 |
+|---|---|
+| `--verbose` 启动日志 | `[mcp] probe 已连接，注册 1 个工具` ✅ |
+| 模型调用 `probe__ping` | `✓ probe__ping 完成`，返回 `pong` ✅ |
+| 工具命名 | `probe__ping`（server__tool）✅ |
+
+### 🔴 但发现：里程碑 83 的修复根本没生效
+
+在 default 模式下跑同一个任务，MCP 工具**没有被要求确认**，直接执行了。
+
+查 `hook.Before` 的执行流：
+
+```go
+path, err := extractPath(args)
+if err != nil {
+    return nil          // ← MCP 工具不带 path，在这里就返回了
+}
+...
+return h.Gate.CheckForeignTool(...)   // ← 永远走不到
+```
+
+里程碑 83 我把 `CheckForeignTool` 加在了**函数末尾**，
+而 `extractPath` 的提前返回把它整个短路掉了。
+
+**当时的测试用的是 `mcp__fs__write_file`——参数里恰好有 `path`**，
+所以能顺利走到 `CheckForeignTool`，测试通过。
+换成真实场景里的无参数工具（`ping`），漏洞立刻暴露。
+
+### 修复：判断提前到 extractPath 之前
+
+```go
+if isForeignTool(name) {           // 内置 6 个工具之外一律算外部工具
+    return h.Gate.CheckForeignTool(ctx, name, name, preview)
+}
+path, err := extractPath(args)     // 之后才处理内置工具
+```
+
+补了两个测试覆盖之前漏掉的形态：
+- `TestMCPToolWithoutPathStillRequiresApproval`：参数为 `{}`、空、无 `path` 的几种情况全部要确认
+- `TestBuiltinToolsNotTreatedAsForeign`：内置 6 个工具不能被误判成外部工具
+
+端到端复验：`[拒绝] probe__ping（非交互模式，默认拒绝）`。
+
+### 顺带修正一处措辞
+
+`DenyApprover` 原来固定打印「默认拒绝**写入**」，对 `ping` 这种既不读也不写文件的工具是误导；
+而且 MCP 工具的 `Target` 就等于工具名，会打印成 `probe__ping probe__ping`。
+改成按目标是否重复来决定格式，并把"写入"改成中性的"拒绝"。
+
+### 一句反思
+
+里程碑 83 我在 PROGRESS 里写了"已修复"，
+但**修复的位置错了，测试又恰好绕过了错误路径**。
+
+这是"测试写得太巧"的典型：用例选得刚好能通过，反而掩盖了真实缺陷。
+端到端跑一次真实场景，比十个精心构造的单元测试更能发现问题。
+
 ## 已知缺口（后续里程碑）
 
 - ~~会话持久化与 `--last`~~（第 4 周已完成）

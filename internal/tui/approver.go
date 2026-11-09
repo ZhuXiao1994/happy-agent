@@ -73,6 +73,17 @@ type DenyApprover struct{}
 
 // Approve 总是拒绝。
 func (DenyApprover) Approve(ctx context.Context, req perm.ApprovalRequest) perm.Choice {
-	fmt.Printf("\n[拒绝] %s %s（非交互模式，默认拒绝写入）\n", req.Tool, req.Target)
+	// 措辞要准：不是所有需要确认的工具都"写入"——
+	// MCP 工具（如 ping）既不读也不写文件，说"默认拒绝写入"会误导。
+	// Target 与 Tool 相同时不重复打印（MCP 工具的 target 就是工具名）。
+	what := req.Target
+	if what == req.Tool || what == "" {
+		what = ""
+	}
+	if what != "" {
+		fmt.Printf("\n[拒绝] %s %s（非交互模式，默认拒绝）\n", req.Tool, what)
+	} else {
+		fmt.Printf("\n[拒绝] %s（非交互模式，默认拒绝）\n", req.Tool)
+	}
 	return perm.ChoiceNo
 }

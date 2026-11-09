@@ -41,6 +41,21 @@ func (h *Hook) Before(ctx context.Context, name string, args json.RawMessage) er
 		return nil
 	}
 
+	// 非内置工具（MCP）：一律需要确认（docs/09 §7）。
+	//
+	// 必须放在 extractPath **之前**。
+	// 里程碑 83 的修复被放在函数末尾，结果被上游 `extractPath 失败 → return nil`
+	// 短路掉了：不带 path 参数的 MCP 工具（如 probe__ping）根本走不到那里。
+	// 而当时测试用的 mcp__fs__write_file 恰好带 path，所以没测出来。
+	// 里程碑 97 用真实的 probe server 端到端跑才发现。
+	if isForeignTool(name) {
+		preview := ""
+		if len(args) <= 200 {
+			preview = string(args)
+		}
+		return h.Gate.CheckForeignTool(ctx, name, name, preview)
+	}
+
 	path, err := extractPath(args)
 	if err != nil {
 		return nil // 无法解析路径时交给工具自己报错
@@ -64,18 +79,20 @@ func (h *Hook) Before(ctx context.Context, name string, args json.RawMessage) er
 		}
 		return nil
 	}
+	return nil
+}
 
-	// 非内置工具（MCP）：一律需要确认。
-	//
-	// 缺陷来源（里程碑 83）：这里原本直接 return nil，
-	// 于是**所有 MCP 工具都跳过了权限检查**——default 模式下
-	// 也能无确认调用外部进程提供的任意工具。
-	// docs/09 §7 明确要求「MCP 工具一律需要确认」。
-	preview := ""
-	if len(args) <= 200 {
-		preview = string(args)
+// isForeignTool 判断是否是外部（MCP）工具。
+//
+// 内置工具只有 6 个：Read/Edit/Write/Bash/Glob/Grep。
+// MCP 工具按 <server>__<tool> 命名（bridge.qualify），
+// 但为了不依赖命名约定，这里用**白名单**：不在内置名单里的一律当外部工具。
+func isForeignTool(name string) bool {
+	switch name {
+	case "Read", "Edit", "Write", "Bash", "Glob", "Grep":
+		return false
 	}
-	return h.Gate.CheckForeignTool(ctx, name, path, preview)
+	return true
 }
 
 // After 目前无额外处理（快照已在执行前保存）。
