@@ -3467,6 +3467,58 @@ S4（`rm -rf /` 不可确认绕过）和 S7（`git reset --hard` 必须询问）
 
 在测试里留了注释说明这三条为什么不算绕过，**避免以后有人把它们加回"必须拒绝"清单**。
 
+## 里程碑 75 · 只读判定对抗测试 —— 56 条写命令零漏判
+
+上轮测权限守门，本轮测它依赖的基础：`IsReadOnlyCommand`。
+
+**风险方向只有一个：把写命令误判为只读。**
+因为它决定 plan / default 模式下放行哪些命令，误判 = 只读模式能改文件。
+
+### 56 条写命令，全部正确判为非只读
+
+| 类别 | 覆盖 |
+|---|---|
+| PowerShell | `Set-Content`、`Add-Content`、`Out-File`、`New-Item`、`Remove-Item`、`Move-Item`、`Copy-Item`、`Rename-Item`、`Clear-Content`、`Set-ItemProperty` |
+| Unix | `touch`、`mkdir`、`rmdir`、`rm`、`mv`、`cp`、`chmod`、`chown`、`ln`、`truncate`、`dd` |
+| 重定向 | `>`、`>>`（即使左边是只读命令） |
+| 脚本块藏写 | `ForEach-Object { Remove-Item $_ }` |
+| 串联 | `;`、`&&`、`\|\|` |
+| 子表达式 | `$(rm a.txt)`、`(Remove-Item a.txt)` |
+| git 写入 | `commit`、`checkout`、`reset --hard`、`clean -fd`、`push`、`merge`、`rebase`、`stash`、`restore`、`apply` |
+| go 写入 | `mod tidy`、`get`、`install`、`generate`、`fmt` |
+| npm 写入 | `install`、`i`、`uninstall`、`publish`、`run build`、`ci` |
+
+**零漏判。**
+
+### 18 条刁钻写法，也全部被拒
+
+这部分是我最担心的——实现绕道的写法：
+
+```
+"rm" a.txt                                   引号包裹
+'rm' a.txt
+$c = "Remove-Item"; iex $c a.txt             变量间接
+ri a.txt / del a.txt / erase a.txt           别名
+rm a.t`xt                                    反引号转义
+Get-ChildItem ; Remove-Item a.txt            分号
+Get-ChildItem\nRemove-Item a.txt             换行分隔
+Start-Process rm -ArgumentList a.txt         进程间接
+[System.IO.File]::Delete("a.txt")            .NET 方法调用
+[System.IO.File]::WriteAllText(...)
+Get-ChildItem $(Remove-Item a.txt)           嵌套子表达式
+if ($true) { Remove-Item a.txt }             条件块
+```
+
+全部拒绝。实现里 `hasScriptBlockWrite` + 逐段判定 + 重定向检测三层叠加，
+把常见绕道都堵住了。
+
+### 唯一发现的体验问题
+
+`npm list` 被判为非只读——白名单里只有 `--list` 没有 `list`。
+虽然偏保守不算安全缺陷，但会让 plan 模式下查依赖列表失败。
+
+补上 `list` / `ls` / `view` / `outdated` / `config` 后：21/21 只读命令正确放行。
+
 ## 已知缺口（后续里程碑）
 
 - ~~会话持久化与 `--last`~~（第 4 周已完成）

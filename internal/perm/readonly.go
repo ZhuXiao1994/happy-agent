@@ -318,7 +318,9 @@ func isReadOnlySubcommand(sub string) bool {
 	case "go":
 		return hasAnySub(fields[1:], "env", "list", "doc", "version", "vet")
 	case "npm", "node", "python", "py", "gofmt", "goimports":
-		return hasAnySub(fields[1:], "env", "version", "-v", "--version", "-l", "--list", "--help")
+		// list / ls / view 都是查询，不改状态
+		return hasAnySub(fields[1:], "env", "version", "-v", "--version",
+			"-l", "--list", "--help", "list", "ls", "view", "outdated", "config")
 	}
 	return false
 }
