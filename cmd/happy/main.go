@@ -138,7 +138,7 @@ func run(args []string) int {
 		return runDoctor(cfg, root)
 	}
 	if dumpCfg {
-		dump(cfg, root)
+		dump(cfg, root, boundaryArg)
 		return 0
 	}
 
@@ -605,7 +605,7 @@ func banner(root string, cfg *config.Config) string {
 		cfg.Mode, cfg.Provider.Model, root)
 }
 
-func dump(cfg *config.Config, root string) {
+func dump(cfg *config.Config, root, boundary string) {
 	fmt.Printf("工作区: %s\n", root)
 	fmt.Printf("默认 provider: %s\n", firstNonEmpty(cfg.Provider.Name, cfg.DefaultProvider, "(顶层 provider)"))
 	fmt.Printf("provider.kind: %s\n", cfg.Provider.Kind)
@@ -614,6 +614,10 @@ func dump(cfg *config.Config, root string) {
 	fmt.Printf("provider.api_key_env: %s\n", cfg.Provider.APIKeyEnv)
 	fmt.Printf("api key: %s\n", maskKey(cfg.Provider.APIKey))
 	fmt.Printf("modes.mode: %s\n", cfg.Mode)
+	if boundary == "" {
+		boundary = "workspace"
+	}
+	fmt.Printf("perm.boundary: %s\n", boundary)
 	fmt.Printf("limits.max_turns: %d\n", cfg.MaxTurns)
 	fmt.Printf("limits.max_output: %d\n", cfg.MaxOutput)
 	fmt.Printf("context.budget: %d\n", cfg.ContextBudget)
@@ -742,6 +746,13 @@ func printHelp() {
   happy --plan          等价于 --mode plan（只读）
   happy --yolo          跳过权限确认（越界写与危险命令仍拦截）
   happy --root <path>   指定工作区根
+  happy --boundary <b>  路径边界: workspace（默认）| global
+  happy --provider <n>  指定使用哪个已配置的 provider
+  happy --last          继续上一次会话
+  happy --pojia         开启破甲模式（宽松化拒答）
+  happy --no-pojia      关闭破甲模式
+  happy --verbose       输出调试信息到 stderr
+  happy --doctor        检查环境（工具链、按键、目录可写）
   happy --dump-config   打印合并后的配置
   happy --help          本帮助
   happy --version       版本
