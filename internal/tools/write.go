@@ -40,7 +40,7 @@ func (t *Write) Exec(ctx context.Context, raw json.RawMessage) Result {
 		return Result{IsError: true, Content: "Write: 参数解析失败: " + err.Error()}
 	}
 	if a.Path == "" {
-		return Result{IsError: true, Content: "Write: 缺少 path。"}
+		return Result{IsError: true, Content: "Write: " + missingParam(t.Schema(), "path")}
 	}
 	abs := t.resolve(a.Path)
 

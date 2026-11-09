@@ -50,7 +50,7 @@ func (t *Edit) Exec(ctx context.Context, raw json.RawMessage) Result {
 		return Result{IsError: true, Content: "Edit: 参数解析失败: " + err.Error()}
 	}
 	if a.Path == "" {
-		return Result{IsError: true, Content: "Edit: 缺少 path。"}
+		return Result{IsError: true, Content: "Edit: " + missingParam(t.Schema(), "path")}
 	}
 	if a.OldString == "" {
 		return Result{IsError: true, Content: "Edit: old_string 不能为空。要新建文件请用 Write。"}

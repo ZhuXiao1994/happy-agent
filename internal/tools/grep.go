@@ -49,7 +49,7 @@ func (t *Grep) Exec(ctx context.Context, raw json.RawMessage) Result {
 		return Result{IsError: true, Content: "Grep: 参数解析失败: " + err.Error()}
 	}
 	if a.Pattern == "" {
-		return Result{IsError: true, Content: "Grep: 缺少 pattern 参数。"}
+		return Result{IsError: true, Content: "Grep: " + missingParam(t.Schema(), "pattern")}
 	}
 	if _, err := regexp.Compile(a.Pattern); err != nil {
 		return Result{IsError: true, Content: fmt.Sprintf(

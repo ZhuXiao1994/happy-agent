@@ -48,7 +48,7 @@ func (t *Read) Exec(ctx context.Context, raw json.RawMessage) Result {
 		return Result{IsError: true, Content: "Read: 参数解析失败: " + err.Error()}
 	}
 	if a.Path == "" {
-		return Result{IsError: true, Content: "Read: 缺少 path 参数。"}
+		return Result{IsError: true, Content: "Read: " + missingParam(t.Schema(), "path")}
 	}
 	limit := a.Limit
 	if limit <= 0 {

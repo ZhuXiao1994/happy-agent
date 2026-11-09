@@ -52,7 +52,7 @@ func (t *Bash) Exec(ctx context.Context, raw json.RawMessage) Result {
 		return Result{IsError: true, Content: "Bash: 参数解析失败: " + err.Error()}
 	}
 	if strings.TrimSpace(a.Command) == "" {
-		return Result{IsError: true, Content: "Bash: 缺少 command。"}
+		return Result{IsError: true, Content: "Bash: " + missingParam(t.Schema(), "command")}
 	}
 
 	timeout := t.Timeout

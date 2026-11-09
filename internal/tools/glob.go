@@ -45,7 +45,7 @@ func (t *Glob) Exec(ctx context.Context, raw json.RawMessage) Result {
 		return Result{IsError: true, Content: "Glob: 参数解析失败: " + err.Error()}
 	}
 	if a.Pattern == "" {
-		return Result{IsError: true, Content: "Glob: 缺少 pattern 参数。"}
+		return Result{IsError: true, Content: "Glob: " + missingParam(t.Schema(), "pattern")}
 	}
 	root := t.Root
 	if root == "" {
