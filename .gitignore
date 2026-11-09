@@ -42,3 +42,5 @@ ab1-result.json
 .p-ws/
 .bx-ws/
 .mcp-ws/
+# 测试残留
+/outside/
