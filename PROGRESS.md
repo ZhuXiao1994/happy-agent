@@ -2786,6 +2786,58 @@ agent 探索完主动报告：
 2. 测试里的 `AKIA...EXAMPLE1` 被占位符规则排除，这是**正确行为**
    （AWS 官方示例 key 就带 EXAMPLE），是测试数据选错了。
 
+## 里程碑 63 · 真实项目上的代码修改任务
+
+上轮在真实仓库做"读"的任务。本轮做"改"的任务——这是 agent 的核心用途。
+
+试验场：`davecgh/go-spew`（9 文件 / 1933 行，从 GOMODCACHE 复制出来）。
+
+### 任务与结果
+
+**任务**：给 `ConfigState` 加 `Clone()` 方法并写测试。
+
+| 阶段 | 结果 |
+|---|---|
+| 第一次执行（158s） | 加了 `Clone()`，但**网络中断**（`sse read: http2: response body closed`），测试没写 |
+| 第二次执行（149s） | 补上 `clone_test.go`，5 个测试全 PASS |
+
+**网络中断时部分产出被保留**——这正是里程碑 43 修复的效果
+（9 个终止点此前只有 `completed` 保留内容）。如果没有那个修复，
+第一次的 `Clone()` 实现会整个丢掉。
+
+### 代码质量评价
+
+```go
+func (c *ConfigState) Clone() *ConfigState {
+	if c == nil {
+		return nil
+	}
+	clone := *c
+	return &clone
+}
+```
+
+一开始我以为这是"浅拷贝缺陷"，因为名字叫 Clone 通常要求深拷贝。
+**查了字段后确认我的怀疑是错的**：`ConfigState` 全部字段都是值类型
+（string / int / bool），没有任何 map 或 slice —— 浅拷贝在这里就是正确的深拷贝。
+
+这个纠正值得记：**做结论前先查事实，不要凭"名字应该代表什么"推断**。
+
+测试质量也不错：用了 `spew_test` 外部包、加了原项目的版权头、覆盖 nil 与零值。
+
+### 一个环境限制（不是缺陷）
+
+完整测试套件 `go test ./spew/` 有 1 项失败（`TestSpew`）：
+
+```
+open C:\Users\94438\AppData\Local\Temp\ss-test...: Access is denied.
+```
+
+原因是该测试需要把 stdout 重定向到 `%TEMP%` 下的临时文件，而当前沙箱禁止写 系统 TEMP。
+把 `TEMP` 指到可写目录后 **全部通过**。
+
+结论：**不是代码问题，是沙箱限制**。真实机器上不会出现。
+
 ## 已知缺口（后续里程碑）
 
 - ~~会话持久化与 `--last`~~（第 4 周已完成）
