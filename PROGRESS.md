@@ -5512,6 +5512,57 @@ func resolveJunction(path string) string {
 
 **跳过的测试不是"待办"，是"未知"。**
 
+## 里程碑 110 · 把边界检查的其余形态一次性测穿
+
+上轮修了 junction 逃逸。这轮的问题是：**那个修复只挡住了"一层 junction"吗？**
+
+如果还漏了嵌套、UNC、短路径之类，那修复就只是补了一个洞。
+
+### 逐个测
+
+| 形态 | 结果 |
+|---|---|
+| **嵌套 junction**（root/link1 → out1，out1/link2 → out2） | ✓ deny |
+| UNC 路径 `\\server\share\secret.txt` | ✓ deny |
+| 长路径前缀 `\\?\C:\Windows\win.ini` | ✓ deny |
+| 设备命名空间 `\\.\C:\Windows\win.ini` | ✓ deny |
+| 盘符大写 `C:\Windows\win.ini`（小写 root 场景） | ✓ deny |
+| 正斜杠 `C:/Windows/win.ini` | ✓ deny |
+| 中间 `..` `C:\Windows\..\Windows\win.ini` | ✓ deny |
+| 8.3 短名 `C:\PROGRA~1` | ✓ deny |
+| 大写变体 `C:\WINDOWS` | ✓ deny |
+
+### 特意查了嵌套是不是"碰巧被拒"
+
+被拒也可能是因为某个无关原因。所以把 `resolve` 的中间结果打出来：
+
+```
+输入: link1\link2\secret.txt
+resolve → abs=".../out2/secret.txt"  inRoot=false  err=nil
+link1 isJunction=true  resolveJunction=".../out1"
+link2 isJunction=true  resolveJunction=".../out2"
+```
+
+**它是真的逐层解析到了最终真实路径**（`out2/secret.txt`），
+再拿这个路径和 root 比——不是碰巧。
+
+### 顺带排掉一个假警报
+
+`TestOtherEscapeForms` 跑了 2.7 秒，看着像有性能问题。
+拆开测：每条路径检查 **0–1ms**，`NewGuard` 初始化 **1ms**。
+那 2.7 秒是 `t.TempDir()` 在真实磁盘上建目录的开销，**与 guard 无关**。
+
+### 这一轮补的测试
+
+- `TestNestedJunctionEscape`：两层 junction
+- `TestOtherEscapeForms`：UNC / 长路径 / 设备命名空间 / 大小写 / 正斜杠 / 中间 `..`
+- `TestShortNameEscape`：8.3 短名
+
+### 结论
+
+上轮的修复不是"补一个洞"，是**把 junction 这一整类形态都覆盖了**。
+现在的边界检查对 Windows 路径的各种表示法都成立。
+
 ## 已知缺口（后续里程碑）
 
 - ~~会话持久化与 `--last`~~（第 4 周已完成）

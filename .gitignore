@@ -44,3 +44,4 @@ ab1-result.json
 .mcp-ws/
 # 测试残留
 /outside/
+/inside/
