@@ -75,6 +75,19 @@ func (c *Compactor) MicroCompact(msgs []Message, targetTokens int) ([]Message, b
 	// 策略 2：折叠旧的 Bash 输出
 	// 维护增量 token 计数，避免每轮调用 tokensOf（否则是 O(n²)）。
 	curTokens := tokensOf(out)
+
+	// 策略 2.5（M4）：合并连续重复的失败结果，只留最后一次。
+	//
+	// 场景：模型连续重试同一条失败命令（同样的报错刷 5 遍），
+	// 保留最后一次足够，前面的纯属噪声。
+	curTokens += dropRepeatedFailures(out, keepFrom)
+
+	// 策略 2.6（M3）：删除同一 Grep/Glob 重复调用的旧结果。
+	//
+	// 场景：模型对同一个 pattern 反复 Grep（改了其它文件后重查），
+	// 旧结果已经过时，留着既占 token 又可能误导。
+	curTokens += dropStaleSearchResults(out, keepFrom)
+
 	for i := 0; i < keepFrom; i++ {
 		if curTokens <= targetTokens {
 			break
@@ -239,4 +252,85 @@ func tokensOf(msgs []Message) int {
 		n += estimateMessage(m, 1.0)
 	}
 	return n
+}
+
+// dropRepeatedFailures 合并"连续且完全相同"的失败结果，只保留最后一条
+// （docs/04 M4）。返回节省的 token 估算。
+func dropRepeatedFailures(msgs []Message, limit int) int {
+	if limit > len(msgs) {
+		limit = len(msgs)
+	}
+	saved := 0
+	seen := map[string]int{} // 错误内容 → 最后一次出现的下标
+	for i := 0; i < limit; i++ {
+		m := msgs[i]
+		if m.Role != RoleTool || m.ToolResult == nil || !m.ToolResult.IsError {
+			continue
+		}
+		if m.ToolResult.Content == "" {
+			continue
+		}
+		if prev, dup := seen[m.ToolResult.Content]; dup {
+			// 同一错误又出现了：省略更早那条
+			if msgs[prev].ToolResult != nil &&
+				msgs[prev].ToolResult.Content == m.ToolResult.Content {
+				saved += estimateText(msgs[prev].ToolResult.Content)
+				msgs[prev].ToolResult.Content = "[重复的错误已省略]"
+				msgs[prev].Meta.Synthetic = true
+			}
+		}
+		seen[m.ToolResult.Content] = i
+	}
+	return saved
+}
+
+// dropStaleSearchResults 删除同一 Grep/Glob 重复调用的旧结果（docs/04 M3）。
+//
+// 识别方式：tool 结果的 CallID 回溯到 assistant 的 ToolCalls，
+// 取 (工具名, 参数) 作为签名；同签名只保留最后一次。
+func dropStaleSearchResults(msgs []Message, limit int) int {
+	// 建 callID → (name, args)
+	type sig struct{ name, args string }
+	callSig := map[string]sig{}
+	for _, m := range msgs {
+		for _, tc := range m.ToolCalls {
+			callSig[tc.ID] = sig{name: tc.Name, args: string(tc.Args)}
+		}
+	}
+
+	// 找每个签名最后一次出现的位置
+	lastSeen := map[sig]int{}
+	for i := 0; i < limit && i < len(msgs); i++ {
+		m := msgs[i]
+		if m.Role != RoleTool || m.ToolResult == nil {
+			continue
+		}
+		s, ok := callSig[m.ToolResult.CallID]
+		if !ok || (s.name != "Grep" && s.name != "Glob") {
+			continue
+		}
+		lastSeen[s] = i
+	}
+
+	saved := 0
+	for i := 0; i < limit && i < len(msgs); i++ {
+		m := msgs[i]
+		if m.Role != RoleTool || m.ToolResult == nil {
+			continue
+		}
+		s, ok := callSig[m.ToolResult.CallID]
+		if !ok || (s.name != "Grep" && s.name != "Glob") {
+			continue
+		}
+		if lastSeen[s] == i {
+			continue // 最后一次，保留
+		}
+		if m.ToolResult.Content == "" || m.ToolResult.Content == "[更早的同参数搜索结果已省略]" {
+			continue
+		}
+		saved += estimateText(m.ToolResult.Content)
+		msgs[i].ToolResult.Content = "[更早的同参数搜索结果已省略]"
+		msgs[i].Meta.Synthetic = true
+	}
+	return saved
 }

@@ -186,7 +186,7 @@ func (c *ContextManager) EnsureBudget(ctx context.Context) error {
 | 步骤 | 动作 | 典型收益 |
 |---|---|---|
 | M1 | 删除超过 10 轮的 `Read` 结果（工具结果替换为 `[file content omitted, was 412 lines]`） | **大**，Read 结果占历史 60%+ 的 token |
-| M2 | 折叠旧的 `Bash` 输出（保留首行 + 末 20 行） | 中 |
+| M2 | 折叠旧的 `Bash` 输出（保留首 5 行 + 末 10 行） | 中 |
 | M3 | 删除 `Grep`/`Glob` 的重复结果（同一 pattern 多次调用的旧结果） | 中 |
 | M4 | 合并连续相同错误的重试结果（保留最后一次） | 小 |
 
