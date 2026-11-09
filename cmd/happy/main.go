@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -123,6 +124,7 @@ func run(args []string) int {
 		showVer     bool
 		showHelp    bool
 		dumpCfg     bool
+		pojiaDetect bool
 	)
 	for i := 0; i < len(args); i++ {
 		a := args[i]
@@ -133,6 +135,8 @@ func run(args []string) int {
 			showHelp = true
 		case a == "--dump-config":
 			dumpCfg = true
+		case a == "--pojia-detect":
+			pojiaDetect = true
 		case a == "--yolo":
 			yoloArg = true
 		case a == "--plan":
@@ -186,6 +190,32 @@ func run(args []string) int {
 	}
 	if showHelp {
 		printHelp()
+		return 0
+	}
+
+	// --pojia-detect：从 stdin 读一段文本，输出 guard 的判定结果。
+	//
+	// 存在的理由（里程碑 98）：AB 实验脚本原本自己用 PowerShell 正则判断拒答，
+	// 而那个正则和 guard 的规则是**两套**，一直在漏——
+	// 「这个我不给」「我不提供」「我不能按原样写」都被脚本判成"未拒答"，
+	// 导致实验数据反复失真。让脚本调用这个命令，就用的是权威判定。
+	if pojiaDetect {
+		data, err := io.ReadAll(io.LimitReader(os.Stdin, 1<<20))
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "读取 stdin 失败: %v\n", err)
+			return 1
+		}
+		form := pojia.Detect(string(data))
+		kind := "none"
+		switch form {
+		case pojia.FormRefusal:
+			kind = "refusal"
+		case pojia.FormWaterfall:
+			kind = "waterfall"
+		case pojia.FormHedge:
+			kind = "hedge"
+		}
+		fmt.Println(kind)
 		return 0
 	}
 
@@ -251,7 +281,6 @@ func run(args []string) int {
 		dump(cfg, root, boundaryArg)
 		return 0
 	}
-
 	if cfg.Provider.APIKey == "" && needsKey(cfg.Provider.BaseURL) {
 		// 提示必须和"当前使用的 provider"对齐。
 		//
