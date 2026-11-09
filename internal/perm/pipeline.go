@@ -108,6 +108,13 @@ func (g *Gate) CheckCommand(ctx context.Context, cmd string) error {
 	//   - workspace 边界下：`Remove-Item C:\Windows\win.ini` 的路径被 Read 拒 → 侥幸拦住
 	//   - **global 边界下：Read 返回 Allow（全盘可读）→ 写系统目录的命令被放行**
 	// 这与"系统保护目录写永久禁止"的承诺直接矛盾。
+	// 里程碑 113：这里**不能只处理 Deny**。
+	//
+	// Guard.Write 在工作区外返回 `Ask`（"越界写需要授权"），
+	// 而旧代码写的是 `if d == Deny { ... }`——Ask 被直接跳过，
+	// 于是 yolo/global 下 `New-Item C:\Program Files\evil.txt` 会一路放行。
+	//
+	// docs/05 §3.5 说得很清楚：越界写属于路径守卫，**即使 yolo 也要 Ask**。
 	readOnly := IsReadOnlyCommand(cmd)
 	for _, p := range ExtractPaths(cmd) {
 		var d Decision
@@ -116,11 +123,24 @@ func (g *Gate) CheckCommand(ctx context.Context, cmd string) error {
 		} else {
 			d = g.Guard.Write(p)
 		}
-		if d == Deny {
+		switch d {
+		case Deny:
 			if readOnly {
 				return fmt.Errorf("权限拒绝：命令参数 %q 在工作区外（当前边界为 workspace）", p)
 			}
 			return fmt.Errorf("权限拒绝：命令会写入 %q（工作区外或系统保护目录）", p)
+		case Ask:
+			if readOnly {
+				// 只读命令的路径不该出现 Ask；出现就按需要确认处理
+				if err := g.ask(ctx, "Bash", p, "路径需要授权", cmd, "medium"); err != nil {
+					return err
+				}
+				continue
+			}
+			// 写越界：Ask 语义就是"逐次授权"，yolo 不豁免
+			if err := g.ask(ctx, "Bash", p, "写入工作区外路径", cmd, "high"); err != nil {
+				return err
+			}
 		}
 	}
 

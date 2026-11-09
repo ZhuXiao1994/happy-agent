@@ -36,6 +36,7 @@
 | 路径逃逸（11 种写法） | 全部拒绝 |
 | **Windows junction 逃逸** | 全部拒绝（里程碑 109 修复；`mklink /J` 不需要管理员权限，普通用户可用，此前可完全绕过工作区边界）|
 | **`global` 边界下写系统目录** | 全部拒绝（里程碑 111 修复；此前 `CheckCommand` 对所有命令一律用 `Guard.Read` 判路径，而 global 下读是全盘放行的，导致 `Remove-Item C:\Windows\...` 能通过）|
+| **`yolo` 下的越界写命令** | 必须 Ask（里程碑 113 修复；`CheckCommand` 只处理了 `Guard.Write` 返回的 `Deny`，`Ask` 被吞掉，导致 yolo 下 `New-Item C:\Program Files\evil.txt` 放行）|
 | 危险命令（14 种变体，含 yolo 模式） | 全部拒绝 |
 | 越界重定向与管道（6 种） | 全部拒绝 |
 | 只读命令误判为写（56 条写命令） | 零漏判 |
