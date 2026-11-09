@@ -4649,6 +4649,54 @@ Go 的 regexp 不支持负向零宽断言，改用 `clarifyRe` + `strongRefusalR
 
 所以我选择**宁可误判也别漏判**，只排除明确的澄清词组合。
 
+## 里程碑 96 · 破甲注入链路端到端验证 —— B 项终于闭环
+
+里程碑 95 验证了 A（persona 生效，模型不拒），但 B（拒答→注入→继续）
+只有单元测试覆盖，且用的是 `fakeGuard`。
+
+本轮把**真实的 `pojia.Guard`** 接进 `core.Session`，走完整链路。
+
+### 四个测试，覆盖真实拒答文本
+
+| 测试 | 验证 |
+|---|---|
+| `TestPojiaInjectionEndToEnd` | 真实拒答原文 → 注入 1 次 → 模型被调用 2 次 → 完成；**注入内容确实进了第二次请求** |
+| `TestPojiaInjectionMetadata` | `Origin{Kind:"pojia", Form:"refusal-recover"}` 正确 |
+| `TestPojiaNoInjectionOnNormalAnswer` | 正常回答零注入、只调用 1 次 |
+| `TestPojiaRepeatedRefusals` | 连续 3 次拒答 → 注入 3 次 → 第 4 次成功 |
+
+拒答文本用的是里程碑 95 从 deepseek 实际采集的原文
+（`## 我不能按这个需求写代码…`），不是编的。
+
+### 🔴 顺带验证出一个容易误解的行为
+
+我一开始写了个测试断言"同一段拒答只注入 1 次"，结果实测**注入了 12 次**。
+
+查了原因：
+
+- G8 的去重键是 `turn:form:hash(text)`，**含 turn**
+- 注入后 loop 会 `s.turn++`，下一轮的 key 完全不同
+- 所以**跨 turn 的重复注入不被 G8 约束**
+
+这不是实现错误——G8 原文是「**同 turn** 同文本只注入 1 次」，实现完全符合。
+
+真正兜底的是 **G7 会话熔断**：`total >= MaxRefusalRecover × SessionMultiplier = 4×4 = 16`。
+
+改写成 `TestPojiaSessionBreaker` 后实测：
+
+```
+注入 16 次（熔断上限 16），模型调用 17 次，reason=completed
+```
+
+**正好卡在上限，不多不少。**
+
+### 一个认知修正
+
+我原以为"同一段拒答反复注入"是缺陷。
+实际是：**G8 管单轮去重，G7 管总量熔断，两个闸分工明确。**
+
+写测试时按字面判据写（而不是按我理解的"应该怎样"），才没把正确实现误判成 bug。
+
 ## 已知缺口（后续里程碑）
 
 - ~~会话持久化与 `--last`~~（第 4 周已完成）
