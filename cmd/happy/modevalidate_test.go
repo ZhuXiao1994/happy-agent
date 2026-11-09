@@ -1,6 +1,10 @@
 package main
 
-import "testing"
+import (
+	"testing"
+
+	"happy-agent/internal/perm"
+)
 
 // 未知模式名必须被拒绝。
 //
@@ -20,6 +24,28 @@ func TestValidateMode(t *testing.T) {
 	for _, m := range invalid {
 		if err := validateMode(m); err == nil {
 			t.Errorf("%q 应被拒绝（大小写与空格都不放宽）", m)
+		}
+	}
+}
+
+// 边界值必须校验。
+//
+// 缺陷（里程碑 101）：Guard 只判断 `Boundary == BoundaryWorkspace`，
+// 其余一律当 global。于是 `--boundary bogus` 会**静默放宽权限**——
+// 拼错一个字母就从"只能动工作区"变成"全盘可读、越界写转 Ask"。
+// 与 --mode 的严格校验不对称（mode 拼错报错，boundary 拼错放开）。
+func TestBoundaryValidation(t *testing.T) {
+	valid := []string{string(perm.BoundaryWorkspace), string(perm.BoundaryGlobal)}
+	for _, b := range valid {
+		if !validBoundary(b) {
+			t.Errorf("%q 应被接受", b)
+		}
+	}
+	// 这些都必须拒绝——尤其是近似拼写，它们最容易被写成"等价于 global"
+	invalid := []string{"bogus", "", "Workspace", "WORKSPACE", " globl", "workspace ", "all", "*"}
+	for _, b := range invalid {
+		if validBoundary(b) {
+			t.Errorf("%q 应被拒绝（拼错会导致权限静默放宽）", b)
 		}
 	}
 }

@@ -4885,6 +4885,73 @@ AB 实验失败了 6 次，我先后归因于：提示词截断、编码乱码�
 
 工具坏了可以修，问题问错了只会一直得到没用的答案。
 
+## 里程碑 101 · 自举验证 —— 让 happy 改 happy，然后它查出了一个我漏掉的安全问题
+
+前 100 轮都是我在测 happy。这轮换过来：**让 happy 做它自己的维护工作**。
+
+### 任务一：补一个我自己漏掉的 help 条目
+
+发现 `--pojia-detect`（里程碑 98 新增）只在代码里被解析，
+`printHelp()` 里**完全没有**——`--help` 看不到它。
+
+交给 happy：
+
+> 在 `cmd/happy/main.go` 的 `printHelp()` 里补上 `--pojia-detect` 说明……
+
+它自己 Read 定位、Edit 修改，产出的差异：
+
+```go
+happy --no-pojia      关闭破甲模式
++happy --pojia-detect  从 stdin 读文本，输出破甲判定: refusal | waterfall | hedge | none（供实验脚本用）
+happy --verbose       输出调试信息到 stderr
+```
+
+**位置正确、格式对齐、四个取值都列出来了。** 编译通过，格式规范，全量测试无破坏。
+
+### 🔴 任务二：让它审 README 与 --help 的一致性 —— 它查出了安全问题
+
+我给的任务是：
+
+> 对比 README.md 里列出的命令行参数和 --help 的输出，告诉我有没有不一致的地方。
+> **只报告，不要改任何文件。**
+
+它的报告里，除了回答主问题，还主动指出两条：
+
+> **`--boundary` 没有取值校验**。实测 `--boundary bogus --dump-config` 会原样输出
+> `perm.boundary: bogus`，而 `Guard` 里只有 `== BoundaryWorkspace` 一个判断
+> （`internal/perm/guard.go:88,107`），**任何非 workspace 的值都等价于 global**——
+> 即读全盘放开、越界写转 Ask。拼错一个字母就静默放宽边界，
+> 和 `--mode` 的严格校验不对称。
+
+**我核实了，它说得完全对。**
+
+`--boundary globl` 这样的拼写错误会让边界从"只能动工作区"变成"全盘可读"。
+而 `--mode` 拼错会报错退出——两个安全相关参数的处理不对称。
+
+修复：
+
+```go
+if !validBoundary(boundaryArg) {
+    fmt.Fprintf(os.Stderr, "未知边界 %q，可用: workspace | global\n", boundaryArg)
+    return 1
+}
+```
+
+实测：`--boundary bogus` → exit 1；`workspace`/`global` 正常。
+补了 `TestBoundaryValidation`，连 `"Workspace"`、`" globl"`、`"all"` 这些
+"看起来等价"的值也一并校验拒绝。
+
+### 从这次自举学到什么
+
+1. **它能找到我漏掉的东西**。`--boundary` 这个洞我在里程碑 89 修 `--mode` 时没想到——
+   因为当时只盯着"用户会不会拼错模式名"，没想过边界参数同样危险。
+2. **它守住了我给的约束**（"只报告，不要改任何文件"），
+   并且在报告里说明了 `git status` 的初始状态，证明那两处改动不是它造成的。
+3. **它的归因是准确的**：直接给了文件和行号（`guard.go:88,107`），
+   不是含糊地说"可能有问题"。
+
+这比再多写 100 个单元测试更能说明这个工具可用。
+
 ## 已知缺口（后续里程碑）
 
 - ~~会话持久化与 `--last`~~（第 4 周已完成）

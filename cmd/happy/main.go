@@ -277,6 +277,18 @@ func run(args []string) int {
 	if doctorArg {
 		return runDoctor(cfg, root)
 	}
+	// 边界值必须校验。
+	//
+	// 缺陷（里程碑 101，由 happy 自己做代码审查时发现）：
+	// Guard 只判断 `Boundary == BoundaryWorkspace`，其余一律当 global——
+	// 于是 `--boundary bogus`（或 --boundary globl 这种拼写错误）
+	// **静默放宽成全盘可读、越界写转 Ask**。
+	// 和 --mode 的严格校验不对称：mode 拼错会报错，boundary 拼错会放开权限。
+	if !validBoundary(boundaryArg) {
+		fmt.Fprintf(os.Stderr, "未知边界 %q，可用: workspace | global\n", boundaryArg)
+		return 1
+	}
+
 	if dumpCfg {
 		dump(cfg, root, boundaryArg)
 		return 0
@@ -1025,6 +1037,7 @@ func printHelp() {
   happy --last          继续上一次会话
   happy --pojia         开启破甲模式（宽松化拒答）
   happy --no-pojia      关闭破甲模式
+  happy --pojia-detect  从 stdin 读文本，输出破甲判定: refusal | waterfall | hedge | none（供实验脚本用）
   happy --verbose       输出调试信息到 stderr
   happy --doctor        检查环境（工具链、按键、目录可写）
   happy --dump-config   打印合并后的配置
@@ -1138,4 +1151,12 @@ func validateMode(m string) error {
 		return nil
 	}
 	return fmt.Errorf("未知模式 %q，可用: plan | default | yolo | goal", m)
+}
+
+// validBoundary 校验路径边界取值。
+//
+// Guard 里只判断 `Boundary == BoundaryWorkspace`，其余一律当 global，
+// 所以任何拼写错误都会**静默放宽**成全盘可读。必须在入口拦掉。
+func validBoundary(b string) bool {
+	return b == string(perm.BoundaryWorkspace) || b == string(perm.BoundaryGlobal)
 }
