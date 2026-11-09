@@ -110,7 +110,38 @@ func (t *Read) Exec(ctx context.Context, raw json.RawMessage) Result {
 	if shown == 0 {
 		return Result{Content: fmt.Sprintf("(文件 %s 从第 %d 行起没有内容)", a.Path, offset)}
 	}
-	return Result{Content: credentialWarning(a.Path, withSecretWarning(a.Path, b.String()))}
+	return Result{Content: credentialWarning(a.Path, withSecretWarning(a.Path, capReadContent(b.String(), a.Path, shown)))}
+}
+
+// readByteCap 是单次 Read 返回内容的上限。
+//
+// 为什么需要（里程碑 73）：Read 只限制**行数**（默认 200、最多 2000），
+// 但 minified JS、压缩 JSON、单行 CSV 这类文件一行就有几 MB。
+// 实测一个 1.2MB 的单行文件被原样返回 120 万字符——
+// 一次 Read 就能吃掉大半上下文预算，后续对话全部被压缩。
+//
+// 512KB 足够覆盖正常代码文件，又不会一次撑爆上下文。
+const readByteCap = 512 * 1024
+
+// capReadContent 在超限时截断并说明如何继续读。
+func capReadContent(content, path string, shownLines int) string {
+	if len(content) <= readByteCap {
+		return content
+	}
+	head := content[:readByteCap]
+	// 尽量在行边界处断开，避免切出半个 UTF-8 字符
+	if idx := strings.LastIndex(head, "\n"); idx > readByteCap/2 {
+		head = head[:idx]
+	}
+	// 去掉可能被切断的半个 rune
+	for len(head) > 0 && !utf8.ValidString(head) {
+		head = head[:len(head)-1]
+	}
+	return head + fmt.Sprintf(
+		"\n... [内容过大已截断：共 %d 字节（本次显示前 %d 行中的一部分）。"+
+			"这是按字节截断，用 offset 翻页按行读更合适；"+
+			"要看整体结构用 Grep/Glob，或对压缩文件先做格式化]",
+		len(content), shownLines)
 }
 
 // withSecretWarning 在读到敏感文件时加一行提醒（docs/05 §4 S12）。
