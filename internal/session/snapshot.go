@@ -76,20 +76,21 @@ func (s *Snapshot) Save(path string) (*Entry, error) {
 	entry.SavedHash = hex.EncodeToString(h[:])
 	// 记录只读属性，供 /undo 时恢复（见 Entry.ReadOnly 的说明）
 	entry.ReadOnly = isReadOnly(info)
-	sum := sha256.Sum256([]byte(abs))
-	base := hex.EncodeToString(sum[:8])
-	// 找一个未被占用的备份名
-	var backup string
-	for i := 0; ; i++ {
-		name := fmt.Sprintf("%s-%d%s", base, i, filepath.Ext(abs))
-		candidate := filepath.Join(s.dir(), name)
-		if _, err := os.Stat(candidate); os.IsNotExist(err) {
-			backup = candidate
-			break
+	// 备份名用**内容哈希**，相同内容天然复用同一份文件。
+	//
+	// 里程碑 118：原来用"路径哈希 + 递增序号"，同一文件改 100 次就存 100 份副本
+	// （实测 5KB 文件改 100 次 → 488KB 快照，完全无去重）。
+	// 真实使用里一个文件改几十次很常见，14 天保留期内会持续累积。
+	//
+	// 改成内容哈希后：
+	//   - 内容没变的重复保存 → 直接复用，不写盘
+	//   - 内容变了但和历史某次相同（改回原样）→ 也复用
+	contentSum := sha256.Sum256(data)
+	backup := filepath.Join(s.dir(), hex.EncodeToString(contentSum[:8])+hex.EncodeToString(contentSum[8:12])+filepath.Ext(abs))
+	if _, err := os.Stat(backup); os.IsNotExist(err) {
+		if err := os.WriteFile(backup, data, 0o600); err != nil {
+			return nil, err
 		}
-	}
-	if err := os.WriteFile(backup, data, 0o600); err != nil {
-		return nil, err
 	}
 	entry.Existed = true
 	entry.Backup = backup

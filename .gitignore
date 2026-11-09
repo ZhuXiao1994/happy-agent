@@ -46,3 +46,6 @@ ab1-result.json
 /outside/
 /inside/
 bashleak-*/
+snapleak-*/
+sessleak-*/
+duptest-*/
