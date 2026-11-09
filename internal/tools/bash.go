@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"runtime"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -79,10 +80,43 @@ func (t *Bash) Exec(ctx context.Context, raw json.RawMessage) Result {
 	cmd.Stderr = &stderr
 	cmd.Env = append(os.Environ(), "GIT_EDITOR=true", "GIT_TERMINAL_PROMPT=0", "CI=1")
 
-	err := cmd.Run()
+	// T6：超时要杀整棵进程树，不能只杀直接子进程。
+	//
+	// 真实缺陷：`ping -n 200` 设 timeout=2 时实际跑了 3 分 20 秒。
+	// 原因：CommandContext 只杀 PowerShell，而 ping 是原生程序、
+	// 继承了 stdout 管道；它继续往管道写，cmd.Run() 就一直等 IO 结束。
+	// 用户看到的是"超时根本没生效"。
+	if err := cmd.Start(); err != nil {
+		return Result{IsError: true, Content: "Error: 启动命令失败: " + err.Error()}
+	}
+	waitDone := make(chan error, 1)
+	go func() { waitDone <- cmd.Wait() }()
+
+	var waitErr error
+	select {
+	case waitErr = <-waitDone:
+	case <-cctx.Done():
+		// 超时/取消。分两步，顺序很重要：
+		//   1) 立刻 Kill 直接子进程 —— 保证快速返回
+		//   2) 异步 taskkill /T 清残余 —— 不阻塞返回
+		// 反过来（直接 taskkill /T）会因为它自己也要几百毫秒到几秒，
+		// 把 2s 的超时拖成 16s（实测）。
+		_ = cmd.Process.Kill()
+		pid := cmd.Process.Pid
+		go killResidualTree(pid)
+
+		select {
+		case waitErr = <-waitDone:
+		case <-time.After(2 * time.Second):
+			// 孙进程仍占着管道：不再等，直接按超时返回。
+			// 输出缓冲区已经拿到的内容仍然可用。
+			waitErr = cctx.Err()
+		}
+	}
 
 	out := normalizeOutput(stdout.String())
 	errOut := normalizeOutput(stderr.String())
+	_ = waitErr
 
 	if cctx.Err() == context.DeadlineExceeded {
 		return Result{IsError: true, Content: fmt.Sprintf(
@@ -94,11 +128,11 @@ func (t *Bash) Exec(ctx context.Context, raw json.RawMessage) Result {
 	}
 
 	exitCode := 0
-	if err != nil {
-		if ee, ok := err.(*exec.ExitError); ok {
+	if waitErr != nil {
+		if ee, ok := waitErr.(*exec.ExitError); ok {
 			exitCode = ee.ExitCode()
 		} else {
-			return Result{IsError: true, Content: fmt.Sprintf("Error: 启动命令失败: %v", err)}
+			return Result{IsError: true, Content: fmt.Sprintf("Error: 启动命令失败: %v", waitErr)}
 		}
 	}
 
@@ -153,4 +187,17 @@ func normalizeOutput(s string) string {
 			"---- 原始输出开始 ----\n" + s
 	}
 	return s
+}
+
+// killResidualTree 异步清理残余进程树（docs/03 §7.2 / docs/05 T6）。
+//
+// 只杀直接子进程不够：Windows 上 `ping`/`node` 这类原生程序会继承
+// stdout 管道，父 shell 被杀后它们仍在写，调用方的 Wait() 会一直阻塞。
+func killResidualTree(pid int) {
+	if runtime.GOOS != "windows" {
+		return // Unix 上进程组已随父进程退出，通常无残余
+	}
+	if p, err := exec.LookPath("taskkill"); err == nil {
+		_ = exec.Command(p, "/T", "/F", "/PID", strconv.Itoa(pid)).Run()
+	}
 }
