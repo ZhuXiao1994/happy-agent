@@ -50,6 +50,9 @@ type ToolEndInfo struct {
 	Summary  string
 	IsError  bool
 	ExitCode int // 仅 Bash 有意义
+	// Content 是工具的完整返回文本（只在需要落盘恢复时使用，
+	// UI 渲染仍用 Summary）。为空表示调用方不关心。
+	Content string
 }
 
 // UsageInfo 是 token 用量。

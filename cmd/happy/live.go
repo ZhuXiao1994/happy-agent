@@ -32,6 +32,10 @@ type liveSession struct {
 	cancelTurn  context.CancelCauseFunc // 当前 turn 的取消函数（Ctrl+C）
 	onTurnReady func()                  // 测试钩子：turn 可取消时回调
 
+	// toolRecs 收集本轮工具调用（由 sink 填充，Run 结束时落盘）
+	toolRecMu sync.Mutex
+	toolRecs  []session.Record
+
 	// goal 模式（docs/14 §4）
 	goalObjective string
 	onGoalSet     func(obj string)
@@ -67,6 +71,10 @@ func (l *liveSession) Run(ctx context.Context, text string) core.TurnResult {
 	if w != nil {
 		_ = w.Append(session.Record{T: "user", Text: text})
 	}
+	// 清空上一轮的工具调用缓冲
+	l.toolRecMu.Lock()
+	l.toolRecs = nil
+	l.toolRecMu.Unlock()
 
 	var res core.TurnResult
 	if mode == "goal" {
@@ -89,8 +97,14 @@ func (l *liveSession) Run(ctx context.Context, text string) core.TurnResult {
 		res = s.Run(turnCtx, text)
 	}
 
-	// 记录 assistant 输出并更新索引
+	// 记录工具调用与结果，然后记录 assistant 输出
 	if w != nil {
+		l.toolRecMu.Lock()
+		recs := append([]session.Record(nil), l.toolRecs...)
+		l.toolRecMu.Unlock()
+		for _, tr := range recs {
+			_ = w.Append(tr)
+		}
 		w.NoteTurn(text)
 		_ = w.Append(session.Record{T: "assistant", Text: res.Final, Reason: res.Reason})
 		if l.store != nil {
@@ -245,3 +259,28 @@ func shortTime(iso string) string {
 
 // errUserCancel 标记"用户主动取消"，与内部取消区分（docs/11 §4.6）。
 var errUserCancel = errors.New("canceled by user")
+
+// RecordToolEvent 由 sink 调用，收集本轮工具调用供落盘。
+func (l *liveSession) RecordToolEvent(e core.Event) {
+	switch e.Kind {
+	case core.EvToolStart:
+		if e.ToolStart != nil {
+			l.toolRecMu.Lock()
+			l.toolRecs = append(l.toolRecs, session.Record{
+				T: "tool_call", CallID: e.ToolStart.CallID,
+				ID: e.ToolStart.Name, Text: e.ToolStart.Args,
+			})
+			l.toolRecMu.Unlock()
+		}
+	case core.EvToolEnd:
+		if e.ToolEnd != nil {
+			l.toolRecMu.Lock()
+			l.toolRecs = append(l.toolRecs, session.Record{
+				T: "tool_result", CallID: e.ToolEnd.CallID,
+				ID: e.ToolEnd.Name, Content: e.ToolEnd.Content,
+				IsError: e.ToolEnd.IsError,
+			})
+			l.toolRecMu.Unlock()
+		}
+	}
+}

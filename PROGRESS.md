@@ -1223,6 +1223,54 @@ after=12 changed=true
 - `TestNormalBudgetCompacts`：合理预算下压缩正常（最终 2005 token < 5000）
 - 两个既有测试用了 `ContextBudget: 50/200`——它们**测试的正是这个 bug**，已改为合理预算
 
+## 里程碑 31 · 会话恢复完整性 —— 发现工具调用从未落盘
+
+### 🔴 缺陷：会话记录只有纯文本，没有工具调用
+
+`session.Record` 里定义了 `ToolCall` / `CallID` / `Content` 字段，
+但**从未被写入**。实际落盘的只有 `user` / `assistant` / `meta` 三种记录。
+
+后果实测（构造"答案里不复述内容 + 文件已改"的场景）：
+
+```
+用户：用 Read 读 data.txt。只回答"已读完"，不要复述内容。
+助手：已读完
+
+（文件被改动后恢复会话）
+用户：当初读到的代号是什么？
+修复前：我没有实际读取过 data.txt...
+```
+
+**恢复会话后，agent 完全不知道自己读过什么。**
+
+### 修复
+
+1. `ToolEndInfo` 新增 `Content` 字段（UI 用 `Summary`，落盘用 `Content`）
+2. REPL 路径：sink 链里先调 `liveSession.RecordToolEvent` 再交给 REPL 渲染
+3. 单次任务路径：同样的记录逻辑包在 `recSink` 里
+4. `restoreHistory` 支持 `tool_call` / `tool_result` 两种记录，
+   恢复后用 `core.Sanitize` 修一遍序列（docs/02 §2.1）
+
+### 效果
+
+| 版本 | 恢复后的回答 |
+|---|---|
+| 修复前 | 「我没有实际读取过 data.txt」 ❌ |
+| 修复后 | 「ALPHA-7」 ✅（无需重读文件，不受文件已改影响） |
+
+### 一处自我纠正
+
+第一版记录的是 `ToolEndInfo.Summary`（"Read 完成"），而不是实际内容。
+恢复后 agent 说「工具只返回了 Read 完成，没有把内容显示给我」——**它是对的**。
+补上 `Content` 字段后才真正解决问题。
+
+> 这个过程中 agent 的诊断一直是准确的，问题在我的实现。
+
+### 测试
+
+`TestResumeRestoresToolContext`（e2e）：跑真实二进制，断言落盘记录里有
+`tool_call`、`tool_result`，且 `tool_result` 含实际文件内容。
+
 ## 已知缺口（后续里程碑）
 
 - ~~会话持久化与 `--last`~~（第 4 周已完成）

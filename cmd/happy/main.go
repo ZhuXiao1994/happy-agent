@@ -4,6 +4,7 @@ package main
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
@@ -344,6 +345,31 @@ func run(args []string) int {
 			}
 		}
 
+		// 工具调用也落盘：否则 /resume / --last 恢复后 agent 不知道自己读过什么
+		var toolRecs []session.Record
+		recSink := func(e core.Event) {
+			switch e.Kind {
+			case core.EvToolStart:
+				if e.ToolStart != nil {
+					toolRecs = append(toolRecs, session.Record{
+						T: "tool_call", CallID: e.ToolStart.CallID,
+						ID: e.ToolStart.Name, Text: e.ToolStart.Args,
+					})
+				}
+			case core.EvToolEnd:
+				if e.ToolEnd != nil {
+					toolRecs = append(toolRecs, session.Record{
+						T: "tool_result", CallID: e.ToolEnd.CallID,
+						ID: e.ToolEnd.Name, Content: e.ToolEnd.Content,
+						IsError: e.ToolEnd.IsError,
+					})
+				}
+			}
+			if sink != nil {
+				sink(e)
+			}
+		}
+
 		sess := core.NewSession(core.LoopConfig{
 			Model:         model,
 			Tools:         runner,
@@ -356,7 +382,7 @@ func run(args []string) int {
 			Guard:         pojiaGuard,
 			SessionID:     sid,
 			PlanMode:      planMode,
-			OnEvent:       sink,
+			OnEvent:       recSink,
 		})
 		restoreHistory(sess, restored)
 
@@ -384,6 +410,9 @@ func run(args []string) int {
 		w.Flush()
 
 		if writer != nil {
+			for _, tr := range toolRecs {
+				_ = writer.Append(tr)
+			}
 			writer.NoteTurn(single)
 			_ = writer.Append(session.Record{T: "assistant", Text: res.Final, Reason: res.Reason})
 			_ = writer.Close()
@@ -431,7 +460,13 @@ func run(args []string) int {
 	}
 
 	repl := tui.New(live, "")
-	sink := repl.EventSink()
+	// sink 链：先让 liveSession 记录工具调用（供 /resume 恢复），再交给 REPL 渲染。
+	// 真实缺陷：此前只落盘 user/assistant 文本，恢复会话后 agent 不知道自己读过什么。
+	replSink := repl.EventSink()
+	sink := func(e core.Event) {
+		live.RecordToolEvent(e)
+		replSink(e)
+	}
 	sess := makeSess(cfg.Mode, sink, nil)
 	live.sess = sess
 
@@ -574,8 +609,31 @@ func restoreHistory(sess *core.Session, recs []session.Record) {
 			if r.Text != "" {
 				sess.History().Append(core.Message{Role: core.RoleAssistant, Text: r.Text})
 			}
+		case "tool_call":
+			// 恢复"我调用过什么工具"，否则 agent 不知道自己读过哪些文件。
+			// 用 assistant 消息承载 tool_calls，保持消息序列合法（docs/02 §2.1）。
+			args := r.Text
+			if args == "" {
+				args = "{}"
+			}
+			sess.History().Append(core.Message{
+				Role: core.RoleAssistant,
+				ToolCalls: []core.ToolCall{{
+					ID: r.CallID, Name: r.ID,
+					Args: json.RawMessage(args),
+				}},
+			})
+		case "tool_result":
+			sess.History().Append(core.Message{
+				Role: core.RoleTool,
+				ToolResult: &core.ToolResult{
+					CallID: r.CallID, Content: r.Content, IsError: r.IsError,
+				},
+			})
 		}
 	}
+	// 历史里可能有孤儿 tool 结果或空 assistant，修一遍保证合法
+	sess.History().ReplaceAll(core.Sanitize(sess.History().Snapshot()))
 }
 
 // happyHome 返回 happy 数据目录。

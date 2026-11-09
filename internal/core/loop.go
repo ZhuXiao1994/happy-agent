@@ -293,7 +293,8 @@ func (s *Session) Run(ctx context.Context, userText string) TurnResult {
 				CallID: call.ID, Content: out.Content, IsError: out.IsError,
 			}, Meta: Meta{Timestamp: now()}})
 			s.emit(Event{Kind: EvToolEnd, Turn: s.turn, ToolEnd: &ToolEndInfo{
-				CallID: call.ID, Name: call.Name, Summary: out.Summary, IsError: out.IsError,
+				CallID: call.ID, Name: call.Name, Summary: out.Summary,
+				IsError: out.IsError, Content: out.Content,
 			}})
 
 			// T7：用户选择"拒绝并停止"→ 立即终止整个 turn
