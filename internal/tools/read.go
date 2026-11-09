@@ -110,7 +110,7 @@ func (t *Read) Exec(ctx context.Context, raw json.RawMessage) Result {
 	if shown == 0 {
 		return Result{Content: fmt.Sprintf("(文件 %s 从第 %d 行起没有内容)", a.Path, offset)}
 	}
-	return Result{Content: withSecretWarning(a.Path, b.String())}
+	return Result{Content: credentialWarning(a.Path, withSecretWarning(a.Path, b.String()))}
 }
 
 // withSecretWarning 在读到敏感文件时加一行提醒（docs/05 §4 S12）。
