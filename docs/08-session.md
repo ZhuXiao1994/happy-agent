@@ -303,5 +303,10 @@ l := slog.New(slog.NewJSONHandler(f, &slog.HandlerOptions{Level: level}))
 `~/.happy` 要能被完整拷贝到另一台机器并用起来（除了 `snapshots` 和 `sessions` 可以不带）。
 
 `tools/` 下提供（v1 可后置）：
-- `happy doctor` —— 检查环境：Go 版本、ripgrep 是否在 PATH、配置是否合法、API key 是否设置、终端能力
+- `happy doctor` —— 检查环境：Go 版本、ripgrep 是否在 PATH、配置是否合法、API key 是否设置、**provider 域名解析与代理接管情况**、终端能力
+
+  > 网络那一项会在域名被 TUN 代理接管时给出 `warn`：
+  > `api.example.com 解析到 198.18.0.6 —— 由 TUN 代理接管，连不上时先查代理规则`。
+  > `198.18.0.0/15` 是 RFC 2544 保留段，TUN 模式代理（Clash / sing-box 等）的典型特征。
+  > 排查"能连上但返回 EOF"这类问题时，先看这一行。
 - `happy export` —— 导出配置（不含密钥）

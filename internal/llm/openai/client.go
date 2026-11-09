@@ -207,7 +207,8 @@ func (c *Client) Stream(ctx context.Context, req llm.Request) (<-chan llm.Delta,
 	if resp.StatusCode != http.StatusOK {
 		defer resp.Body.Close()
 		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return nil, fmt.Errorf("provider HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(msg)))
+		return nil, fmt.Errorf("provider HTTP %d: %s\n%s",
+			resp.StatusCode, strings.TrimSpace(string(msg)), httpStatusHint(resp.StatusCode))
 	}
 
 	ch := make(chan llm.Delta)
@@ -544,4 +545,31 @@ func dnsHint(baseURL string) string {
 			host, strings.Join(ips, ", "))
 	}
 	return fmt.Sprintf("诊断：%s 解析到 %s", host, strings.Join(ips, ", "))
+}
+
+// httpStatusHint 按状态码给出排查建议。
+//
+// 动机（里程碑 86）：服务端返回的错误体通常带 code/param，
+// 但不同状态码的排查方向完全不同，用户未必知道从哪下手。
+// 只加一行动作建议，不重复服务端已有的信息。
+func httpStatusHint(status int) string {
+	switch status {
+	case http.StatusBadRequest:
+		return "排查：请求被拒。如果是 unsupported_model，说明该模型不在这个端点上；" +
+			"如果是 context_length，把上下文调小或换个窗口更大的模型"
+	case http.StatusUnauthorized:
+		return "排查：鉴权失败。检查 api_key 是否正确、是否过期，以及它是否属于这个 base_url 的供应商"
+	case http.StatusForbidden:
+		return "排查：无权限。该 key 存在但不能访问这个模型或端点，检查账号权限与地区限制"
+	case http.StatusNotFound:
+		return "排查：端点不存在。检查 base_url 是否少了或多了 /v1，以及模型名拼写"
+	case http.StatusRequestEntityTooLarge:
+		return "排查：请求过大。压缩上下文（/compact 或调小 limits.max_output），或换更大的模型窗口"
+	case http.StatusTooManyRequests:
+		return "排查：触发限流。降低并发、放慢节奏，或稍后重试（已自动重试过 3 次）"
+	}
+	if status >= 500 {
+		return "排查：供应商服务端错误。通常几分钟内自愈；持续出现请检查该供应商的状态页"
+	}
+	return ""
 }
