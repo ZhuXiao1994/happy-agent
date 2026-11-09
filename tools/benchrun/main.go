@@ -36,6 +36,23 @@ func main() {
 	verifyOnly := flag.Bool("verify-only", false, "不跑 agent，直接校验原始 fixture（假阳性检测）")
 	flag.Parse()
 
+	// 把 --bin 转成绝对路径并确认存在。
+	//
+	// 真实缺陷（里程碑 79）：默认值 "happy.exe" 是相对路径，
+	// 而 exec.Command 不搜索当前目录（Windows 尤其如此）。
+	// 结果是 happy 根本没启动、输出为空、所有用例都以
+	// 「xxx 仍含 yyy」失败——看不出是"没跑起来"还是"跑错了"。
+	if !filepath.IsAbs(*bin) {
+		if abs, err := filepath.Abs(*bin); err == nil {
+			*bin = abs
+		}
+	}
+	if _, err := os.Stat(*bin); err != nil {
+		fmt.Fprintf(os.Stderr, "找不到 happy 二进制 %s: %v\n", *bin, err)
+		fmt.Fprintf(os.Stderr, "  先构建：go build -o happy.exe ./cmd/happy\n")
+		os.Exit(1)
+	}
+
 	root := "testdata/bench"
 	entries, err := os.ReadDir(root)
 	if err != nil {

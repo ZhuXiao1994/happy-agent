@@ -273,7 +273,25 @@ const streamIdleTimeout = 90 * time.Second
 func (c *Client) doWithRetry(ctx context.Context, req *http.Request) (*http.Response, error) {
 	const maxAttempts = 3
 	var lastErr error
+
+	// 整条重试链的总时限。
+	//
+	// 真实缺陷（里程碑 79）：单次可能耗掉 2 分钟 ResponseHeaderTimeout
+	// + 30 秒连接 + 15 秒 TLS；3 次重试叠加后，用户实测**等了 8 分钟**
+	// 才看到错误。交互式工具里这不可接受。
+	//
+	// 单次超时保持不变（那是对的），但总和必须封顶。
+	const retryBudget = 3 * time.Minute
+	deadline := time.Now().Add(retryBudget)
+	tooLong := func() bool { return time.Now().After(deadline) }
+
 	for attempt := 0; attempt < maxAttempts; attempt++ {
+		if tooLong() {
+			if lastErr != nil {
+				return nil, fmt.Errorf("重试总时长超过 %s：%w", retryBudget, lastErr)
+			}
+			return nil, fmt.Errorf("重试总时长超过 %s", retryBudget)
+		}
 		if attempt > 0 {
 			wait := time.Duration(200<<uint(attempt-1)) * time.Millisecond
 			select {
