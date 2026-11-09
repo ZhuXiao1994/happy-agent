@@ -114,6 +114,16 @@ func (r *REPL) EventSink() func(core.Event) {
 			fmt.Fprintf(r.out, "  %s %s\n", mark, summary)
 			r.out.Flush()
 
+		case core.EvGoalProgress:
+			if e.Text != nil && e.Text.Delta != "" {
+				if streaming {
+					fmt.Fprintln(r.out)
+					streaming = false
+				}
+				fmt.Fprintf(r.out, "%s\n", style.FG(style.Goal, e.Text.Delta))
+				r.out.Flush()
+			}
+
 		case core.EvPojiaInjected:
 			if streaming {
 				fmt.Fprintln(r.out)
@@ -310,7 +320,13 @@ func (r *REPL) handleCommand(cmd string) bool {
 	case "/perm":
 		switch arg {
 		case "":
-			fmt.Fprintf(r.out, "边界: %s\n", r.Sess.Boundary())
+			// M17：plan 模式会强制只读，边界值虽仍是用户设的那个，
+			// 但写入被压制——必须让用户看到这一点，否则会以为设置没生效。
+			suffix := ""
+			if r.Sess.Mode() == "plan" {
+				suffix = style.FG(style.Muted, "  (plan 覆盖：当前只读)")
+			}
+			fmt.Fprintf(r.out, "边界: %s%s\n", r.Sess.Boundary(), suffix)
 		case "global", "ws", "workspace":
 			if arg == "ws" {
 				arg = "workspace"

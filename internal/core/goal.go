@@ -158,6 +158,13 @@ func (s *Session) RunGoal(ctx context.Context, userText string, gcfg GoalConfig)
 		res.Final = StripGoalCheck(res.Final)
 		lastOutput = res.Final // 剥掉 goal_check 之后再留存
 
+		// M13：每轮报告进度（docs/14 §4.3）。
+		// 原实现只在最终给「达成/未达成」，中途完全静默——
+		// 长跑时用户不知道进展，只能干等。
+		s.emit(Event{Kind: EvGoalProgress, Turn: s.turn, Text: &TextDelta{
+			Delta: fmt.Sprintf("🎯 goal 进度 [turn %d/%d] %s", outer, maxOuter, goalStatusLabel(status, evidence)),
+		}})
+
 		switch status {
 		case "met":
 			return res, true
@@ -178,4 +185,20 @@ func (s *Session) RunGoal(ctx context.Context, userText string, gcfg GoalConfig)
 			userText = "判据尚未满足。继续推进，并给出 <goal_check> 判定。"
 		}
 	}
+}
+
+// goalStatusLabel 把判定状态翻译成给用户看的短语。
+func goalStatusLabel(status, evidence string) string {
+	switch status {
+	case "met":
+		return "判据已满足"
+	case "blocked":
+		return "受阻：" + evidence
+	case "", "not_met":
+		if evidence != "" {
+			return "未满足：" + evidence
+		}
+		return "未满足，继续推进"
+	}
+	return status
 }

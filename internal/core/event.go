@@ -16,6 +16,7 @@ const (
 	EvError
 	EvPojiaInjected // 破甲注入（docs/11 §8）
 	EvCompacted     // 上下文已压缩（docs/04 §3）
+	EvGoalProgress  // goal 模式每轮进度（docs/14 §4.3 M13）
 )
 
 // Event 是 core -> UI 的单向事件。UI 只读不改。

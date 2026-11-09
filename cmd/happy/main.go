@@ -778,6 +778,10 @@ func renderEvent(w *bufio.Writer, e core.Event) {
 				fmt.Fprintf(w, "\n[%s]\n", msg)
 			}
 		}
+	case core.EvGoalProgress:
+		if e.Text != nil && e.Text.Delta != "" {
+			fmt.Fprintf(w, "%s\n", e.Text.Delta)
+		}
 	case core.EvPojiaInjected:
 		preview := ""
 		if e.Text != nil {

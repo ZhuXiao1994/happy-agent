@@ -253,7 +253,7 @@ max_budget_usd = 0        # 0 = 不限制
 
 | # | 场景 | 断言 |
 |---|---|---|
-| M1 | `plan` 模式 | `Specs()` 只含 Read/Glob/Grep；模型无法调 Edit |
+| M1 | `plan` 模式 | `Specs()` 含 Read/Glob/Grep **以及只读 Bash**；模型无法调 Edit/Write，Bash 的写操作被白名单拒绝 |
 | M2 | 进出 `plan` | 原 `read_write` 被压制为只读，退出后恢复 |
 | M3 | `default` 多轮 | 不因轮数自动停；模型可连续多轮直到自然完成 |
 | M4 | `default` 询问 | Edit/Bash 触发确认 |
@@ -270,6 +270,10 @@ max_budget_usd = 0        # 0 = 不限制
 | M15 | `goal` 无进展 10 轮 | 停止并报告卡点 |
 | M16 | `goal` + 破甲同开 | 自动续跑不介入；拒绝自愈仍生效 |
 | M17 | `plan` + `global` | 只读，可读全盘；`/perm` 显示 `(plan 覆盖)` |
+
+> **M8 / M9 未实现**：REPL 目前按行读取（`bufio.ReadString('\n')`），拿不到按键级事件，
+> 无法实现「空输入框按 Tab 切模式」。替代方式是 `/mode <name>` 命令，功能等价。
+> 要支持 Tab 需换成 raw-mode 终端库，属于架构改动。
 
 **M6 / M7 是核心**：它们证明「切换到 yolo/plan」不会削弱 `05` 的硬边界。
 **M3 是本文档的语义基石**：`default` 不是一轮一停。
