@@ -9,8 +9,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"happy-agent/internal/core"
@@ -30,9 +32,38 @@ func New(baseURL, apiKey, model string) *Client {
 	return &Client{
 		BaseURL: strings.TrimRight(baseURL, "/"),
 		APIKey:  apiKey,
-		HTTP:    http.DefaultClient,
+		HTTP:    newHTTPClient(),
 		model:   model,
 	}
+}
+
+// newHTTPClient 返回带超时保护的 HTTP client。
+//
+// 不能给整个请求设 Timeout：流式响应可能持续几分钟（长回答），
+// 整体超时会把正常的长输出切断。
+// 正确的做法是分开设：
+//   - ResponseHeaderTimeout：服务端多久内必须开始返回（防"连上了但不说话"）
+//   - 建立连接超时：防 dial 阶段挂住
+//
+// 真实缺陷：原实现直接用 http.DefaultClient（零超时），
+// 服务端接受连接后挂起时，程序会无限期卡住且毫无提示。
+func newHTTPClient() *http.Client {
+	tr := &http.Transport{
+		Proxy: http.ProxyFromEnvironment,
+		DialContext: (&net.Dialer{
+			Timeout:   30 * time.Second, // 建连
+			KeepAlive: 30 * time.Second,
+		}).DialContext,
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          10,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   15 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
+		// 关键：服务端必须在 2 分钟内开始响应（含首字节）。
+		// 大模型首 token 延迟通常 < 30s，2 分钟足够宽松。
+		ResponseHeaderTimeout: 2 * time.Minute,
+	}
+	return &http.Client{Transport: tr}
 }
 
 func (c *Client) Name() string { return "openai" }
@@ -182,10 +213,58 @@ func (c *Client) Stream(ctx context.Context, req llm.Request) (<-chan llm.Delta,
 	go func() {
 		defer close(ch)
 		defer resp.Body.Close()
-		parseSSE(ctx, resp.Body, ch)
+		// 空闲看门狗：两次读之间超过阈值就关掉 body，
+		// 让 scanner.Scan() 立刻返回错误，避免无限挂起。
+		var lastActive atomic.Int64
+		lastActive.Store(time.Now().UnixNano())
+		watchDone := make(chan struct{})
+		go func() {
+			tk := time.NewTicker(streamIdleTimeout / 4)
+			defer tk.Stop()
+			for {
+				select {
+				case <-watchDone:
+					return
+				case <-ctx.Done():
+					return
+				case <-tk.C:
+					idle := time.Since(time.Unix(0, lastActive.Load()))
+					if idle > streamIdleTimeout {
+						resp.Body.Close()
+						return
+					}
+				}
+			}
+		}()
+		parseSSE(ctx, newActivityReader(resp.Body, &lastActive), ch)
+		close(watchDone)
 	}()
 	return ch, nil
 }
+
+// activityReader 在每次读到数据时更新活动时间戳（供空闲看门狗使用）。
+type activityReader struct {
+	r      io.Reader
+	active *atomic.Int64
+}
+
+func newActivityReader(r io.Reader, active *atomic.Int64) *activityReader {
+	return &activityReader{r: r, active: active}
+}
+
+func (a *activityReader) Read(p []byte) (int, error) {
+	n, err := a.r.Read(p)
+	if n > 0 {
+		a.active.Store(time.Now().UnixNano())
+	}
+	return n, err
+}
+
+// streamIdleTimeout 是流式响应两次数据之间的最长等待。
+//
+// 覆盖场景：服务端已开始返回、随后卡住不动（网关超时、进程挂起）。
+// 只靠 ResponseHeaderTimeout 抓不到这种情况——header 早已返回。
+const streamIdleTimeout = 90 * time.Second
 
 // doWithRetry 在连接失败或 5xx/429 时重试。
 //
@@ -292,6 +371,15 @@ func parseSSE(ctx context.Context, r io.Reader, ch chan<- llm.Delta) {
 		}
 	}
 	if err := sc.Err(); err != nil {
+		// 看门狗主动关掉 body 时会报 "use of closed network connection"，
+		// 那是我们自己的超时，翻译成用户能理解的话。
+		if strings.Contains(err.Error(), "use of closed network connection") ||
+			strings.Contains(err.Error(), "connection reset") {
+			ch <- llm.Delta{Err: fmt.Errorf(
+				"流式响应中断：服务端超过 %s 没有发送数据（或连接被重置）。可能是网络不稳定或服务端超时",
+				streamIdleTimeout)}
+			return
+		}
 		ch <- llm.Delta{Err: fmt.Errorf("sse read: %w", err)}
 		return
 	}
@@ -339,6 +427,13 @@ func mapFinish(s string) llm.StopReason {
 func friendlyConnErr(baseURL string, err error) error {
 	isLocal := strings.Contains(baseURL, "127.0.0.1") || strings.Contains(baseURL, "localhost")
 	msg := err.Error()
+
+	// 超时类错误：服务可达但不响应，和"没启动"是两回事
+	if strings.Contains(msg, "timeout awaiting response headers") ||
+		strings.Contains(msg, "context deadline exceeded") {
+		return fmt.Errorf("%w\n排查：连接已建立但服务端没有及时响应。"+
+			"可能是模型过载、请求过大（尝试缩小上下文），或代理/网关超时", err)
+	}
 
 	// HTTP 状态错误：服务可达，问题在服务端
 	if strings.Contains(msg, "provider HTTP") {
