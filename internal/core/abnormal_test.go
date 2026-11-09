@@ -22,14 +22,24 @@ func runWithModel(m Model, guard Guard, prompt string) TurnResult {
 }
 
 // 场景 1：模型返回空响应（无文本、无工具调用）
+//
+// 里程碑 87 修正了这里的既有假设：原本认为"空响应 = 完成"，
+// 但实测里 12 次采样有 10 次是这个形态——用户看到"完成"却什么都没得到。
+// 现在必须报 empty-response 并给出原因，不能混进 completed 里。
 func TestAbnormal_EmptyResponse(t *testing.T) {
 	m := &stubModel{onStream: func(req ModelRequest) []ModelDelta {
 		return []ModelDelta{{Stop: "stop"}} // 什么都不返回
 	}}
 	res := runWithModel(m, nil, "hi")
 	t.Logf("reason=%s final=%q", res.Reason, res.Final)
-	if res.Reason != "completed" {
-		t.Fatalf("空响应应视为完成，实得 %s", res.Reason)
+	if res.Reason == "completed" {
+		t.Fatal("空响应不应报 completed——那会把失败掩盖成任务成功")
+	}
+	if res.Reason != "empty-response" {
+		t.Fatalf("应为 empty-response，实得 %s", res.Reason)
+	}
+	if !strings.Contains(res.Final, "空响应") {
+		t.Errorf("应说明原因，实得 %q", res.Final)
 	}
 }
 

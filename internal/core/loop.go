@@ -320,6 +320,22 @@ func (s *Session) Run(ctx context.Context, userText string) TurnResult {
 					continue
 				}
 			}
+			// 空响应不能当"完成"上报。
+			//
+			// 真实缺陷（里程碑 87）：实测 12 次采样里 10 次是
+			// `reason=completed` + 空文本——模型返回了 finish_reason=stop
+			// 但没有任何内容。用户看到"任务完成"，实际什么都没得到。
+			//
+			// 这和里程碑 72（ctx 超时误报 completed）是同一类问题：
+			// **"没有内容"不等于"成功"**。
+			if strings.TrimSpace(res.Text) == "" && turnsRun > 0 {
+				r := TurnResult{Reason: "empty-response", TurnsRun: turnsRun,
+					Final: "（模型返回了空响应：finish_reason=stop 但没有内容。" +
+						"可能原因：请求被上游过滤、模型过载、或该 provider 对该内容返回空。" +
+						"可以重试一次，或换个模型/provider）"}
+				s.emit(Event{Kind: EvTurnFinished, Finished: &r})
+				return r
+			}
 			r := TurnResult{Reason: "completed", Final: res.Text, TurnsRun: turnsRun}
 			s.emit(Event{Kind: EvTurnFinished, Finished: &r})
 			return r

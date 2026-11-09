@@ -1017,6 +1017,8 @@ func reasonText(r *core.TurnResult) string {
 		return "本轮已运行过久，停止（长任务请用 --mode goal）"
 	case "budget-exceeded":
 		return "成本预算已用完，停止"
+	case "empty-response":
+		return "模型返回了空响应（没有内容），可重试或换模型"
 	case "error":
 		// 错误本身已由 EvError 打印过，这里只补充"内容不完整"的说明，避免重复。
 		if r.Final != "" {
