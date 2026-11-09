@@ -542,7 +542,9 @@ func run(args []string) int {
 			}
 			writer = nil
 		} else {
-			_ = writer.Append(session.Record{T: "user", Text: single})
+			if err := writer.Append(session.Record{T: "user", Text: single}); err != nil {
+				fmt.Fprintf(os.Stderr, "[警告] 无法记录用户输入: %v\n", err)
+			}
 		}
 
 		var res core.TurnResult
@@ -562,13 +564,27 @@ func run(args []string) int {
 		w.Flush()
 
 		if writer != nil {
+			// 会话记录写不进去 = 这次对话没保存，必须让用户知道，
+			// 而不是等到想 --last / --resume 时才发现（里程碑 69）。
+			var recFailed error
 			for _, tr := range toolRecs {
-				_ = writer.Append(tr)
+				if err := writer.Append(tr); err != nil && recFailed == nil {
+					recFailed = err
+				}
 			}
 			writer.NoteTurn(single)
-			_ = writer.Append(session.Record{T: "assistant", Text: res.Final, Reason: res.Reason})
-			_ = writer.Close()
-			_ = store.SetLast(writer.ID())
+			if err := writer.Append(session.Record{T: "assistant", Text: res.Final, Reason: res.Reason}); err != nil && recFailed == nil {
+				recFailed = err
+			}
+			if err := writer.Close(); err != nil && recFailed == nil {
+				recFailed = err
+			}
+			if err := store.SetLast(writer.ID()); err != nil && recFailed == nil {
+				recFailed = err
+			}
+			if recFailed != nil {
+				fmt.Fprintf(os.Stderr, "\n[警告] 会话记录未能完整保存（--last / --resume 可能取不到这次对话）: %v\n", recFailed)
+			}
 		}
 		if res.Reason == "error" {
 			return 1

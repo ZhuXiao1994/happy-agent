@@ -34,6 +34,8 @@ type Session interface {
 	CleanSnapshots() (int, int64)
 	// SnapshotError 返回最近一次快照失败的原因（nil 表示正常）
 	SnapshotError() error
+	// RecordError 返回最近一次会话记录写入失败的原因（nil 表示正常）
+	RecordError() error
 	// Sessions 列出可恢复的会话（docs/08 §1.5）
 	Sessions() []SessionInfo
 	// Resume 按 id 前缀恢复会话
@@ -528,6 +530,11 @@ func humanBytes(b int64) string {
 func (r *REPL) reportSnapshotError() {
 	if err := r.Sess.SnapshotError(); err != nil {
 		fmt.Fprintf(r.out, "\n%s\n", style.FG(style.Warn, "⚠ "+err.Error()))
-		r.out.Flush()
 	}
+	// 会话记录写不进去意味着 /resume、--last 都会丢，
+	// 和快照失败一样属于"静默丢数据"，必须提示。
+	if err := r.Sess.RecordError(); err != nil {
+		fmt.Fprintf(r.out, "\n%s\n", style.FG(style.Warn, "⚠ "+err.Error()))
+	}
+	r.out.Flush()
 }

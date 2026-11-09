@@ -41,6 +41,7 @@ type liveSession struct {
 	goalObjective  string
 	pojiaGuardImpl *pojia.Guard // 具体类型引用，供 /pojia stats 读计数
 	snapDir        string       // 快照目录（/clean 用）
+	recErr         error        // 最近一次会话记录写入失败
 	sessionID      string
 	goalMaxMinutes int
 	onGoalSet      func(obj string)
@@ -84,7 +85,7 @@ func (l *liveSession) Run(ctx context.Context, text string) core.TurnResult {
 
 	// 记录用户输入（REPL 路径必须落盘，否则 --last 无效）
 	if w != nil {
-		_ = w.Append(session.Record{T: "user", Text: text})
+		l.recAppend(w, session.Record{T: "user", Text: text})
 	}
 	// 清空上一轮的工具调用缓冲
 	l.toolRecMu.Lock()
@@ -124,12 +125,16 @@ func (l *liveSession) Run(ctx context.Context, text string) core.TurnResult {
 		recs := append([]session.Record(nil), l.toolRecs...)
 		l.toolRecMu.Unlock()
 		for _, tr := range recs {
-			_ = w.Append(tr)
+			l.recAppend(w, tr)
 		}
 		w.NoteTurn(text)
-		_ = w.Append(session.Record{T: "assistant", Text: res.Final, Reason: res.Reason})
+		l.recAppend(w, session.Record{T: "assistant", Text: res.Final, Reason: res.Reason})
 		if l.store != nil {
-			_ = l.store.SetLast(w.ID())
+			if setErr := l.store.SetLast(w.ID()); setErr != nil {
+				l.mu.Lock()
+				l.recErr = fmt.Errorf("记录上次会话失败: %w", setErr)
+				l.mu.Unlock()
+			}
 		}
 	}
 	// 本轮结束：回填"agent 改完后"的文件哈希，供之后 /undo 做冲突检测。
@@ -399,4 +404,25 @@ func (l *liveSession) SnapshotError() error {
 		return nil
 	}
 	return l.undo.LastError()
+}
+
+// recAppend 写一条会话记录，失败时记下来由 UI 提示。
+//
+// 原实现全部是 `_ = w.Append(...)`——写失败就没了，用户不知道。
+// 等到想 /resume 或 --last 时才发现对话丢了，那时已经无迹可查。
+func (l *liveSession) recAppend(w *session.Writer, r session.Record) {
+	if err := w.Append(r); err != nil {
+		l.mu.Lock()
+		if l.recErr == nil { // 只保留第一条，避免刷屏
+			l.recErr = fmt.Errorf("会话记录写入失败（本次对话可能无法恢复）: %w", err)
+		}
+		l.mu.Unlock()
+	}
+}
+
+// RecordError 返回最近一次会话记录写入失败的原因。
+func (l *liveSession) RecordError() error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.recErr
 }

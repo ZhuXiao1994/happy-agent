@@ -99,7 +99,10 @@ func (h *Hook) snapshotOnce(abs string) {
 		return
 	}
 	if _, err := h.Snap.Save(abs); err != nil {
-		// 快照失败不阻断执行，但会记录（用户可通过 git 兜底）
+		// 仅在 observer 未设置时走到这里（测试或极简装配）。
+		// 生产路径由 observer → undo.Note 处理，那边会把失败记进
+		// undoStack.lastErr 并由 UI 提示（里程碑 68）。
+		// 这里静默是刻意的：不阻断写操作，但也不假装成功。
 		_ = err
 	}
 }
