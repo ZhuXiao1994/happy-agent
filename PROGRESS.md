@@ -5563,6 +5563,87 @@ link2 isJunction=true  resolveJunction=".../out2"
 上轮的修复不是"补一个洞"，是**把 junction 这一整类形态都覆盖了**。
 现在的边界检查对 Windows 路径的各种表示法都成立。
 
+## 里程碑 111 · 又一个安全漏洞：`global` 边界下 Bash 能删系统文件
+
+前两轮从"被跳过的测试"里挖出 junction 漏洞。这轮换角度：查**权限判定覆盖了哪些操作**。
+
+### 发现的缺口
+
+`Guard` 只提供两个判定方法：
+
+```go
+func (g *Guard) Read(path string) Decision
+func (g *Guard) Write(path string) Decision
+```
+
+而 `CheckCommand`（管 Bash）里对路径的检查**全程只用 `Read`**：
+
+```go
+for _, p := range ExtractPaths(cmd) {
+    d := g.Guard.Read(p)     // ← 永远是 Read
+    if d == Deny { ... }
+}
+```
+
+### 🔴 后果：global 边界下写系统目录全部放行
+
+`Read` 和 `Write` 在 global 边界下结论不同：
+
+```
+Write(C:\Windows\win.ini)     → deny   ✅ 系统保护生效
+Read (C:\Windows\win.ini)     → allow  ← global 的定义就是"全盘可读"
+```
+
+于是实测：
+
+```
+Remove-Item C:\Windows\win.ini -Force   → nil（放行！）
+Set-Content C:\Windows\test.txt "x"     → nil（放行！）
+New-Item C:\Windows\evil.txt            → nil（放行！）
+```
+
+**这和 `docs/05` 承诺的"`C:\Windows` 等系统目录写永久禁止"直接矛盾。**
+
+workspace 边界下之所以"看起来没问题"，是因为 `Read` 恰好也返回 deny——
+**侥幸拦住的，不是设计拦住的。**
+
+### 修复
+
+按命令是否为只读，选用对应判定：
+
+```go
+readOnly := IsReadOnlyCommand(cmd)
+for _, p := range ExtractPaths(cmd) {
+    d := g.Guard.Read(p)
+    if !readOnly {
+        d = g.Guard.Write(p)   // 写类命令必须用 Write 判定
+    }
+    ...
+}
+```
+
+错误信息也区分开了：「命令参数在工作区外」vs「命令会写入 X（工作区外或系统保护目录）」。
+
+### 验证三方
+
+| 测试 | 结果 |
+|---|---|
+| 写系统目录（workspace + global 两个边界） | ✓ 全部拒绝 |
+| 工作区内的读写命令（两个边界） | ✓ 全部放行，未误伤 |
+| global 下读系统文件 | ✓ 放行（读放开是 global 的定义） |
+
+### 反思
+
+这个漏洞能存在，是因为**"检查了路径"和"检查对了东西"是两件事**。
+
+`CheckCommand` 里那行 `Guard.Read(p)` 看着很像尽职——
+参数被提取了、边界被比对了、越界会被拒。但它问的问题是错的：
+
+> **"这个路径能不能读"，而不是"这个路径能不能写"。**
+
+workspace 边界下两者恰好一致，所以 100 多轮都没暴露。
+只有把 `--boundary` 切到 `global`，才现原形。
+
 ## 已知缺口（后续里程碑）
 
 - ~~会话持久化与 `--last`~~（第 4 周已完成）

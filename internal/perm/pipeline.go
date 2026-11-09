@@ -102,10 +102,25 @@ func (g *Gate) CheckCommand(ctx context.Context, cmd string) error {
 
 	// 路径边界检查：命令里的路径同样受边界约束
 	// （真实漏洞：Bash 曾可 `Get-Content ../x` 绕过 workspace 边界）
+	//
+	// 里程碑 111：**写类命令必须用 Guard.Write 而不是 Guard.Read**。
+	// 原来的实现对所有命令一律用 Read 判定，于是：
+	//   - workspace 边界下：`Remove-Item C:\Windows\win.ini` 的路径被 Read 拒 → 侥幸拦住
+	//   - **global 边界下：Read 返回 Allow（全盘可读）→ 写系统目录的命令被放行**
+	// 这与"系统保护目录写永久禁止"的承诺直接矛盾。
+	readOnly := IsReadOnlyCommand(cmd)
 	for _, p := range ExtractPaths(cmd) {
-		d := g.Guard.Read(p)
+		var d Decision
+		if readOnly {
+			d = g.Guard.Read(p)
+		} else {
+			d = g.Guard.Write(p)
+		}
 		if d == Deny {
-			return fmt.Errorf("权限拒绝：命令参数 %q 在工作区外（当前边界为 workspace）", p)
+			if readOnly {
+				return fmt.Errorf("权限拒绝：命令参数 %q 在工作区外（当前边界为 workspace）", p)
+			}
+			return fmt.Errorf("权限拒绝：命令会写入 %q（工作区外或系统保护目录）", p)
 		}
 	}
 
