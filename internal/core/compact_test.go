@@ -171,11 +171,11 @@ func TestLoopCompactsUnderBudget(t *testing.T) {
 		Model:         model,
 		Tools:         &stubRunner{outcomes: map[string]ToolOutcome{}},
 		MaxTurns:      5,
-		ContextBudget: 50, // 极小预算，强制触发压缩
+		ContextBudget: 5000, // 合理预算下触发压缩（下限 4000，见 ensureBudget）
 	})
 	// 先灌入大量历史
 	for i := 0; i < 30; i++ {
-		s.History().Append(Message{Role: RoleUser, Text: strings.Repeat("x", 200)})
+		s.History().Append(Message{Role: RoleUser, Text: strings.Repeat("x", 800)})
 		s.History().Append(Message{Role: RoleAssistant, Text: "ok"})
 	}
 	s.Run(t.Context(), "do it")

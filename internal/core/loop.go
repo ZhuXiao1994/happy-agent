@@ -87,9 +87,20 @@ func (s *Session) History() *History { return s.history }
 // ensureBudget 在请求前做上下文压缩（docs/04 §3.1）。
 // 两级：① MicroCompact（免费）② 模型摘要（付费）。
 // 返回发往模型的消息列表。
+//
+// 重要：预算过小时**不压缩**。
+// 真实缺陷：预算 800 token 时，一次 Read 的结果（~1700 token）就超出预算，
+// MicroCompact 会把所有工具结果清空，只留下那条任务消息（12 token）。
+// agent 于是"忘记"已经读过什么，每轮重复同样的读取，最后撞轮次上限。
+// 宁可超预算让 provider 报错，也不要静默破坏上下文。
+const minUsefulBudget = 4000
+
 func (s *Session) ensureBudget(ctx context.Context) ([]Message, bool) {
 	msgs := s.history.Snapshot()
 	if s.cfg.ContextBudget <= 0 {
+		return msgs, false
+	}
+	if s.cfg.ContextBudget < minUsefulBudget {
 		return msgs, false
 	}
 	if !s.compactor.NeedsCompact(msgs, s.cfg.ContextBudget) {
@@ -116,8 +127,10 @@ func (s *Session) ensureBudget(ctx context.Context) ([]Message, bool) {
 
 	after := tokensOf(s.history.Snapshot())
 	if changed {
-		s.emit(Event{Kind: EvUsage, Turn: s.turn, Usage: &UsageInfo{
-			InputTokens: after, OutputTokens: before,
+		// 注意：这是"上下文从 before 压到 after"，不是 API 用量。
+		// 早期版本借用 EvUsage 传递，导致成本统计被污染（把 token 数当成计费用量）。
+		s.emit(Event{Kind: EvCompacted, Turn: s.turn, Text: &TextDelta{
+			Delta: fmt.Sprintf("上下文已压缩：%d → %d token", before, after),
 		}})
 	}
 	return s.history.Snapshot(), changed

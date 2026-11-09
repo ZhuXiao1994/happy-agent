@@ -1164,6 +1164,65 @@ r := TurnResult{Reason: "error", Err: err, TurnsRun: turnsRun}  // Final 为空
 `TestColorEnabledRespectsEnv`：覆盖 `NO_COLOR` 任意非空值、`TERM=dumb`、
 `TERM=xterm-256color` 三种情况。
 
+## 里程碑 30 · 上下文压缩真实链路 —— 发现 2 个严重缺陷
+
+### 🔴 缺陷 1：Summarizer 从未装配
+
+`core.Summarizer`（第二级压缩：模型摘要）在 `main.go` 里**从未被赋值**——
+只在单元测试里注入过。生产环境中这一级压缩完全不存在。
+
+### 🔴 缺陷 2：预算过小时压缩会摧毁上下文
+
+极小预算（800 token）实测：394 秒后撞 200 轮上限，任务失败。
+
+加诊断看真实过程：
+
+```
+before=2269 msgs=4 target=480
+after=12 changed=true
+```
+
+复现最小场景（4 条消息）：
+
+```
+压缩前: 4 条, 1524 tokens
+压缩后: 3 条, 28 tokens
+  [0] user  text=读 README.md 并列出要点
+  [1] tool  result=[已省略]
+  [2] assistant text=好的，内容如下…
+```
+
+**任务意图留下了，但所有工具结果被清空。** agent 于是"忘记"自己读过什么，
+每轮重复同样的读取，直到撞轮次上限。
+
+一次 `Read` 的结果约 1700 token，而预算是 800——无论如何压缩都放不下，
+压缩只是白白破坏上下文。
+
+### 修复
+
+1. `main.go` 两处 LoopConfig 补上 `Summarizer: &core.Summarizer{Model: model}`
+2. 新增 `minUsefulBudget = 4000`：预算低于此值**不压缩**。
+   宁可超预算让 provider 报错，也不要静默破坏上下文。
+3. 顺带修：压缩日志原本借用 `EvUsage` 事件传 `InputTokens: after, OutputTokens: before`，
+   这会把 token 数当成 API 用量**污染成本统计**。改为 `EvCompacted` 事件。
+
+### 效果
+
+同一任务（1533 文件仓库，极小预算）：
+
+| 版本 | 耗时 | 结果 |
+|---|---|---|
+| 修复前 | 394s | 撞轮次上限，失败 |
+| 修复后 | **12.7s** | 正确列出 28 条要点 |
+
+**快 31 倍，且真正完成任务。**
+
+### 测试
+
+- `TestTinyBudgetDoesNotDestroyContext`：极小预算下工具结果仍保留
+- `TestNormalBudgetCompacts`：合理预算下压缩正常（最终 2005 token < 5000）
+- 两个既有测试用了 `ContextBudget: 50/200`——它们**测试的正是这个 bug**，已改为合理预算
+
 ## 已知缺口（后续里程碑）
 
 - ~~会话持久化与 `--last`~~（第 4 周已完成）

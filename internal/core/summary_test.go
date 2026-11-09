@@ -126,13 +126,13 @@ func TestLoopUsesSummaryWhenMicroInsufficient(t *testing.T) {
 		Model:         m,
 		Tools:         &stubRunner{outcomes: map[string]ToolOutcome{}},
 		MaxTurns:      5,
-		ContextBudget: 200,
+		ContextBudget: 5000, // 需 >= minUsefulBudget(4000) 才会压缩
 		Summarizer:    &Summarizer{Model: m},
 	})
 	// 灌入大量纯文本历史（MicroCompact 无法裁剪，必须靠摘要）
 	for i := 0; i < 40; i++ {
-		s.History().Append(Message{Role: RoleUser, Text: strings.Repeat("x", 300)})
-		s.History().Append(Message{Role: RoleAssistant, Text: strings.Repeat("y", 300)})
+		s.History().Append(Message{Role: RoleUser, Text: strings.Repeat("x", 1200)})
+		s.History().Append(Message{Role: RoleAssistant, Text: strings.Repeat("y", 1200)})
 	}
 	s.Run(context.Background(), "do it")
 
