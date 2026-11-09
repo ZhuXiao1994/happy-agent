@@ -63,3 +63,53 @@ func TestWriterAppendAfterClose(t *testing.T) {
 		t.Error("关闭后 Append 应返回错误")
 	}
 }
+
+// Append（sink 的 goroutine）与 NoteTurn（主循环）会并发。
+//
+// 局限：**这个测试无法证明竞态存在**。没有 -race（本机无 cgo）时，
+// entry 的读写太快，几乎不会真正交错；我做过变异验证（去掉 NoteTurn 的锁）
+// 它仍然通过。它只能保证"加锁后文件不会损坏"，
+// 竞态的证明需要 -race，那需要 CGO_ENABLED=1 + gcc。
+//
+// 真实场景：里程碑 92 把工具调用改成即时落盘后，sink 在别的 goroutine 里
+// 调 Append，而主循环这边同时在记轮次。原来 NoteTurn 没加锁，
+// 而 Close 又在锁内读 entry —— 三方共享同一个 entry 字段。
+func TestWriterConcurrentAppendAndNoteTurn(t *testing.T) {
+	dir := t.TempDir()
+	s := NewStore(dir, "/tmp/ws")
+	s.Ensure("/tmp/ws")
+	w, err := s.NewSession("/tmp/ws", "mock")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var wg sync.WaitGroup
+	for i := 0; i < 20; i++ {
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			_ = w.Append(Record{T: "tool_call", ID: "Read", Text: "{}"})
+		}()
+		go func() {
+			defer wg.Done()
+			w.NoteTurn("某个标题")
+		}()
+	}
+	wg.Wait()
+	w.Close()
+
+	p := filepath.Join(s.sessionsDir(), w.ID()+".jsonl")
+	data, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(data)), "\n")
+	if len(lines) != 21 { // meta + 20 条 tool_call
+		t.Fatalf("应有 21 行，实得 %d", len(lines))
+	}
+	for i, l := range lines {
+		if !strings.HasPrefix(l, "{") || !strings.HasSuffix(l, "}") {
+			t.Fatalf("第 %d 行损坏: %q", i, l)
+		}
+	}
+}

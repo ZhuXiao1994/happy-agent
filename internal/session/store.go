@@ -139,7 +139,13 @@ func (w *Writer) Append(r Record) error {
 }
 
 // NoteTurn 更新索引中的轮次与标题。
+//
+// 必须加锁：`Close` 会在锁内读 `w.entry`，而 `Append` 是被 sink 所在的
+// goroutine 调用的（里程碑 92 改成即时落盘之后）。
+// 主循环一边记轮次、sink 一边记工具调用时，两者会真的并发。
 func (w *Writer) NoteTurn(title string) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
 	w.entry.Turns++
 	if w.entry.Title == "" && title != "" {
 		w.entry.Title = truncateRunes(title, 40)
