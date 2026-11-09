@@ -57,7 +57,7 @@ func (t *Edit) Exec(ctx context.Context, raw json.RawMessage) Result {
 	}
 
 	abs := t.resolve(a.Path)
-	data, err := os.ReadFile(abs)
+	data, err := readTextFile(abs)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return Result{IsError: true, Content: fmt.Sprintf(

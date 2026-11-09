@@ -63,7 +63,7 @@ func (t *Read) Exec(ctx context.Context, raw json.RawMessage) Result {
 	}
 
 	abs := t.resolve(a.Path)
-	f, err := os.Open(abs)
+	f, err := openText(abs)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return Result{IsError: true, Content: fmt.Sprintf(
@@ -144,7 +144,7 @@ const chunkLimit = 64 * 1024
 // offset 在这里解释为"第几个字符块"（1 起）。
 func readByChunk(abs, displayPath string, offset int) Result {
 	path := displayPath
-	f, err := os.Open(abs)
+	f, err := openText(abs)
 	if err != nil {
 		return Result{IsError: true, Content: fmt.Sprintf("Error: 打开 %s 失败: %v", path, err)}
 	}
