@@ -124,23 +124,27 @@ func (s *Session) RunGoal(ctx context.Context, userText string, gcfg GoalConfig)
 
 	for {
 		outer++
-		if outer > maxOuter {
-			res := TurnResult{Reason: "max-turns", TurnsRun: outer}
-			res.Final = "（goal 达到外层轮次上限，停止）"
-			return res, false
-		}
-		if time.Now().After(deadline) {
-			res := TurnResult{Reason: "goal-timeout", TurnsRun: outer}
-			// 保留上一轮已产出的内容（不能只留提示语）
+		// goalFinish 统一带上最后一轮的产出，避免"跑了很久只拿到一句提示"。
+		goalFinish := func(reason, note string) TurnResult {
 			prev := strings.TrimSpace(lastOutput)
-			note := fmt.Sprintf("（goal 已达到时长上限 %s，停止。可以放宽 limits.goal_max_minutes 或拆分目标后重试）",
-				maxDuration)
-			if prev != "" {
+			res := TurnResult{Reason: reason, TurnsRun: outer}
+			switch {
+			case prev != "" && note != "":
 				res.Final = prev + "\n\n" + note
-			} else {
+			case prev != "":
+				res.Final = prev
+			default:
 				res.Final = note
 			}
-			return res, false
+			return res
+		}
+		if outer > maxOuter {
+			return goalFinish("max-turns", "（goal 达到外层轮次上限，停止）"), false
+		}
+		if time.Now().After(deadline) {
+			return goalFinish("goal-timeout", fmt.Sprintf(
+				"（goal 已达到时长上限 %s，停止。可以放宽 limits.goal_max_minutes 或拆分目标后重试）",
+				maxDuration)), false
 		}
 		s.hideGoalCheck = true
 		res := s.Run(ctx, userText)

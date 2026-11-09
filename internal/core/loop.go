@@ -182,39 +182,48 @@ func (s *Session) Run(ctx context.Context, userText string) TurnResult {
 	// 用途：中途超时/中止时，已产出的内容要保留，不能只留一句提示语
 	//（和「流中途断开丢内容」是同一类问题）。
 	var progress strings.Builder
+	// finish 构造终止结果，并统一把已产出的内容带上。
+	// 教训：此前只有 completed 设置 Final，其余 8 个终止点都丢弃了产出，
+	// 用户拿到"跑了 20 分钟然后一句提示语"。
+	finish := func(reason, note string) TurnResult {
+		r := TurnResult{Reason: reason, TurnsRun: turnsRun}
+		body := strings.TrimSpace(progress.String())
+		switch {
+		case body != "" && note != "":
+			r.Final = body + "\n\n" + note
+		case body != "":
+			r.Final = body
+		default:
+			r.Final = note
+		}
+		return r
+	}
 	for {
 		select {
 		case <-ctx.Done():
-			r := TurnResult{Reason: "canceled", TurnsRun: turnsRun}
+			r := finish("canceled", "")
 			s.emit(Event{Kind: EvTurnFinished, Finished: &r})
 			return r
 		default:
 		}
 
 		if turnsRun >= s.cfg.MaxTurns {
-			r := TurnResult{Reason: "max-turns", TurnsRun: turnsRun}
+			r := finish("max-turns", fmt.Sprintf("（已达轮次上限 %d，停止）", s.cfg.MaxTurns))
 			s.emit(Event{Kind: EvTurnFinished, Finished: &r})
 			return r
 		}
 
 		if time.Now().After(deadline) {
-			r := TurnResult{Reason: "turn-timeout", TurnsRun: turnsRun}
-			// 保留已产出的内容，只追加提示语
-			r.Final = strings.TrimSpace(progress.String())
-			note := fmt.Sprintf("（本轮已运行超过 %s，停止。长任务请用 goal 模式，或拆成更小的步骤）", maxDur)
-			if r.Final != "" {
-				r.Final += "\n\n" + note
-			} else {
-				r.Final = note
-			}
+			r := finish("turn-timeout", fmt.Sprintf(
+				"（本轮已运行超过 %s，停止。长任务请用 goal 模式，或拆成更小的步骤）", maxDur))
 			s.emit(Event{Kind: EvTurnFinished, Finished: &r})
 			return r
 		}
 
 		// T5：累计成本超预算则停止（默认关闭，Budget<=0 时不生效）
 		if s.cost != nil && s.cost.Exceeded() {
-			r := TurnResult{Reason: "budget-exceeded", TurnsRun: turnsRun}
-			r.Final = fmt.Sprintf("（已达成本预算上限 $%.4f，停止）", s.cost.Budget)
+			r := finish("budget-exceeded",
+				fmt.Sprintf("（已达成本预算上限 $%.4f，停止）", s.cost.Budget))
 			s.emit(Event{Kind: EvTurnFinished, Finished: &r})
 			return r
 		}
@@ -244,19 +253,22 @@ func (s *Session) Run(ctx context.Context, userText string) TurnResult {
 
 		res, err := s.callModel(ctx, req, s.turn)
 		if err != nil {
+			// 出错/取消时把**这一轮已收到的文本**并入产出。
+			// callModel 在流中途失败时会把已收内容放进 res.Text，
+			// 但正常路径的累积发生在成功之后，这里必须补一次。
+			if res.Text != "" {
+				progress.WriteString(res.Text)
+				progress.WriteString("\n")
+			}
 			// ctx 取消（用户 Ctrl+C）应报"已取消"而不是"错误"，
 			// 否则用户会以为程序出故障（docs/02 §4 T2）。
 			if ctx.Err() != nil {
-				r := TurnResult{Reason: "canceled", TurnsRun: turnsRun}
+				r := finish("canceled", "")
 				s.emit(Event{Kind: EvTurnFinished, Finished: &r})
 				return r
 			}
-			r := TurnResult{Reason: "error", Err: err, TurnsRun: turnsRun}
-			// 流中途断开等情况：已收到的部分文本必须保留。
-			// 模型可能已经写了几百字，整段丢弃对用户是纯损失。
-			if res.Text != "" {
-				r.Final = res.Text
-			}
+			r := finish("error", "")
+			r.Err = err
 			s.emit(Event{Kind: EvError, Turn: s.turn, Err: err})
 			s.emit(Event{Kind: EvTurnFinished, Finished: &r})
 			return r
@@ -350,7 +362,7 @@ func (s *Session) Run(ctx context.Context, userText string) TurnResult {
 						CallID: rest.ID, Content: "canceled by user", IsError: true,
 					}, Meta: Meta{Timestamp: now()}})
 				}
-				r := TurnResult{Reason: "aborted", TurnsRun: turnsRun}
+				r := finish("aborted", "")
 				s.emit(Event{Kind: EvTurnFinished, Finished: &r})
 				return r
 			}
@@ -367,7 +379,7 @@ func (s *Session) Run(ctx context.Context, userText string) TurnResult {
 		// T9：无进展探测（docs/02 §4, docs/11 §4.7）
 		if !progressed {
 			if stall.stalled() {
-				r := TurnResult{Reason: "no-progress", TurnsRun: turnsRun}
+				r := finish("no-progress", "（连续无进展，停止）")
 				s.emit(Event{Kind: EvTurnFinished, Finished: &r})
 				return r
 			}

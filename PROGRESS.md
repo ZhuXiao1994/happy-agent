@@ -1801,6 +1801,47 @@ r.Final = "（本轮已运行超过 30m0s，停止...）"   // ← 前面所有�
 判断：这类开放式分析工作量大是客观的，产物质量也对得起。
 但**已接近 30 分钟上限**——更复杂的任务会被截断，所以本轮修的"保留内容"很有必要。
 
+## 里程碑 43 · 终止路径完整性 —— 8 个终止点中 7 个丢内容
+
+上轮只修了 `turn-timeout`，本轮做完整矩阵。
+
+### 排查方法与结果
+
+列出所有 `TurnResult{Reason: ...}` 构造点：
+
+| 位置 | 原因 | 原状态 |
+|---|---|---|
+| loop.go:188 | `canceled`（ctx） | ❌ 丢 |
+| loop.go:195 | `max-turns` | ❌ 丢 |
+| loop.go:201 | `turn-timeout` | ✅ 上轮已修 |
+| loop.go:216 | `budget-exceeded` | ❌ 丢 |
+| loop.go:250 | `canceled`（模型侧） | ❌ 丢 |
+| loop.go:254 | `error` | ⚠️ 只带本轮不通累积 |
+| loop.go:309 | `completed` | ✅ |
+| loop.go:353 | `aborted` | ❌ 丢 |
+| loop.go:370 | `no-progress` | ❌ 丢 |
+| goal.go:128 | `max-turns` | ❌ 丢 |
+
+**9 个构造点只有 `completed` 是对的。**
+
+### 修复
+
+统一用一个 `finish(reason, note)` 闭包：把累积的 `progress` 拼在提示语前面。
+`goal.go` 用同样的 `goalFinish`。
+
+顺带修一个细节：`error` 分支此前只在 `res.Text` 上单独处理，
+没有并入 `progress` 累积——同一轮里前面几轮的产出反而丢了。
+
+### 测试
+
+`TestTerminateMaxTurnsKeepsContent` / `TestTerminateNoProgress` /
+`TestTerminateErrorKeepsContent` 三个用例分别验证对应路径。
+
+### 真实验证
+
+`max_turns=3` + 改 20 个文件：触发轮次上限，输出显示
+`[已到轮次上限，停止]`，且 20 个文件全部改完（工具调用路径不受影响）。
+
 ## 已知缺口（后续里程碑）
 
 - ~~会话持久化与 `--last`~~（第 4 周已完成）
