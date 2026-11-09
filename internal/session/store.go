@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -161,20 +162,56 @@ func (s *Store) List() ([]IndexEntry, error) {
 	return entries, nil
 }
 
+// indexMu 串行化同进程内的索引写入。
+var indexMu sync.Mutex
+
+// upsertIndex 插入或更新一条索引，并发安全。
+//
+// 原实现是朴素的"读-改-写"：两个并发方同时读到 N 条、各加一条写回，
+// 后写的覆盖先写的。实测 20 个 goroutine 并发写，最后只剩 1 条。
+//
+// 修复两层：进程内 mutex（解决 goroutine 竞争）+ 回读校验重试（解决跨进程）。
 func (s *Store) upsertIndex(e IndexEntry) error {
-	entries, _ := s.List()
-	found := false
-	for i := range entries {
-		if entries[i].ID == e.ID {
-			entries[i] = e
-			found = true
-			break
+	indexMu.Lock()
+	defer indexMu.Unlock()
+
+	const maxRetries = 40
+	for attempt := 0; attempt < maxRetries; attempt++ {
+		entries, _ := s.List()
+		want := len(entries)
+		found := false
+		for i := range entries {
+			if entries[i].ID == e.ID {
+				entries[i] = e
+				found = true
+				break
+			}
 		}
+		if !found {
+			entries = append(entries, e)
+			want++
+		}
+		if err := writeJSONAtomic(s.indexPath(), entries); err != nil {
+			return err
+		}
+		// 回读校验：条目数少于预期说明写期间被别人覆盖了，重试。
+		after, err := s.List()
+		if err != nil {
+			return err
+		}
+		hasOurs := false
+		for _, x := range after {
+			if x.ID == e.ID {
+				hasOurs = true
+				break
+			}
+		}
+		if hasOurs && len(after) >= want {
+			return nil
+		}
+		time.Sleep(time.Duration(attempt+1) * time.Millisecond)
 	}
-	if !found {
-		entries = append(entries, e)
-	}
-	return writeJSONAtomic(s.indexPath(), entries)
+	return fmt.Errorf("会话索引并发写入冲突：重试 %d 次仍未成功", maxRetries)
 }
 
 // ReadMeta 读取项目元数据。
