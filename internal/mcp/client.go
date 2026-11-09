@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"os/exec"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -83,8 +84,17 @@ func Connect(ctx context.Context, s Server) (*Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	// stderr 不能被吞掉或污染 TUI，单独丢弃（诊断可另行接文件）
-	cmd.Stderr = nil
+	// stderr 不能污染 TUI，但**也不能丢**。
+	//
+	// 真实缺陷（里程碑 78）：原来是 cmd.Stderr = nil，导致 server 起不来时
+	// 用户只看到「server 已断开」。实测一个真实 MCP server 的失败原因是：
+	//   npm error code EPERM
+	//   npm error path C:\Users\<u>\AppData\Local\npm-cache\_cacache\tmp\...
+	// 这条信息全被吞了，用户无从排查。
+	//
+	// 现在接一个环形缓冲：启动失败时回显最后若干行。
+	stderr := &ringBuffer{maxLines: 20}
+	cmd.Stderr = stderr
 
 	if err := cmd.Start(); err != nil {
 		return nil, fmt.Errorf("启动 %q 失败: %w", s.Name, err)
@@ -102,15 +112,86 @@ func Connect(ctx context.Context, s Server) (*Client, error) {
 
 	if err := c.initialize(ctx); err != nil {
 		c.Close()
+		// 把 server 的 stderr 附在错误里，否则用户只能看到"已断开"。
+		if log := stderr.String(); log != "" {
+			return nil, fmt.Errorf("%w\n  server 输出:\n%s", err, indentLines(log, "    "))
+		}
 		return nil, err
 	}
 	return c, nil
 }
 
+// ringBuffer 只保留最近若干行，避免 server 狂刷日志吃内存。
+type ringBuffer struct {
+	mu       sync.Mutex
+	lines    []string
+	partial  string
+	maxLines int
+}
+
+func (r *ringBuffer) Write(p []byte) (int, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.partial += string(p)
+	for {
+		idx := strings.IndexByte(r.partial, '\n')
+		if idx < 0 {
+			break
+		}
+		line := strings.TrimRight(r.partial[:idx], "\r")
+		r.partial = r.partial[idx+1:]
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		r.lines = append(r.lines, line)
+		if len(r.lines) > r.maxLines {
+			r.lines = r.lines[len(r.lines)-r.maxLines:]
+		}
+	}
+	return len(p), nil
+}
+
+func (r *ringBuffer) String() string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return strings.Join(r.lines, "\n")
+}
+
+// indentLines 给多行文本加统一缩进。
+func indentLines(s, prefix string) string {
+	parts := strings.Split(s, "\n")
+	for i := range parts {
+		parts[i] = prefix + parts[i]
+	}
+	return strings.Join(parts, "\n")
+}
+
 func buildEnv(extra map[string]string) []string {
-	// 基础环境只保留必要项，避免泄露全部环境变量
+	// 基础环境只保留必要项，避免泄露全部环境变量。
+	//
+	// 真实缺陷（里程碑 78）：最初只给了 PATH/SystemRoot/TEMP/HOME/USERPROFILE，
+	// 结果 npx 启动的真实 MCP server 直接失败：
+	//   npm error path C:\Users\<u>\npm-cache
+	//   npm error errno EPERM
+	// 因为缺 APPDATA 后 npm 回退了缓存目录。
+	// 这些不是敏感信息，是**进程能正常启动的最低要求**。
+	keep := []string{
+		"PATH", "Path", "PATHEXT", // 命令解析
+		"SystemRoot", "SYSTEMDRIVE", "windir", // Windows 系统路径
+		"ComSpec",               // cmd.exe（npx / .cmd 包装器依赖）
+		"TEMP", "TMP", "TMPDIR", // 临时目录
+		"HOME", "USERPROFILE", // 用户主目录
+		"APPDATA", "LOCALAPPDATA", // Windows 用户级缓存（npm/pnpm 等）
+		"XDG_CACHE_HOME", "XDG_CONFIG_HOME", // Unix 对应项
+		"LANG", "LC_ALL", // 编码/语言
+	}
 	base := []string{}
-	for _, k := range []string{"PATH", "Path", "SystemRoot", "TEMP", "TMP", "HOME", "USERPROFILE"} {
+	seen := map[string]bool{}
+	for _, k := range keep {
+		if seen[k] {
+			continue
+		}
+		seen[k] = true
 		if v, ok := lookupEnv(k); ok {
 			base = append(base, k+"="+v)
 		}

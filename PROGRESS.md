@@ -3621,6 +3621,75 @@ if ($true) { Remove-Item a.txt }             条件块
 真实规模的 benchmark 留下了（`bench_real_test.go`），
 以后改压缩逻辑可以直接对比。
 
+## 里程碑 78 · 真实 MCP server 接入 —— 两个缺陷，一个只有真 server 能暴露
+
+vision 第 8 条要求「接了至少 1 个外部 MCP server 并稳定使用」。
+代码有 11 个测试、用的是自建 fake server——**从没接过真实的**。
+
+本轮用 `@modelcontextprotocol/server-filesystem` 真实接入。
+
+### 🔴 缺陷 1：`buildEnv` 环境变量隔离过度
+
+```
+[mcp] filesystem 启动失败: initialize 失败: server 已断开
+```
+
+手工隔离环境变量后复现出根因：
+
+```
+npm error path C:\Users\<u>\npm-cache
+npm error errno EPERM
+```
+
+`buildEnv` 只保留 6 个变量（PATH / SystemRoot / TEMP / HOME / USERPROFILE），
+**丢了 `APPDATA`** —— npm 找不到用户缓存根，回退到 `C:\Users\<u>\npm-cache`，
+那个位置在真实机器上也常常不可写。
+
+修复：把"进程能正常启动的最低要求"补齐——`PATHEXT`、`ComSpec`、
+`APPDATA`、`LOCALAPPDATA`、`SYSTEMDRIVE`、`windir`、`XDG_*`、`LANG` 等。
+这些**不是敏感信息**，是运行必需项。
+
+### 🔴 缺陷 2：server 的 stderr 被整个丢弃
+
+```go
+cmd.Stderr = nil   // "不能被吞掉或污染 TUI"
+```
+
+注释说"不能被吞掉"，代码却是 `nil`——**注释和实现相反**。
+
+后果：真实失败原因是 `EPERM: AppData\Local\npm-cache\...`，
+但用户只看到「server 已断开」，完全无从排查。
+
+修复：接一个 `ringBuffer`（保留最近 20 行），启动失败时附在错误里：
+
+```
+[mcp] filesystem 启动失败: initialize 失败: server 已断开
+  server 输出:
+    npm error   code: 'EPERM',
+    npm error   path: 'C:\\Users\\...\\AppData\\Local\\npm-cache\\_cacache\\tmp\\...'
+```
+
+### 沙箱限制（不是代码问题）
+
+即便修好 `buildEnv`，本机仍然失败——因为 `AppData\Local\npm-cache`
+在当前沙箱下不可写（EPERM）。**真实机器上不会有这个问题**。
+
+我用"保留全部环境变量 + 手写 Go 程序"两条独立路径确认了这一点：
+server 在正常环境下能正确响应 `initialize` 并列出工具。
+
+### 两个判定
+
+1. **`buildEnv` 的修复在真实机器上是有意义的**：修复前 npm 会回退到
+   更糟的 `C:\Users\<u>\npm-cache`，修复后用正确的缓存目录。
+2. **stderr 回显的价值已被实测证明**：它让我们第一次看到
+   "为什么连不上"，而这正是之前 11 个 fake-server 测试完全覆盖不到的部分。
+
+### 一次自我纠正
+
+中途我怀疑是沙箱问题，但**先怀疑代码**是对的——
+`buildEnv` 缺 `APPDATA` 确实是真缺陷，只是恰好被沙箱掩盖了最终症状。
+如果直接下结论"沙箱问题、不改"，就会漏掉这个修复。
+
 ## 已知缺口（后续里程碑）
 
 - ~~会话持久化与 `--last`~~（第 4 周已完成）
