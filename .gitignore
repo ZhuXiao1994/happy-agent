@@ -45,3 +45,4 @@ ab1-result.json
 # 测试残留
 /outside/
 /inside/
+bashleak-*/

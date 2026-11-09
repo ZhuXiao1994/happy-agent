@@ -5934,6 +5934,73 @@ _ = abs
 这轮**没有发现新缺陷**，代码零改动。e2e 判据整体质量不错，
 最弱的一个（MCP 挂起）也靠硬指标兜住了。
 
+## 里程碑 117 · 换方向查资源 —— 抓到一个真实的 goroutine 泄漏
+
+权限那条线两轮空手，这轮换到**资源与生命周期**：文件句柄、goroutine、进程。
+
+### 前三次怀疑，三次都是我自己错
+
+| 怀疑 | 查证结果 |
+|---|---|
+| `grep.go` 里 `defer f.Close()` 在 `WalkDir` 回调内会累积 | **否**：`defer` 属于匿名函数作用域，回调返回时就执行（写了小程序验证，执行顺序 `[0 1 2]`）|
+| `bash.go` 里 `waitDone <- cmd.Wait()` 会永久阻塞 | **否**：channel 缓冲为 1，即使无人接收也能发出去 |
+| `store.go` 里 `NoteTurn` 之类 | 上轮已确认，不是竞态 |
+
+前两次都是我"看着像"就直接下判断，和里程碑 105 犯的错一样。
+
+### 第四次：用 `runtime.NumGoroutine` 实测，抓到了
+
+```go
+// 8 次必然超时的 Bash 命令
+b.Exec(ctx, `{"command":"ping -n 200 127.0.0.1"}`)
+
+goroutine: 3 → 11（差 8）
+goroutine: 3 → 14（差 11）    ← 两次都涨了
+```
+
+而且连测试的 `t.TempDir()` 都清理失败：`The process cannot access the file because it is being used by another process`。
+
+### 根因：`taskkill` 对已退出的 pid 会白等几十秒
+
+`bash.go` 超时路径原来是：
+
+```go
+_ = cmd.Process.Kill()          // 异步
+pid := cmd.Process.Pid
+go killResidualTree(pid)        // 立刻对同一个 pid 跑 taskkill /T /F
+```
+
+而 `Kill()` 是异步的，`taskkill` 启动时那个 pid 已经没了。实测：
+
+| 场景 | `taskkill /T /F` 耗时 |
+|---|---|
+| 对**已退出**的 pid | **5.7 秒** |
+| `ping -n 200` 超时场景 | **28 秒** |
+
+每个卡住的 `taskkill` 就是一个卡住的 goroutine。反复超时就堆积。
+
+### 修复
+
+1. `killResidualTree` 里给 `taskkill` 加 **2 秒超时**（`exec.CommandContext`）
+2. 超时路径改成：先等主进程真的退出（`<-waitDone`），再交给后台清理；
+   确实等不到（2 秒）也照样清理，但两处都只清一次
+
+### 验证
+
+```
+修复前: goroutine 3 → 11（涨 8）   或 3 → 14（涨 11）
+修复后: goroutine 4 → 2（差 -2）
+```
+
+**完全不涨了。**
+
+### 这轮的教训
+
+我对同一个文件（`bash.go`）先后做出两个错误判断（缓冲 channel 那段、`defer` 作用域那段），
+直到**改用可量化的观测**（`NumGoroutine`）才定位到真问题。
+
+> **推理能排除怀疑，但只有测量能发现泄漏。**
+
 ## 已知缺口（后续里程碑）
 
 - ~~会话持久化与 `--last`~~（第 4 周已完成）

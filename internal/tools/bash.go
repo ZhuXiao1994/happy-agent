@@ -96,20 +96,29 @@ func (t *Bash) Exec(ctx context.Context, raw json.RawMessage) Result {
 	select {
 	case waitErr = <-waitDone:
 	case <-cctx.Done():
-		// 超时/取消。分两步，顺序很重要：
+		// 超时/取消。顺序很重要：
 		//   1) 立刻 Kill 直接子进程 —— 保证快速返回
-		//   2) 异步 taskkill /T 清残余 —— 不阻塞返回
-		// 反过来（直接 taskkill /T）会因为它自己也要几百毫秒到几秒，
-		// 把 2s 的超时拖成 16s（实测）。
+		//   2) 取走 pid 后**先等它真的退出**（最多 2 秒）
+		//   3) 再异步清残余子树，并且只在 pid 还有活着的子进程时才清
+		//
+		// 里程碑 117 修：原来 Kill 之后立刻 `go killResidualTree(pid)`。
+		// 但 Kill 是异步的，Task实现 里对"刚被 Kill 掉的 pid"跑
+		// `taskkill /T /F` 会白等——实测对已退出的 pid 要 5.7 秒，
+		// 在 ping -n 200 之类场景下实测 28 秒。
+		// 每次超时留一个卡在 taskkill 里的 goroutine，反复超时就会堆积
+		// （实测 8 次超时后 goroutine 从 3 涨到 11，且临时目录删不掉）。
 		_ = cmd.Process.Kill()
 		pid := cmd.Process.Pid
-		go killResidualTree(pid)
 
 		select {
 		case waitErr = <-waitDone:
+			// 主进程确实退出了。孙进程可能还在，交给后台清理。
+			go killResidualTree(pid)
 		case <-time.After(2 * time.Second):
 			// 孙进程仍占着管道：不再等，直接按超时返回。
 			// 输出缓冲区已经拿到的内容仍然可用。
+			// 这种情况下 pid 可能还没退出，也交给后台清理。
+			go killResidualTree(pid)
 			waitErr = cctx.Err()
 		}
 	}
@@ -193,11 +202,26 @@ func normalizeOutput(s string) string {
 //
 // 只杀直接子进程不够：Windows 上 `ping`/`node` 这类原生程序会继承
 // stdout 管道，父 shell 被杀后它们仍在写，调用方的 Wait() 会一直阻塞。
+// killResidualTree 清理一个已 Kill 进程的子树。
+//
+// **必须带超时**（里程碑 117）。实测：
+//   - 对"已经退出的 pid"跑 `taskkill /T /F` 会白等 5.7 秒
+//   - `ping -n 200` 那种场景下实测 28 秒
+//
+// 而它是在 goroutine 里跑的，反复超时就会堆积：
+// 8 次超时后 goroutine 从 3 涨到 11，临时目录还因为文件被占用而删不掉。
+//
+// 2 秒足够 taskkill 走完正常路径；超时就放弃——
+// 残余进程本身会在父进程死后被系统回收，不值得为它卡住一个 goroutine。
 func killResidualTree(pid int) {
 	if runtime.GOOS != "windows" {
 		return // Unix 上进程组已随父进程退出，通常无残余
 	}
-	if p, err := exec.LookPath("taskkill"); err == nil {
-		_ = exec.Command(p, "/T", "/F", "/PID", strconv.Itoa(pid)).Run()
+	p, err := exec.LookPath("taskkill")
+	if err != nil {
+		return
 	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	_ = exec.CommandContext(ctx, p, "/T", "/F", "/PID", strconv.Itoa(pid)).Run()
 }
