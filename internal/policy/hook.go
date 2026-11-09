@@ -64,7 +64,18 @@ func (h *Hook) Before(ctx context.Context, name string, args json.RawMessage) er
 		}
 		return nil
 	}
-	return nil
+
+	// 非内置工具（MCP）：一律需要确认。
+	//
+	// 缺陷来源（里程碑 83）：这里原本直接 return nil，
+	// 于是**所有 MCP 工具都跳过了权限检查**——default 模式下
+	// 也能无确认调用外部进程提供的任意工具。
+	// docs/09 §7 明确要求「MCP 工具一律需要确认」。
+	preview := ""
+	if len(args) <= 200 {
+		preview = string(args)
+	}
+	return h.Gate.CheckForeignTool(ctx, name, path, preview)
 }
 
 // After 目前无额外处理（快照已在执行前保存）。

@@ -163,3 +163,22 @@ func dirOf(p string) string {
 
 // ErrUserStop 表示用户在确认框里选择了"拒绝并停止"（docs/05 §5.2 / docs/02 T7）。
 var ErrUserStop = errors.New("用户拒绝并停止")
+
+// CheckForeignTool 对"非内置工具"（目前指 MCP 工具）做权限判定。
+//
+// 依据 docs/09 §7：MCP 工具**一律需要确认**，不享受内置工具的宽松策略。
+// 理由：内置工具的行为是已知的；MCP 工具能做什么由外部进程决定，
+// 我们只能看到它声明的 schema，看不到真实副作用。
+//
+// 缺陷来源（里程碑 83）：hook.Before 只处理 Bash/Edit/Write/Read 四个名字，
+// 其余一律 return nil —— **所有 MCP 工具完全跳过了权限检查**，
+// default 模式下也能无确认执行任意外部工具。
+//
+// yolo / goal 模式仍跳过确认（用户明确选择了"别问我"），与内置工具一致。
+func (g *Gate) CheckForeignTool(ctx context.Context, tool, target, preview string) error {
+	if g.Mode == ModeYolo || g.Mode == ModeGoal {
+		return nil
+	}
+	return g.ask(ctx, tool, target,
+		"外部工具（MCP）：行为由外部进程决定，无法预先判断副作用", preview, "medium")
+}
