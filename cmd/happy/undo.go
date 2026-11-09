@@ -119,6 +119,7 @@ func (u *undoStack) Undo(n int) (int, error) {
 		return 0, fmt.Errorf("没有可回滚的改动")
 	}
 	restored := 0
+	var conflicts []string
 	for i := 0; i < n; i++ {
 		group := u.turns[len(u.turns)-1]
 		u.turns = u.turns[:len(u.turns)-1]
@@ -130,6 +131,19 @@ func (u *undoStack) Undo(n int) (int, error) {
 				continue
 			}
 			seen[e.Path] = true
+			// 冲突检测：agent 改完之后是否又被外部改过？
+			// 若有，恢复会静默覆盖别人的修改——跳过并计入冲突，不擅自覆盖。
+			// 优先用持久化的 e.AfterHash（跨进程有效），退回内存表。
+			expected := e.AfterHash
+			if expected == "" {
+				expected = u.snap.AfterHash(e.Path)
+			}
+			if expected != "" {
+				if modified, err := session.ModifiedSince(e.Path, expected); err == nil && modified {
+					conflicts = append(conflicts, filepath.Base(e.Path))
+					continue
+				}
+			}
 			if err := u.snap.Restore(e); err != nil {
 				u.save()
 				return restored, err
@@ -138,6 +152,11 @@ func (u *undoStack) Undo(n int) (int, error) {
 		}
 	}
 	u.save()
+	if len(conflicts) > 0 {
+		return restored, fmt.Errorf(
+			"%d 个文件在 agent 改动后又被外部修改过，已跳过以免覆盖：%v",
+			len(conflicts), conflicts)
+	}
 	return restored, nil
 }
 
@@ -150,4 +169,27 @@ func (u *undoStack) Depth() int {
 		d++
 	}
 	return d
+}
+
+// FinalizeTurn 在一轮结束时调用：把每个被改文件"此刻"的哈希回填到快照条目。
+// 这样跨进程 /undo 也能判断"agent 改完之后是否又被外部改过"。
+func (u *undoStack) FinalizeTurn() {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	for _, e := range u.current {
+		if h, err := session.HashFile(e.Path); err == nil {
+			e.AfterHash = h
+		}
+	}
+	for _, g := range u.turns {
+		for _, e := range g {
+			if e.AfterHash != "" {
+				continue
+			}
+			if h, err := session.HashFile(e.Path); err == nil {
+				e.AfterHash = h
+			}
+		}
+	}
+	u.save()
 }

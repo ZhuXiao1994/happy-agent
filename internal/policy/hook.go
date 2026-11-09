@@ -68,7 +68,26 @@ func (h *Hook) Before(ctx context.Context, name string, args json.RawMessage) er
 }
 
 // After 目前无额外处理（快照已在执行前保存）。
-func (h *Hook) After(ctx context.Context, name string, args json.RawMessage, res tools.Result) {}
+func (h *Hook) After(ctx context.Context, name string, args json.RawMessage, res tools.Result) {
+	// 写入成功后记录文件的新内容哈希，供 /undo 判断"之后是否又被外部改过"。
+	if res.IsError || h.Snap == nil {
+		return
+	}
+	if name != "Edit" && name != "Write" {
+		return
+	}
+	p, err := extractPath(args)
+	if err != nil || p == "" {
+		return
+	}
+	abs := p
+	if h.Root != "" && !filepath.IsAbs(p) {
+		abs = filepath.Join(h.Root, p)
+	}
+	if hash, err := session.HashFile(abs); err == nil {
+		h.Snap.SetAfterHash(abs, hash)
+	}
+}
 
 func (h *Hook) snapshotOnce(abs string) {
 	if h.Snap == nil || h.saved[abs] {

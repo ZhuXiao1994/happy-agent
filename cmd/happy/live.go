@@ -118,6 +118,10 @@ func (l *liveSession) Run(ctx context.Context, text string) core.TurnResult {
 			_ = l.store.SetLast(w.ID())
 		}
 	}
+	// 本轮结束：回填"agent 改完后"的文件哈希，供之后 /undo 做冲突检测。
+	if l.undo != nil {
+		l.undo.FinalizeTurn()
+	}
 	return res
 }
 

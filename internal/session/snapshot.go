@@ -14,11 +14,14 @@ import (
 type Snapshot struct {
 	Root string // 快照存储根目录
 	sess string // 会话 id
+	// afterHash 记录每个文件"最近一次 agent 写入后"的内容哈希（按绝对路径）。
+	// 由 policy.Hook.After 填充，供 /undo 判断冲突。
+	afterHash map[string]string
 }
 
 // NewSnapshot 创建快照管理器。
 func NewSnapshot(root, sessionID string) *Snapshot {
-	return &Snapshot{Root: root, sess: sessionID}
+	return &Snapshot{Root: root, sess: sessionID, afterHash: map[string]string{}}
 }
 
 // Entry 是一次快照记录。
@@ -28,6 +31,12 @@ type Entry struct {
 	Backup  string    `json:"backup"`  // 备份文件路径（Existed=false 时为空）
 	Size    int64     `json:"size"`
 	At      time.Time `json:"at"`
+	// SavedHash 是保存快照时文件内容的 sha256（Existed=false 时为空）。
+	SavedHash string `json:"savedHash,omitempty"`
+	// AfterHash 是 agent 写入完成后的文件内容 sha256。
+	// /undo 前用它判断"这次改动之后是否又被外部改过"——
+	// 若当前内容 != AfterHash，说明有人在我们之后动过文件，恢复会覆盖别人。
+	AfterHash string `json:"afterHash,omitempty"`
 }
 
 func (s *Snapshot) dir() string {
@@ -57,6 +66,8 @@ func (s *Snapshot) Save(path string) (*Entry, error) {
 	if err != nil {
 		return nil, err
 	}
+	h := sha256.Sum256(data)
+	entry.SavedHash = hex.EncodeToString(h[:])
 	sum := sha256.Sum256([]byte(abs))
 	base := hex.EncodeToString(sum[:8])
 	// 找一个未被占用的备份名
@@ -79,6 +90,10 @@ func (s *Snapshot) Save(path string) (*Entry, error) {
 }
 
 // Restore 回滚一条快照。
+//
+// 注意：不做"文件是否被外部改动"的检查——快照是在写入**前**保存的，
+// 恢复时文件必然已是改动后的状态，无法用内容哈希区分"agent 改的"和"别人改的"。
+// 调用方（/undo）应在恢复前用 ModifiedSince + AfterHash 自行判断。
 func (s *Snapshot) Restore(e *Entry) error {
 	if !e.Existed {
 		if err := os.Remove(e.Path); err != nil && !os.IsNotExist(err) {
@@ -91,4 +106,42 @@ func (s *Snapshot) Restore(e *Entry) error {
 		return fmt.Errorf("读取备份失败: %w", err)
 	}
 	return os.WriteFile(e.Path, data, 0o644)
+}
+
+// SetAfterHash 记录某个文件在 agent 写入后的内容哈希。
+func (s *Snapshot) SetAfterHash(abs, hash string) {
+	if s.afterHash == nil {
+		s.afterHash = map[string]string{}
+	}
+	s.afterHash[abs] = hash
+}
+
+// AfterHash 返回记录过的"agent 写入后"哈希。
+func (s *Snapshot) AfterHash(abs string) string {
+	if s.afterHash == nil {
+		return ""
+	}
+	return s.afterHash[abs]
+}
+
+// HashFile 返回文件内容的 sha256 十六进制串。
+func HashFile(path string) (string, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return "", err
+	}
+	h := sha256.Sum256(data)
+	return hex.EncodeToString(h[:]), nil
+}
+
+// ModifiedSince 判断文件内容是否与给定哈希不同（用于 /undo 冲突检测）。
+func ModifiedSince(path, expectedHash string) (bool, error) {
+	if expectedHash == "" {
+		return false, nil
+	}
+	cur, err := HashFile(path)
+	if err != nil {
+		return false, err
+	}
+	return cur != expectedHash, nil
 }
