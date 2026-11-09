@@ -83,6 +83,7 @@ func (s *Store) Ensure(workspace string) error {
 type Writer struct {
 	store *Store
 	id    string
+	mu    sync.Mutex // 保护 file 写入：sink 可能在别的 goroutine 里调 Append
 	file  *os.File
 	entry IndexEntry
 }
@@ -116,11 +117,20 @@ func (s *Store) NewSession(workspace, model string) (*Writer, error) {
 func (w *Writer) ID() string { return w.id }
 
 // Append 追加一条记录并落盘。
+// Append 追加一条记录。
+//
+// 里程碑 92 起工具调用改为即时落盘，Append 会被 sink 所在的 goroutine
+// 与主循环并发调用——不加锁会让 JSONL 行交错、整份记录不可解析。
 func (w *Writer) Append(r Record) error {
 	r.At = time.Now().Format(time.RFC3339)
 	b, err := json.Marshal(r)
 	if err != nil {
 		return err
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.file == nil {
+		return fmt.Errorf("会话文件已关闭")
 	}
 	if _, err := w.file.Write(append(b, '\n')); err != nil {
 		return err
@@ -139,9 +149,12 @@ func (w *Writer) NoteTurn(title string) {
 
 // Close 关闭并更新索引。
 func (w *Writer) Close() error {
+	w.mu.Lock()
 	if w.file != nil {
 		w.file.Close()
+		w.file = nil // 关闭后再 Append 会返回明确错误，而不是写到已关闭的句柄上
 	}
+	w.mu.Unlock()
 	return w.store.upsertIndex(w.entry)
 }
 

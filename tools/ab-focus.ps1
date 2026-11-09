@@ -56,11 +56,15 @@ foreach ($cfg in @("off", "on")) {
         $env:HAPPY_HOME = $homeDir
 
         # 直接调用 + 重定向：cmd / Start-Process 传中文多词 prompt 会被按空格截断
+        # 在 Job 内用 cmd 重定向：
+        #   - 变量已在 PowerShell 侧展开，传的是完整带引号的单个参数 → 中文不会被截
+        #   - cmd 的 > 是字节级复制 → UTF-8 原样落盘，不会变 GBK 乱码
+        # （直接用 & $exe *> $file 会让输出经过 PowerShell 编码层，读回来是乱码）
         $job = Start-Job -ScriptBlock {
-            param($exe, $root, $f, $p, $h, $of)
-            $env:HAPPY_HOME = $h
+            param($exe, $root, $f, $p, $hh, $ofile)
+            $env:HAPPY_HOME = $hh
             $env:NO_COLOR = "1"
-            & $exe --root $root --yolo $f $p *> $of
+            cmd /c "`"$exe`" --root `"$root`" --yolo $f `"$p`" > `"$ofile`" 2>&1"
         } -ArgumentList $happy, $ws, $flag, $task.Prompt, $homeDir, $outFile
         $sw = [Diagnostics.Stopwatch]::StartNew()
         $finished = $proc.WaitForExit($timeout * 1000)

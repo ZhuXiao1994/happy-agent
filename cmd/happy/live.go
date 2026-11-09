@@ -119,14 +119,12 @@ func (l *liveSession) Run(ctx context.Context, text string) core.TurnResult {
 		res = s.Run(turnCtx, text)
 	}
 
-	// 记录工具调用与结果，然后记录 assistant 输出
+	// 记录 assistant 输出。
+	//
+	// 工具调用已在 RecordToolEvent 里即时落盘（里程碑 92），
+	// 这里不再批量补写——否则会被强制终止时丢数据，
+	// 而且会导致重复记录。
 	if w != nil {
-		l.toolRecMu.Lock()
-		recs := append([]session.Record(nil), l.toolRecs...)
-		l.toolRecMu.Unlock()
-		for _, tr := range recs {
-			l.recAppend(w, tr)
-		}
 		w.NoteTurn(text)
 		l.recAppend(w, session.Record{T: "assistant", Text: res.Final, Reason: res.Reason})
 		if l.store != nil {
@@ -310,8 +308,18 @@ func shortTime(iso string) string {
 // errUserCancel 标记"用户主动取消"，与内部取消区分（docs/11 §4.6）。
 var errUserCancel = errors.New("canceled by user")
 
-// RecordToolEvent 由 sink 调用，收集本轮工具调用供落盘。
+// RecordToolEvent 由 sink 调用，记录工具调用。
+//
+// 里程碑 92 改为**即时落盘**：原来只往内存缓冲，Run 结束时统一写。
+// 但长任务被 Ctrl+C / 超时强制终止时，进程来不及走到收尾逻辑，
+// 缓冲里的 tool_call/tool_result 全部丢失——
+// 实测样本里有 3016 字节的实际产出，会话记录却只有 294 字节（0 次调用）。
+// 用户 /resume 后看不到做过什么。
 func (l *liveSession) RecordToolEvent(e core.Event) {
+	l.mu.Lock()
+	w := l.writer
+	l.mu.Unlock()
+
 	switch e.Kind {
 	case core.EvToolStart:
 		if e.ToolStart != nil {
@@ -321,6 +329,12 @@ func (l *liveSession) RecordToolEvent(e core.Event) {
 				ID: e.ToolStart.Name, Text: e.ToolStart.Args,
 			})
 			l.toolRecMu.Unlock()
+			if w != nil {
+				l.recAppend(w, session.Record{
+					T: "tool_call", CallID: e.ToolStart.CallID,
+					ID: e.ToolStart.Name, Text: e.ToolStart.Args,
+				})
+			}
 		}
 	case core.EvToolEnd:
 		if e.ToolEnd != nil {
@@ -331,6 +345,13 @@ func (l *liveSession) RecordToolEvent(e core.Event) {
 				IsError: e.ToolEnd.IsError,
 			})
 			l.toolRecMu.Unlock()
+			if w != nil {
+				l.recAppend(w, session.Record{
+					T: "tool_result", CallID: e.ToolEnd.CallID,
+					ID: e.ToolEnd.Name, Content: e.ToolEnd.Content,
+					IsError: e.ToolEnd.IsError,
+				})
+			}
 		}
 	}
 }
