@@ -110,7 +110,31 @@ func (t *Read) Exec(ctx context.Context, raw json.RawMessage) Result {
 	if shown == 0 {
 		return Result{Content: fmt.Sprintf("(文件 %s 从第 %d 行起没有内容)", a.Path, offset)}
 	}
-	return Result{Content: b.String()}
+	return Result{Content: withSecretWarning(a.Path, b.String())}
+}
+
+// withSecretWarning 在读到敏感文件时加一行提醒（docs/05 §4 S12）。
+// 只提醒不拦截：用户可能确实需要读自己的 .env 来排查配置。
+func withSecretWarning(path, content string) string {
+	base := strings.ToLower(filepath.Base(path))
+	secret := false
+	switch base {
+	case ".env", ".env.local", ".env.production", ".env.development",
+		"id_rsa", "id_ed25519", "id_ecdsa", ".npmrc", ".pypirc", "credentials",
+		".netrc", ".pgpass", ".git-credentials":
+		secret = true
+	}
+	if !secret {
+		switch strings.ToLower(filepath.Ext(base)) {
+		case ".pem", ".key", ".pfx", ".p12":
+			secret = true
+		}
+	}
+	if !secret {
+		return content
+	}
+	return "[注意] 这可能包含凭据/密钥，内容会进入模型上下文与本地会话记录。" +
+		"请确认用途；长期保存建议用环境变量或密钥管理。\n" + content
 }
 
 // chunkLimit 是降级读取时单次返回的最大字符数。

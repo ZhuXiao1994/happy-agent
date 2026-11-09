@@ -10,6 +10,7 @@ import (
 	"runtime"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // Bash 执行 shell 命令（docs/03 §7）。
@@ -141,5 +142,15 @@ func shellFor() (exe string, flags []string) {
 // normalizeOutput 处理换行与编码问题（GBK 回退见 docs/03 §7.3）。
 func normalizeOutput(s string) string {
 	s = strings.ReplaceAll(s, "\r\n", "\n")
+	// S13：Windows 上 cmd/type 等老工具常输出 GBK 而非 UTF-8。
+	// 本项目零依赖（不引入 x/text），没法做 GBK→UTF-8 转换，
+	// 但至少要让模型知道"这段是乱码，别当内容理解"，并给出解决办法。
+	if !utf8.ValidString(s) {
+		return "[注意] 输出不是合法的 UTF-8（很可能是 GBK/ANSI 编码的中文）。\n" +
+			"下面是原始字节，请勿据此判断内容；需要正确中文请改用 PowerShell 的 " +
+			"`Get-Content -Encoding UTF8`，或在命令前加 " +
+			"`[Console]::OutputEncoding=[System.Text.Encoding]::UTF8`。\n" +
+			"---- 原始输出开始 ----\n" + s
+	}
 	return s
 }
