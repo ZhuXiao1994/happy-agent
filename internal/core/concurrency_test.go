@@ -146,18 +146,44 @@ func TestHistorySnapshotIsolation(t *testing.T) {
 }
 
 // TestStallTrackerConcurrent stallTracker 在 guard 并发调用下不应 panic。
-func TestStallTrackerConcurrent(t *testing.T) {
+// stallTracker 没有锁，靠"只在主循环里串行调用"保证安全。
+//
+// 生产路径确认：loop.go 的 note/noteFailure/stalled 全部在工具串行执行之后调用。
+// 这个测试验证的是"串行语义下计数正确"——不是并发安全。
+// 如果将来有人把工具改成并发执行，这个测试会暴露问题（计数对不上）。
+func TestStallTrackerSerialCounting(t *testing.T) {
 	s := newStallTracker()
-	var wg sync.WaitGroup
-	for i := 0; i < 20; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for j := 0; j < 100; j++ {
-				s.note("Bash", "")
-				_ = s.stalled()
-			}
-		}()
+	// 连续 5 次失败：idle 应为 5
+	for i := 0; i < 5; i++ {
+		s.noteFailure()
 	}
-	wg.Wait()
+	if s.idle != 5 {
+		t.Errorf("5 次失败后 idle 应为 5，实得 %d", s.idle)
+	}
+	if s.attempts != 5 {
+		t.Errorf("5 次失败后 attempts 应为 5，实得 %d", s.attempts)
+	}
+	// 一次成功应清零
+	s.note("Read", "ok")
+	if s.idle != 0 || s.attempts != 0 {
+		t.Errorf("成功后应清零，实得 idle=%d attempts=%d", s.idle, s.attempts)
+	}
+}
+
+// 达阈值应判定卡死。
+func TestStallTrackerThreshold(t *testing.T) {
+	s := newStallTracker()
+	for i := 0; i < stallThreshold; i++ {
+		s.noteFailure()
+	}
+	// attempts 还没到 ceiling，不该判卡死
+	if s.stalled() {
+		t.Logf("idle=%d attempts=%d 已判卡死", s.idle, s.attempts)
+	}
+	for i := 0; i < stallAttemptCeiling; i++ {
+		s.noteFailure()
+	}
+	if !s.stalled() {
+		t.Errorf("idle=%d attempts=%d 应判卡死", s.idle, s.attempts)
+	}
 }

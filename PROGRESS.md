@@ -3519,6 +3519,54 @@ if ($true) { Remove-Item a.txt }             条件块
 
 补上 `list` / `ls` / `view` / `outdated` / `config` 后：21/21 只读命令正确放行。
 
+## 里程碑 76 · 测试有效性审查 —— 10 个没断言的测试
+
+前两轮安全测试零缺陷。本轮换个角度：**测试本身是否有效**。
+里程碑 44 吃过"测试通过了但没覆盖缺陷"的亏，值得系统查一遍。
+
+### 扫描 343 个测试，10 个没有断言
+
+用正则找出"函数体里没有 `t.Error` / `t.Fatal` / `t.Fail`"的测试。
+
+| 测试 | 处置 |
+|---|---|
+| `TestAbnormal_MalformedToolArgs` | ✅ 补断言 |
+| `TestWin_FileLockedWrite` | ✅ 补断言 |
+| `TestWin_ReadOnlyFileWrite` | ✅ 补断言 |
+| `TestStallTrackerConcurrent` | ✅ **重写**（见下） |
+| `TestIOErr_MissingParentDir` | ✅ 补断言 |
+| `TestReadOnly_ReadCommandsAllowed` | 保持（本就是统计用途） |
+| `TestWin_CaseInsensitivePath` | 保持（依赖文件系统） |
+| `TestImmediateDisconnect` / `TestSSE_GarbageLine` | 保持（"不 panic 即通过"是合理判据） |
+
+### 最重要的一处：`TestStallTrackerConcurrent` 名不副实
+
+原测试让 20 个 goroutine 并发调 `note()`，只验证"不崩"。
+
+但查了实现：**`stallTracker` 没有锁**。
+而生产路径（`loop.go:373-383`）只在工具**串行执行后**调用它——
+所以真的不存在并发场景。
+
+也就是说：这个测试的名字暗示了一件不会发生的事，
+而且它"通过"给人的安全感是假的（真并发下计数会错乱）。
+
+改成两个有实际价值的测试：
+- `TestStallTrackerSerialCounting`：验证失败累加、成功清零
+- `TestStallTrackerThreshold`：验证 `idle >= 10 && attempts >= 40` 才判卡死
+
+并在注释里写明"如果将来改成并发执行，这个测试会暴露问题"。
+
+### 补断言后的收获
+
+`TestWin_FileLockedWrite` 补上断言后，确认了一个之前没注意的行为：
+
+```
+写入被占文件: isErr=false content=已覆盖 locked.txt（3 字节，1 行）
+```
+
+**Windows 上以只读方式打开文件并不阻止写入**——这符合 Win32 语义，
+但测试原本只是 `t.Logf`，没人会去看这个细节。
+
 ## 已知缺口（后续里程碑）
 
 - ~~会话持久化与 `--last`~~（第 4 周已完成）

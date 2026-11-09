@@ -177,7 +177,13 @@ func TestWin_FileLockedWrite(t *testing.T) {
 	defer f.Close()
 
 	res := runWrite(t, dir, "locked.txt", "new")
-	// 结果不重要，关键是**不能 panic**
+	// 关键在于：无论成功还是失败，都不能静默——成功要给出确认，失败要给出原因。
+	if res.Content == "" {
+		t.Error("写入被占用文件时不应返回空结果")
+	}
+	if res.IsError && !strings.Contains(res.Content, "失败") {
+		t.Errorf("失败时应说明原因，实得: %s", res.Content)
+	}
 	t.Logf("写入被占文件: isErr=%v content=%s", res.IsError, strings.TrimSpace(res.Content))
 }
 
@@ -189,6 +195,13 @@ func TestWin_ReadOnlyFileWrite(t *testing.T) {
 
 	res := runWrite(t, dir, "ro.txt", "new")
 	t.Logf("写只读文件: isErr=%v content=%s", res.IsError, strings.TrimSpace(res.Content))
+	// 只读文件必须报错，且说明原因（不能假装写成功）
+	if !res.IsError {
+		t.Error("写只读文件应失败")
+	}
+	if !strings.Contains(res.Content, "权限") && !strings.Contains(res.Content, "只读") {
+		t.Errorf("应说明是权限/只读问题，实得: %s", res.Content)
+	}
 	// 清理：Windows 上只读文件需要先改权限才能删
 	os.Chmod(p, 0o644)
 }

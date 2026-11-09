@@ -54,4 +54,11 @@ func TestIOErr_MissingParentDir(t *testing.T) {
 	args, _ := json.Marshal(map[string]any{"path": "no/such/dir/a.txt", "content": "x"})
 	res := w.Exec(context.Background(), args)
 	t.Logf("父目录缺失: isErr=%v %s", res.IsError, res.Content)
+	if !res.IsError {
+		t.Fatal("父目录不存在时应报错（或自动创建目录）")
+	}
+	// 提示必须指向"先建目录"，而不是笼统的"文件不存在"
+	if !strings.Contains(res.Content, "目录") {
+		t.Errorf("应提示是目录问题，实得: %s", res.Content)
+	}
 }

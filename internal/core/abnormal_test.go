@@ -128,8 +128,17 @@ func TestAbnormal_MalformedToolArgs(t *testing.T) {
 	}}
 	res := runWithModel(m, nil, "hi")
 	t.Logf("reason=%s calls=%d", res.Reason, calls)
-	if res.Reason == "error" {
-		t.Logf("整体报错（也可接受，但会中断任务）")
+	// 坏 JSON 应作为"工具执行失败"反馈给模型，让模型自己重试，
+	// 而不是让整个任务报错退出。
+	if res.Reason == "completed" {
+		if calls < 2 {
+			t.Errorf("模型应被允许重试，实际只调用 %d 次", calls)
+		}
+		if !strings.Contains(res.Final, "参数") && !strings.Contains(res.Final, "重来") {
+			t.Logf("最终输出: %q", res.Final)
+		}
+	} else {
+		t.Errorf("坏参数不应中断任务，实得 reason=%s", res.Reason)
 	}
 }
 
