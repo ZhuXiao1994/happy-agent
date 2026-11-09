@@ -4952,6 +4952,81 @@ if !validBoundary(boundaryArg) {
 
 这比再多写 100 个单元测试更能说明这个工具可用。
 
+## 里程碑 102 · 自举之二：让 happy 给一个零测试的包写测试，然后我做变异测试验收
+
+上轮让 happy 修了自己的 bug。这轮让它**写测试**——这比改代码更能检验理解深度。
+
+### 挑中的目标：`internal/llm` 零测试
+
+统计各包的测试/源码行数比：
+
+| 包 | 源码 | 测试 | 比例 |
+|---|---|---|---|
+| `internal/llm` | 180 行 | **0 行** | **0** |
+| `tui` | 703 | 249 | 0.35 |
+| `config` | 376 | 161 | 0.43 |
+| `core` | 1762 | 2784 | 1.58 |
+
+`llm` 是适配层（`Provider` → `core.Model`）加一个 `Collect` 聚合函数，
+有真实逻辑却完全没有测试。
+
+### 我给的任务
+
+列出了 6 个边界，都是读代码时容易写错的点：
+
+1. 多个 tool call 按 index 分开拼接
+2. 同一个 tool call 的 args 分片按顺序拼成完整 JSON
+3. args 不是合法 JSON 时替换成 `{}`
+4. 没有 name 的 tool call 跳过
+5. 流里出现 Err 时提前返回且 `StopReason = StopNone`
+6. `StopToolCalls` 不被后续 stop 覆盖
+
+### happy 交出的东西
+
+`internal/llm/provider_test.go`，157 行，6 个测试函数，**名称与我列的边界一一对应**：
+
+```
+TestCollect_SeparatesToolCallsByIndex
+TestCollect_AppendsArgsInOrder
+TestCollect_InvalidArgsReplacedWithEmptyObject   （含 3 个子用例）
+TestCollect_SkipsToolCallWithoutName
+TestCollect_StopsOnError
+TestCollect_ToolCallsStopNotOverwritten
+```
+
+代码组织得不错：`streamOf()` 辅助函数把 `[]Delta` 转成 channel，
+`tc()` 取第 n 个工具调用并断言。
+
+### 🔬 但"测试通过"不等于"测试有效"
+
+**全部测试通过，可能只是它们测得太浅。** 所以做了**变异测试**——
+故意把实现改坏，看测试会不会失败：
+
+| 变异 | 改了什么 | 结果 |
+|---|---|---|
+| 1 | 去掉"非法 JSON 替换成 `{}`"的兜底 | **✓ 捕获** |
+| 2 | 去掉"没有 name 就跳过" | **✓ 捕获** |
+| 3 | 去掉 `StopToolCalls` 的优先级保护 | **✓ 捕获** |
+| 4 | args 改成覆盖而非追加（`b.args = ...`） | **✓ 捕获** |
+
+**四个变异全部被捕获**，说明这些测试有真实的检测能力，不是走过场。
+每次变异后都从备份还原，最后确认 `git diff provider.go` 为空。
+
+### 结果
+
+- 测试总数 **369 → 376**
+- 全量测试、e2e、vet、gofmt 全绿
+
+### 这两轮自举说明了什么
+
+| 轮次 | 任务 | 结果 |
+|---|---|---|
+| 101 | 改自己的代码（补 help 条目） | 改动正确，且**主动查出一个我没发现的安全漏洞** |
+| 102 | 写测试（零测试的包） | 6 个测试全对应要求，**变异测试 4/4 捕获** |
+
+`docs/00-vision.md` 第 3 条要求"agent 能完成真实开发任务"。
+前 100 轮我用的是 25 题基准和外部项目——**这轮用的是它自己**。
+
 ## 已知缺口（后续里程碑）
 
 - ~~会话持久化与 `--last`~~（第 4 周已完成）
