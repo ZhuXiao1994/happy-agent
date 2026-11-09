@@ -23,6 +23,19 @@ func (t *stallTracker) note(tool string, summary string) bool {
 		t.idle = 0
 		t.attempts = 0
 		return true
+	case "Bash":
+		// 成功的 Bash 调用算进展。
+		// 真实缺陷：此前 Bash 落到 default 分支，一律计为无进展——
+		// agent 用 shell 分析二进制/列目录（真正有效的探索）会被误判为卡死。
+		// 失败的调用走 noteFailure，仍计无进展，所以不会掩盖真卡住的场景。
+		if summary != "" {
+			t.idle = 0
+			t.attempts = 0
+			return true
+		}
+		t.idle++
+		t.attempts++
+		return false
 	case "Grep", "Glob":
 		// 有匹配才算进展（summary 为空视为无匹配，见各工具约定）
 		if summary != "" {
