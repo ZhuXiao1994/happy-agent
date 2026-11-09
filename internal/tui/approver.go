@@ -51,6 +51,11 @@ func (a *ConsoleApprover) Approve(ctx context.Context, req perm.ApprovalRequest)
 	case "x", "stop":
 		return perm.ChoiceStop
 	default:
+		// 无法识别的输入按"拒绝"处理（安全默认），但要明确告诉用户——
+		// 否则他以为自己选了某个选项，实际什么都没发生。
+		if strings.TrimSpace(line) != "" {
+			fmt.Printf("│  （未识别 %q，按拒绝处理）\n", strings.TrimSpace(line))
+		}
 		return perm.ChoiceNo
 	}
 }
