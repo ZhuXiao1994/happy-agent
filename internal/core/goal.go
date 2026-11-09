@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"time"
 )
 
 // GoalConfig 是 goal 模式的配置（docs/14 §4）。
@@ -12,6 +13,8 @@ type GoalConfig struct {
 	MaxTurns    int
 	NoProgress  int
 	ReportEvery bool // 每轮末报告进度
+	// MaxDuration 是总时长上限；<=0 时用 defaultGoalMaxDuration（20 分钟）。
+	MaxDuration time.Duration
 }
 
 // goalSystemFragment 注入到 system prompt 末尾，要求模型每轮末输出结构化判定（docs/14 §4.3）。
@@ -83,6 +86,9 @@ func BuildGoalSystem(base, objective string) string {
 	return base + fmt.Sprintf(goalSystemFragment, objective)
 }
 
+// defaultGoalMaxDuration 是 goal 模式的总时长上限（可用 GoalConfig.MaxDuration 覆盖）。
+const defaultGoalMaxDuration = 20 * time.Minute
+
 // RunGoal 以 goal 语义跑一轮：反复推进直到判据满足或触顶。
 // 返回最终结果与完成状态。
 func (s *Session) RunGoal(ctx context.Context, userText string, gcfg GoalConfig) (TurnResult, bool) {
@@ -99,11 +105,33 @@ func (s *Session) RunGoal(ctx context.Context, userText string, gcfg GoalConfig)
 	}
 	outer := 0
 
+	// 总时长上限：maxOuter×MaxTurns 最坏可达数万次模型调用。
+	// 实测一个方向错误的目标（访问不存在的资源）能持续消耗十几分钟而不产出，
+	// 用户会以为程序卡死。给一个明确的墙钟上限。
+	maxDuration := gcfg.MaxDuration
+	if maxDuration <= 0 {
+		maxDuration = defaultGoalMaxDuration
+	}
+	deadline := time.Now().Add(maxDuration)
+
+	// 同时接受外部取消
+	if dl, ok := ctx.Deadline(); ok {
+		if dl.Before(deadline) {
+			deadline = dl
+		}
+	}
+
 	for {
 		outer++
 		if outer > maxOuter {
 			res := TurnResult{Reason: "max-turns", TurnsRun: outer}
 			res.Final = "（goal 达到外层轮次上限，停止）"
+			return res, false
+		}
+		if time.Now().After(deadline) {
+			res := TurnResult{Reason: "goal-timeout", TurnsRun: outer}
+			res.Final = fmt.Sprintf("（goal 已达到时长上限 %s，停止。可以放宽 limits.max_budget_usd 或拆分目标后重试）",
+				maxDuration)
 			return res, false
 		}
 		s.hideGoalCheck = true

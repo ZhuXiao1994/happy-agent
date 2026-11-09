@@ -37,9 +37,10 @@ type liveSession struct {
 	toolRecs  []session.Record
 
 	// goal 模式（docs/14 §4）
-	goalObjective string
-	onGoalSet     func(obj string)
-	onGoalDone    func(met bool)
+	goalObjective  string
+	goalMaxMinutes int
+	onGoalSet      func(obj string)
+	onGoalDone     func(met bool)
 }
 
 // Run 执行一轮。goal 模式走判据循环（docs/14 §4.2）。
@@ -89,7 +90,13 @@ func (l *liveSession) Run(ctx context.Context, text string) core.TurnResult {
 			}
 		}
 		var met bool
-		res, met = s.RunGoal(turnCtx, text, core.GoalConfig{Objective: obj, MaxTurns: 200})
+		maxDur := time.Duration(0)
+		if l.goalMaxMinutes > 0 {
+			maxDur = time.Duration(l.goalMaxMinutes) * time.Minute
+		}
+		res, met = s.RunGoal(turnCtx, text, core.GoalConfig{
+			Objective: obj, MaxTurns: 200, MaxDuration: maxDur,
+		})
 		if l.onGoalDone != nil {
 			l.onGoalDone(met)
 		}

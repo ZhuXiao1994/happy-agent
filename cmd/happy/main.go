@@ -399,7 +399,10 @@ func run(args []string) int {
 		var res core.TurnResult
 		if cfg.Mode == "goal" && goalObjective != "" {
 			var met bool
-			res, met = sess.RunGoal(ctx, single, core.GoalConfig{Objective: goalObjective, MaxTurns: cfg.MaxTurns})
+			res, met = sess.RunGoal(ctx, single, core.GoalConfig{
+				Objective: goalObjective, MaxTurns: cfg.MaxTurns,
+				MaxDuration: time.Duration(cfg.GoalMaxMinutes) * time.Minute,
+			})
 			if verbose {
 				fmt.Fprintf(os.Stderr, "[goal] 完成=%v 结束原因=%s\n", met, res.Reason)
 			}
@@ -427,7 +430,7 @@ func run(args []string) int {
 	// REPL
 	live := &liveSession{
 		mode: cfg.Mode, boundary: boundaryArg, pojia: pojiaState.Enabled,
-		undo: undo, store: store,
+		undo: undo, store: store, goalMaxMinutes: cfg.GoalMaxMinutes,
 	}
 
 	// session 工厂：模式切换时重建，但必须**继承当前对话历史**，
@@ -682,6 +685,7 @@ func dump(cfg *config.Config, root, boundary string) {
 	fmt.Printf("limits.max_output: %d\n", cfg.MaxOutput)
 	fmt.Printf("context.budget: %d\n", cfg.ContextBudget)
 	fmt.Printf("limits.max_budget_usd: %.4f\n", cfg.MaxBudgetUSD)
+	fmt.Printf("limits.goal_max_minutes: %d\n", cfg.GoalMaxMinutes)
 	fmt.Printf("context.repo_map: %v (budget %d)\n", cfg.RepoMap, cfg.RepoMapBudget)
 	fmt.Printf("context.subagent: %v\n", cfg.Subagent)
 	if len(cfg.Providers) > 0 {
@@ -837,6 +841,8 @@ func reasonText(r *core.TurnResult) string {
 		return "用户中止，任务已停止"
 	case "blocked":
 		return "目标受阻，已停止"
+	case "goal-timeout":
+		return "goal 已达时长上限，停止"
 	case "budget-exceeded":
 		return "成本预算已用完，停止"
 	case "error":

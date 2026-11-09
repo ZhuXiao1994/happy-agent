@@ -31,7 +31,9 @@ type Config struct {
 	// 成本预算（T5，可选）
 	MaxBudgetUSD float64 // 0 = 不限制
 	PriceInPerM  float64 // 每百万输入 token 单价（美元）
-	PriceOutPerM float64 // 每百万输出 token 单价（美元）
+	// GoalMaxMinutes 是 goal 模式的时长上限（分钟），0 用默认 20 分钟
+	GoalMaxMinutes int
+	PriceOutPerM   float64 // 每百万输出 token 单价（美元）
 
 	// MCP servers（docs/09 §3）
 	MCPServers []MCPServerConfig
@@ -173,11 +175,12 @@ func defaults() *Config {
 		MaxOutput: 8192,
 		Profile:   "coding",
 
-		RepoMap:       true,
-		RepoMapBudget: 3000,
-		ContextBudget: 0,
-		Subagent:      true,
-		MaxBudgetUSD:  0,
+		RepoMap:        true,
+		RepoMapBudget:  3000,
+		ContextBudget:  0,
+		Subagent:       true,
+		MaxBudgetUSD:   0,
+		GoalMaxMinutes: 20,
 	}
 }
 
@@ -322,6 +325,8 @@ func setKey(cfg *Config, section, key, val, path string, ln int) error {
 		cfg.Mode = val
 	case "limits.max_turns":
 		cfg.MaxTurns = atoiOr(cfg.MaxTurns, val)
+	case "limits.goal_max_minutes":
+		cfg.GoalMaxMinutes = atoiOr(cfg.GoalMaxMinutes, val)
 	case "limits.max_budget_usd":
 		cfg.MaxBudgetUSD = atofOr(cfg.MaxBudgetUSD, val)
 	case "limits.price_in_per_m":
