@@ -1,5 +1,7 @@
 package perm
 
+import "strings"
+
 // IsReadOnlyCommand 判断一条命令是否只读（不会改变文件系统或外部状态）。
 //
 // 用途：plan 模式（docs/14 §1.1③）默认只暴露只读工具，
@@ -244,65 +246,50 @@ func stripOuterParens(s string) string {
 }
 
 func indexByte(s string, c byte) int {
-	for i := 0; i < len(s); i++ {
-		if s[i] == c {
-			return i
-		}
-	}
-	return -1
+	return strings.IndexByte(s, c)
 }
 
 func trimSpace(s string) string {
-	for len(s) > 0 && (s[0] == ' ' || s[0] == '\t' || s[0] == '\r') {
-		s = s[1:]
-	}
-	for len(s) > 0 && (s[len(s)-1] == ' ' || s[len(s)-1] == '\t' || s[len(s)-1] == '\r') {
-		s = s[:len(s)-1]
-	}
-	return s
+	return strings.TrimSpace(s)
 }
 
 func trimParens(s string) string {
-	if len(s) > 0 && s[0] == '(' {
-		s = s[1:]
-	}
-	if len(s) > 0 && s[len(s)-1] == ')' {
-		s = s[:len(s)-1]
-	}
-	return s
+	return strings.Trim(s, "()")
 }
 
-// hasWriteIndicatorLegacy 保留旧的整体判定，供需要严格模式的场景使用。
-func hasWriteIndicatorLegacy(cmd string) bool {
-	indicators := []string{
-		"rm ", "rmdir", "del ", "erase ", "Remove-Item", "ri ",
-		"mv ", "move ", "Move-Item", "cp ", "copy ", "Copy-Item",
-		"mkdir", "New-Item", "touch", "tee",
-		"Set-Content", "Add-Content", "Out-File", "Clear-Content",
-		"git commit", "git push", "git checkout", "git reset", "git clean",
-		"npm install", "go get", "go install", "pip install",
-	}
-	lower := toLowerASCII(cmd)
-	for _, ind := range indicators {
-		if containsASCII(lower, toLowerASCII(ind)) {
-			return true
-		}
-	}
-	return false
+// toLowerASCII 转小写（命令名只含 ASCII，用标准库即可）。
+func toLowerASCII(s string) string {
+	return strings.ToLower(s)
+}
+
+func containsASCII(s, sub string) bool {
+	return strings.Contains(s, sub)
+}
+
+func fieldsASCII(s string) []string {
+	return strings.Fields(s)
+}
+
+func lastIndexAny(s, chars string) int {
+	return strings.LastIndexAny(s, chars)
+}
+
+func trimSuffix(s, suffix string) string {
+	return strings.TrimSuffix(s, suffix)
 }
 
 // isReadOnlySubcommand 判断单条子命令是否是已知的只读命令。
 func isReadOnlySubcommand(sub string) bool {
-	fields := fieldsASCII(sub)
+	fields := strings.Fields(sub)
 	if len(fields) == 0 {
 		return true
 	}
-	verb := toLowerASCII(fields[0])
+	verb := strings.ToLower(fields[0])
 	// 去掉路径前缀（如 C:\...\go.exe）
-	if i := lastIndexAny(verb, `/\`); i >= 0 {
+	if i := strings.LastIndexAny(verb, `/\`); i >= 0 {
 		verb = verb[i+1:]
 	}
-	verb = trimSuffix(verb, ".exe")
+	verb = strings.TrimSuffix(verb, ".exe")
 
 	switch verb {
 	// —— 只读的查询/统计 ——
@@ -310,7 +297,7 @@ func isReadOnlySubcommand(sub string) bool {
 		"cat", "type", "get-content", "gc", "head", "tail", "more", "less",
 		"wc", "measure-object", "measure", "sort", "sort-object",
 		"select", "select-object", "where", "where-object", "group", "group-object",
-		"foreach", "foreach-object", "foreach.exe", "%",
+		"foreach", "foreach-object", "%",
 		"xargs", "forfiles",
 		"uniq", "cut", "awk", "sed", "tr", "column", "nl",
 		"grep", "egrep", "fgrep", "findstr", "select-string", "sls", "rg",
@@ -321,7 +308,7 @@ func isReadOnlySubcommand(sub string) bool {
 		"write-output", "echo", "write-host", "printf",
 		"test-path", "get-item", "gi", "get-itemproperty",
 		"stat", "file", "du", "df", "md5sum", "sha256sum", "certutil",
-		"which", "command", "type.exe":
+		"which", "command":
 		return true
 
 	// —— 多用途命令：必须检查子命令 ——
@@ -331,7 +318,6 @@ func isReadOnlySubcommand(sub string) bool {
 	case "go":
 		return hasAnySub(fields[1:], "env", "list", "doc", "version", "vet")
 	case "npm", "node", "python", "py", "gofmt", "goimports":
-		// 只允许明确的查询子命令
 		return hasAnySub(fields[1:], "env", "version", "-v", "--version", "-l", "--list", "--help")
 	}
 	return false
@@ -345,72 +331,9 @@ func hasAnySub(args []string, allowed ...string) bool {
 				return true
 			}
 		}
-		// 遇到第一个实际参数就不再往后看（避免 `git log --oneline` 里的随机词命中）
 		if len(a) > 0 && a[0] != '-' {
 			return false
 		}
 	}
 	return false
-}
-
-// —— 小工具函数（避免额外 import）——
-
-func toLowerASCII(s string) string {
-	b := []byte(s)
-	for i := 0; i < len(b); i++ {
-		if b[i] >= 'A' && b[i] <= 'Z' {
-			b[i] += 'a' - 'A'
-		}
-	}
-	return string(b)
-}
-
-func containsASCII(s, sub string) bool {
-	if sub == "" {
-		return true
-	}
-	for i := 0; i+len(sub) <= len(s); i++ {
-		if s[i:i+len(sub)] == sub {
-			return true
-		}
-	}
-	return false
-}
-
-func fieldsASCII(s string) []string {
-	var out []string
-	cur := make([]byte, 0, 32)
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
-			if len(cur) > 0 {
-				out = append(out, string(cur))
-				cur = cur[:0]
-			}
-			continue
-		}
-		cur = append(cur, c)
-	}
-	if len(cur) > 0 {
-		out = append(out, string(cur))
-	}
-	return out
-}
-
-func lastIndexAny(s, chars string) int {
-	for i := len(s) - 1; i >= 0; i-- {
-		for j := 0; j < len(chars); j++ {
-			if s[i] == chars[j] {
-				return i
-			}
-		}
-	}
-	return -1
-}
-
-func trimSuffix(s, suffix string) string {
-	if len(s) >= len(suffix) && s[len(s)-len(suffix):] == suffix {
-		return s[:len(s)-len(suffix)]
-	}
-	return s
 }

@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"fmt"
+	"strconv"
 	"time"
 )
 
@@ -429,7 +430,7 @@ func (s *Session) callModel(ctx context.Context, req ModelRequest, turn int) (Ch
 		}
 		id := b.id
 		if id == "" {
-			id = "call_" + itoa(i)
+			id = "call_" + strconv.Itoa(i)
 		}
 		res.ToolCalls = append(res.ToolCalls, ToolCall{ID: id, Name: b.name, Args: args})
 	}
@@ -457,18 +458,4 @@ type ChatResult struct {
 type Usage struct {
 	InputTokens  int
 	OutputTokens int
-}
-
-func itoa(i int) string {
-	if i == 0 {
-		return "0"
-	}
-	var b [20]byte
-	p := len(b)
-	for i > 0 {
-		p--
-		b[p] = byte('0' + i%10)
-		i /= 10
-	}
-	return string(b[p:])
 }
