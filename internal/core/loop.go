@@ -468,6 +468,15 @@ func (s *Session) callModel(ctx context.Context, req ModelRequest, turn int) (Ch
 	if res.Text != "" {
 		s.emit(Event{Kind: EvTextDone, Turn: turn, Text: &TextDelta{Delta: res.Text}})
 	}
+	// 流关闭后必须回头看 ctx：
+	//
+	// 真实缺陷（里程碑 72）：ctx 到期时 provider 会关掉 channel，
+	// 循环正常结束、拿到空结果，于是被判为 "completed"——
+	// 用户看到"任务完成"，实际是什么都没做。
+	// provider 在取消时不一定发 d.Err，所以只能在这里兜底。
+	if err := ctx.Err(); err != nil {
+		return res, err
+	}
 	return res, nil
 }
 
