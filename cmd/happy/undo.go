@@ -171,8 +171,13 @@ func (u *undoStack) Depth() int {
 	return d
 }
 
-// FinalizeTurn 在一轮结束时调用：把每个被改文件"此刻"的哈希回填到快照条目。
-// 这样跨进程 /undo 也能判断"agent 改完之后是否又被外部改过"。
+// FinalizeTurn 在一轮结束时调用：把当前组的快照条目回填"改完后"的哈希，
+// 并把该组封存进 turns。
+//
+// 之前只做回填不做封存，靠 Undo 里的兜底逻辑补，导致多轮改动被并成一组
+// （BeginTurn 也从未在生产代码调用）。现在两件事都在这里做：
+//   - 开局 BeginTurn 封上一组（见 liveSession.Run）
+//   - 收尾 FinalizeTurn 回填哈希并封存本组
 func (u *undoStack) FinalizeTurn() {
 	u.mu.Lock()
 	defer u.mu.Unlock()
@@ -190,6 +195,11 @@ func (u *undoStack) FinalizeTurn() {
 				e.AfterHash = h
 			}
 		}
+	}
+	// 封存本轮改动，保证 /undo N 的 N 语义准确
+	if len(u.current) > 0 {
+		u.turns = append(u.turns, u.current)
+		u.current = nil
 	}
 	u.save()
 }

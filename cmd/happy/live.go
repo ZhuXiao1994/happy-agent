@@ -52,6 +52,16 @@ func (l *liveSession) Run(ctx context.Context, text string) core.TurnResult {
 	w := l.writer
 	l.mu.Unlock()
 
+	// 把上一轮的改动封成一组，本轮的新改动从空组开始。
+	//
+	// 真实缺陷：BeginTurn 只在测试里被调用，生产代码从未调用过，
+	// 于是所有轮次的快照都堆在同一个 current 里，/undo 1 会把
+	// 之前所有轮次一起回滚。Undo 里的"兜底提交"掩盖了这一点，
+	// 只有多轮 + /undo N 才暴露。
+	if l.undo != nil {
+		l.undo.BeginTurn()
+	}
+
 	// 建立可取消的子 ctx，让 Ctrl+C 能中止本轮而不杀进程（docs/02 §4 T2）
 	turnCtx, cancel := context.WithCancelCause(ctx)
 	l.mu.Lock()
