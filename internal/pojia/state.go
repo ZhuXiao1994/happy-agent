@@ -38,10 +38,12 @@ func DefaultState() State {
 
 // Store 管理状态文件的读写（1 秒缓存 + 原子写）。
 type Store struct {
-	path  string
-	mu    sync.RWMutex
-	cache State
-	at    time.Time
+	// lastErr 记录最近一次持久化失败（供 UI 提示）
+	lastErr error
+	path    string
+	mu      sync.RWMutex
+	cache   State
+	at      time.Time
 }
 
 const cacheTTL = time.Second
@@ -105,13 +107,28 @@ func (s *Store) Set(patch State) State {
 	if err := os.MkdirAll(filepath.Dir(s.path), 0o755); err == nil {
 		b, _ := json.MarshalIndent(next, "", "  ")
 		tmp := s.path + ".tmp"
-		if os.WriteFile(tmp, b, 0o644) == nil {
-			_ = os.Rename(tmp, s.path)
+		if werr := os.WriteFile(tmp, b, 0o644); werr == nil {
+			// 落盘失败必须让用户知道：否则 /pojia on 显示成功、重启后却失效。
+			if rerr := os.Rename(tmp, s.path); rerr != nil {
+				s.lastErr = rerr
+			} else {
+				s.lastErr = nil
+			}
+		} else {
+			s.lastErr = werr
 		}
 	}
 	s.cache = next
 	s.at = time.Now()
 	return next
+}
+
+// LastSaveError 返回最近一次持久化失败的原因（nil 表示成功）。
+// UI 在切换破甲状态后调用它，有错误就提示用户"本次改动未能保存"。
+func (s *Store) LastSaveError() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.lastErr
 }
 
 // Toggle 切换总开关。
