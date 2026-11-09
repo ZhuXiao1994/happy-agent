@@ -369,16 +369,25 @@ func (l *liveSession) SnapshotUsage() (int, int64) {
 	return session.SnapshotSize(l.snapDir)
 }
 
-// CleanSnapshots 清理过期且无引用的快照。
+// CleanSnapshots 清理过期且无引用的快照，外加过期会话。
 func (l *liveSession) CleanSnapshots() (int, int64) {
-	if l.snapDir == "" {
-		return 0, 0
+	var files int
+	var freed int64
+	if l.snapDir != "" {
+		keep := referencedBackups(l.snapDir)
+		rep, err := session.Clean(l.snapDir, snapshotRetention, keep)
+		if err == nil {
+			session.PruneEmptyDirs(l.snapDir)
+			files += rep.RemovedFiles
+			freed += rep.RemovedBytes
+		}
 	}
-	keep := referencedBackups(l.snapDir)
-	rep, err := session.Clean(l.snapDir, snapshotRetention, keep)
-	if err != nil {
-		return 0, 0
+	if l.store != nil {
+		n, b, err := l.store.CleanSessions(session.DefaultSessionRetention())
+		if err == nil {
+			files += n
+			freed += b
+		}
 	}
-	session.PruneEmptyDirs(l.snapDir)
-	return rep.RemovedFiles, rep.RemovedBytes
+	return files, freed
 }

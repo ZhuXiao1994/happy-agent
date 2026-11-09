@@ -13,6 +13,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
 	"time"
 
@@ -32,7 +33,79 @@ import (
 )
 
 func main() {
+	// 崩溃落盘：项目一直没有日志系统，出问题时用户只看到一屏堆栈、
+	// 事后无处查（docs/08 承诺的日志滚动见 PROGRESS 里程碑 61 的说明）。
+	// 这里只做最必要的一件事：把 panic 的完整堆栈写到 <HAPPY_HOME>/crash-*.log。
+	defer func() {
+		if r := recover(); r != nil {
+			path := writeCrashLog(r)
+			fmt.Fprintf(os.Stderr, "\n出错了：%v\n", r)
+			if path != "" {
+				fmt.Fprintf(os.Stderr, "详细堆栈已写入 %s\n", path)
+				fmt.Fprintf(os.Stderr, "反馈问题时请附上这个文件。\n")
+			}
+			os.Exit(70) // EX_SOFTWARE
+		}
+	}()
 	os.Exit(run(os.Args[1:]))
+}
+
+// writeCrashLog 把 panic 堆栈写到 <HAPPY_HOME>/crash-<时间>.log，返回路径。
+func writeCrashLog(r any) string {
+	home := happyHome()
+	if home == "" {
+		return ""
+	}
+	_ = os.MkdirAll(home, 0o755)
+	name := filepath.Join(home, "crash-"+time.Now().Format("20060102-150405")+".log")
+	buf := make([]byte, 64*1024)
+	n := runtime.Stack(buf, true)
+
+	var b strings.Builder
+	fmt.Fprintf(&b, "happy 崩溃报告\n")
+	fmt.Fprintf(&b, "时间: %s\n", time.Now().Format(time.RFC3339))
+	fmt.Fprintf(&b, "平台: %s/%s\n", runtime.GOOS, runtime.GOARCH)
+	fmt.Fprintf(&b, "Go:   %s\n", runtime.Version())
+	fmt.Fprintf(&b, "工作目录: %s\n\n", mustGetwd())
+	fmt.Fprintf(&b, "panic: %v\n\n", r)
+	b.Write(buf[:n])
+
+	if err := os.WriteFile(name, []byte(b.String()), 0o644); err != nil {
+		return ""
+	}
+	pruneCrashLogs(home, 10)
+	return name
+}
+
+// pruneCrashLogs 只保留最近 n 个崩溃日志，避免反复崩溃时堆满目录。
+func pruneCrashLogs(home string, keep int) {
+	entries, err := os.ReadDir(home)
+	if err != nil {
+		return
+	}
+	var logs []string
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		if strings.HasPrefix(e.Name(), "crash-") && strings.HasSuffix(e.Name(), ".log") {
+			logs = append(logs, filepath.Join(home, e.Name()))
+		}
+	}
+	if len(logs) <= keep {
+		return
+	}
+	sort.Strings(logs) // 文件名带时间戳，字典序即时间序
+	for _, p := range logs[:len(logs)-keep] {
+		_ = os.Remove(p)
+	}
+}
+
+func mustGetwd() string {
+	if wd, err := os.Getwd(); err == nil {
+		return wd
+	}
+	return "(未知)"
 }
 
 func run(args []string) int {
@@ -324,6 +397,9 @@ func run(args []string) int {
 	// 会话持久化
 	store := session.NewStore(happyHome(), root)
 	_ = store.Ensure(root)
+	// 会话保留策略（docs/08 §1.4）：30 天或最近 50 个，两者叠加才算可删。
+	// 静默执行，用户无感。
+	_, _, _ = store.CleanSessions(session.DefaultSessionRetention())
 	sid := fmt.Sprintf("s%d", time.Now().UnixNano())
 
 	var restored []session.Record
