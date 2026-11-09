@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -49,19 +48,28 @@ func TestSessionUsableAfterCancel(t *testing.T) {
 	ready := make(chan struct{})
 	var readyOnce sync.Once
 	cancelled := make(chan struct{})
-	// 用原子计数显式区分"第一次/后续"，不依赖 ctx 时序。
-	// 每次调用都必须返回内容——空响应当下会被判 empty-response。
-	var calls int32
+	// 桩的行为必须由 ctx 决定，而不是由调用计数决定。
+	//
+	// 踩过的坑（里程碑 87/88）：原来用计数区分"第一次阻塞、后续返回内容"，
+	// 但第一次那次调用在取消后仍然可能被计入，导致第二次 Run 拿到
+	// {Err: context.Canceled}，看起来像"取消后会话坏掉了"。
+	//
+	// 现在的规则：
+	//   - ctx 已取消 → 返回取消错误（真实模型的行为）
+	//   - ctx 未取消 → 必须返回内容（否则会被判 empty-response）
 	m := &slowModel{onStream: func(ctx context.Context) []core.ModelDelta {
-		if atomic.AddInt32(&calls, 1) == 1 {
-			// 第一次：阻塞到被取消
+		select {
+		case <-ctx.Done():
+			return []core.ModelDelta{{Err: ctx.Err()}}
+		case <-time.After(200 * time.Millisecond):
+			// 给取消信号留出到达时间
 			select {
 			case <-ctx.Done():
-			case <-time.After(3 * time.Second): // 防死锁超时
+				return []core.ModelDelta{{Err: ctx.Err()}}
+			default:
+				return []core.ModelDelta{{Text: "ok"}, {Stop: "stop"}}
 			}
-			return []core.ModelDelta{{Err: ctx.Err()}}
 		}
-		return []core.ModelDelta{{Text: "ok"}, {Stop: "stop"}}
 	}}
 
 	live := &liveSession{
@@ -91,14 +99,14 @@ func TestSessionUsableAfterCancel(t *testing.T) {
 	}
 
 	res2 := live.Run(context.Background(), "第二次")
-	// 第二次 Run 的核心断言是"会话没被第一次的取消锁死"：
-	// 必须以正常方式结束，不能是 canceled / error。
-	// 具体产出（completed 或 empty-response）取决于模型，
-	// 这里不做假设——避免把"模型行为"写进"取消语义"的测试里。
-	if res2.Reason == "canceled" || res2.Reason == "error" {
-		t.Fatalf("取消后会话应可继续使用，实得 %s（err=%v）", res2.Reason, res2.Err)
+	// 取消后会话必须完全可用：正常完成并拿到内容。
+	// 根因已确认（里程碑 88）——之前失败是桩的计数问题，不是产品缺陷。
+	if res2.Reason != "completed" {
+		t.Fatalf("取消后应能正常完成，实得 %s（err=%v）", res2.Reason, res2.Err)
 	}
-	t.Logf("第二次 reason=%s", res2.Reason)
+	if res2.Final != "ok" {
+		t.Errorf("应拿到模型输出，实得 %q", res2.Final)
+	}
 }
 
 // slowModel 按回调产生 delta。

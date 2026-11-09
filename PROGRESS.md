@@ -4183,6 +4183,71 @@ if res2.Reason == "canceled" || res2.Reason == "error" {  // 这两个才叫"锁
 
 **这是一个记录下来的待办，不是已解决项**：取消后会话为什么不再调用模型，值得单独查。
 
+## 里程碑 88 · 追查"取消后会话不干净" —— 结论：是测试桩的错
+
+上轮把这个问题记为待办。本轮查清了。
+
+### 结论：产品没有缺陷，是测试桩的计数问题
+
+用**最干净的桩**（永不返回错误、只返回正常内容）复现：
+
+| 事件 | 结果 |
+|---|---|
+| 第一次 Run（ctx 一开始就取消） | `canceled`，模型调用 **0 次** |
+| 第二次 Run（新 ctx） | `completed`，`final="ok"`，模型调用 **1 次** |
+
+**会话在取消后完全可用。**
+
+### 那上轮为什么失败？
+
+原来的桩是这样写的：
+
+```go
+if atomic.AddInt32(&calls, 1) == 1 {
+    select { case <-ctx.Done(): }   // 等取消
+    return []core.ModelDelta{{Err: ctx.Err()}}   // 返回取消错误
+}
+return []core.ModelDelta{{Text: "ok"}, {Stop: "stop"}}
+```
+
+问题：**第一次那次调用可能在取消信号到达之后才真正执行**，
+于是它返回 `{Err: context.Canceled}` 并消耗了计数 1。
+第二次 Run 时计数已是 2，但第一次的 **goroutine 仍在把错误往 channel 送**……
+
+更根本的是：用"调用序号"来编码"这次该不该被取消"本身就是错的——
+**该由 ctx 决定，不是由序号决定**。
+
+改成：
+
+```go
+select {
+case <-ctx.Done():   return 错误
+case <-time.After(200ms):
+    select { case <-ctx.Done(): return 错误; default: return 正常内容 }
+}
+```
+
+连续跑 5 次全过。
+
+### 一个方法论上的教训
+
+里程碑 87 我差点把一个**测试问题**当成产品缺陷记进文档。
+如果当时直接去改 `live.Run` 或 `Session`，就会为了"修一个问题"而破坏本来正确的代码。
+
+**测试失败的第一反应应该是"我的测试写得对不对"，而不是"产品有 bug"。**
+
+### 新增的两个回归测试
+
+`internal/core/cancelreuse_test.go`：
+
+| 测试 | 验证 |
+|---|---|
+| `TestSessionUsableAfterCancel` | 已取消 ctx 不调用模型；后续 Run 正常完成并拿到内容 |
+| `TestSessionUsableAfterMidCancel` | 跑了一部分才被取消，之后仍能继续 |
+
+同时把 `cmd/happy/cancel_test.go` 的断言**恢复为严格的 `completed` + 内容匹配**
+（上轮为了让它过而放宽过——现在根因清楚了，应该严格）。
+
 ## 已知缺口（后续里程碑）
 
 - ~~会话持久化与 `--last`~~（第 4 周已完成）
