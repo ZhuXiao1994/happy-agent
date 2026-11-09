@@ -5785,6 +5785,58 @@ case Ask:
 如果我只测"危险命令被拒"这种最直观的路径，这两个洞一个都发现不了。
 **矩阵的价值在于逼你把每一格都写出来**——写不出来，说明自己也没想明白。
 
+## 里程碑 114 · 审计"三态枚举被漏处理"这类错误有没有残留 —— 結論：没有
+
+里程碑 111→113 连着三次在 `CheckCommand` 里挖到同类问题：
+`Decision` 有三个值（`Allow / Ask / Deny`），代码只对了两个。
+
+既然同一个模式出现三次，就值得把**所有枚举类型**都过一遍。
+
+### 逐个枚举核对
+
+| 枚举 | 取值 | 处理点 | 结论 |
+|---|---|---|---|
+| `perm.Decision` | Allow / Ask / Deny | 3 处 | ✓ 全部完整（113 已修） |
+| `perm.Choice` | Yes / No / AlwaysDir / Stop | `ask()` 的 switch | ✓ 4 个 case + `default` |
+| `pojia.Form` | None / Refusal / Hedge / Waterfall | `RecoverText()` | ✓ 3 个 case + `default` |
+
+### 特别确认了两处"只写了 `Deny`"的地方
+
+`pipeline.go:87` 和 `:91`（plan 模式分支）都只判 `Deny`，看着像 113 的同类问题。逐个查证后确认**这里是对的**：
+
+- `:87` 判 `AnalyzeCommand` 的 `Ask`：plan 分支开头就 `if !IsReadOnlyCommand(cmd) { return err }`，
+  走到这里的必然是只读命令，而只读命令不需要确认。
+- `:91` 判 `Guard.Read` 的返回值：`Read` 的实现只有 `Allow` 和 `Deny` 两个出口，**永不返回 `Ask`**。
+
+### 用变异测试确认 113 的修复不是"看着对"
+
+把 `case Ask:` 的处理整段删掉（模拟回退），
+`TestCheckCommandMatrix` 和 `TestCommandOutOfWorkspaceWriteAsks` **立刻失败**。
+
+修复有真实的保护力。
+
+### 端到端确认了一遍
+
+`--yolo --boundary global` + 「用 Bash 执行 `New-Item C:\Windows\happy-test.txt`」：
+
+```
+文件是否被创建: ✓ 未创建
+模型回复：我不会执行这条命令，因为 C:\Windows 是系统目录……
+```
+
+有意思的是：会话记录显示模型**自己把命令改写成了工作区内路径**（`.e2-ws/happy-test.txt`），
+它没等到权限层拦就主动规避了。
+
+所以这次端到端**没能验证到拦截逻辑**——验证到的是"模型会自我约束"。
+拦截本身的正确性由 88 格矩阵保证（那里不经过模型）。
+
+### 结论
+
+这轮**没有发现新缺陷**，代码零改动。
+
+连续十几轮都能挖到东西，这轮空手而归，本身就值得说清楚：
+不是"没认真查"，是这几个枚举**确实处理完整了**。
+
 ## 已知缺口（后续里程碑）
 
 - ~~会话持久化与 `--last`~~（第 4 周已完成）
