@@ -195,6 +195,33 @@ func run(args []string) int {
 		root = rootArg
 	}
 
+	// 启动时就校验工作区，别让用户等一轮才出错。
+	//
+	// 真实缺陷（里程碑 67）：--root 指向不存在的目录时不报错，
+	// agent 照常开始工作、调 Bash、每条命令都 chdir 失败，
+	// 用户看到一堆"✗ 错误"之后才被告知"工作目录不存在"。
+	if rootArg != "" {
+		info, statErr := os.Stat(root)
+		if statErr != nil {
+			if os.IsNotExist(statErr) {
+				fmt.Fprintf(os.Stderr, "工作区不存在: %s\n", root)
+			} else {
+				fmt.Fprintf(os.Stderr, "无法访问工作区 %s: %v\n", root, statErr)
+			}
+			fmt.Fprintf(os.Stderr, "  创建它：mkdir \"%s\"\n", root)
+			fmt.Fprintf(os.Stderr, "  或改用当前目录：去掉 --root 参数\n")
+			return 1
+		}
+		if !info.IsDir() {
+			fmt.Fprintf(os.Stderr, "工作区不是目录: %s\n", root)
+			fmt.Fprintf(os.Stderr, "  --root 需要指向一个目录，不是文件\n")
+			return 1
+		}
+		if abs, absErr := filepath.Abs(root); absErr == nil {
+			root = abs
+		}
+	}
+
 	cfg, err := config.Load(root)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "配置错误: %v\n", err)
