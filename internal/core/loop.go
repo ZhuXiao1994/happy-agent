@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -177,6 +178,10 @@ func (s *Session) Run(ctx context.Context, userText string) TurnResult {
 		maxDur = defaultTurnMaxDuration
 	}
 	deadline := time.Now().Add(maxDur)
+	// progress 累积本轮各轮次产出的文本。
+	// 用途：中途超时/中止时，已产出的内容要保留，不能只留一句提示语
+	//（和「流中途断开丢内容」是同一类问题）。
+	var progress strings.Builder
 	for {
 		select {
 		case <-ctx.Done():
@@ -194,7 +199,14 @@ func (s *Session) Run(ctx context.Context, userText string) TurnResult {
 
 		if time.Now().After(deadline) {
 			r := TurnResult{Reason: "turn-timeout", TurnsRun: turnsRun}
-			r.Final = fmt.Sprintf("（本轮已运行超过 %s，停止。长任务请用 goal 模式，或拆成更小的步骤）", maxDur)
+			// 保留已产出的内容，只追加提示语
+			r.Final = strings.TrimSpace(progress.String())
+			note := fmt.Sprintf("（本轮已运行超过 %s，停止。长任务请用 goal 模式，或拆成更小的步骤）", maxDur)
+			if r.Final != "" {
+				r.Final += "\n\n" + note
+			} else {
+				r.Final = note
+			}
 			s.emit(Event{Kind: EvTurnFinished, Finished: &r})
 			return r
 		}
@@ -251,6 +263,11 @@ func (s *Session) Run(ctx context.Context, userText string) TurnResult {
 		}
 
 		// 落库 assistant 消息（含 tool_calls）
+		// 累积本轮产出，供中途终止时保留
+		if res.Text != "" {
+			progress.WriteString(res.Text)
+			progress.WriteString("\n")
+		}
 		am := Message{Role: RoleAssistant, Text: res.Text, ToolCalls: res.ToolCalls, Meta: Meta{Timestamp: now(), Model: req.Model}}
 		s.history.Append(am)
 

@@ -104,6 +104,7 @@ func (s *Session) RunGoal(ctx context.Context, userText string, gcfg GoalConfig)
 		maxOuter = 200
 	}
 	outer := 0
+	var lastOutput string // 上一轮的产出，供超时时保留
 
 	// 总时长上限：maxOuter×MaxTurns 最坏可达数万次模型调用。
 	// 实测一个方向错误的目标（访问不存在的资源）能持续消耗十几分钟而不产出，
@@ -130,8 +131,15 @@ func (s *Session) RunGoal(ctx context.Context, userText string, gcfg GoalConfig)
 		}
 		if time.Now().After(deadline) {
 			res := TurnResult{Reason: "goal-timeout", TurnsRun: outer}
-			res.Final = fmt.Sprintf("（goal 已达到时长上限 %s，停止。可以放宽 limits.max_budget_usd 或拆分目标后重试）",
+			// 保留上一轮已产出的内容（不能只留提示语）
+			prev := strings.TrimSpace(lastOutput)
+			note := fmt.Sprintf("（goal 已达到时长上限 %s，停止。可以放宽 limits.goal_max_minutes 或拆分目标后重试）",
 				maxDuration)
+			if prev != "" {
+				res.Final = prev + "\n\n" + note
+			} else {
+				res.Final = note
+			}
 			return res, false
 		}
 		s.hideGoalCheck = true
@@ -144,6 +152,7 @@ func (s *Session) RunGoal(ctx context.Context, userText string, gcfg GoalConfig)
 		// 解析判据
 		status, evidence := ParseGoalCheck(res.Final)
 		res.Final = StripGoalCheck(res.Final)
+		lastOutput = res.Final // 剥掉 goal_check 之后再留存
 
 		switch status {
 		case "met":
