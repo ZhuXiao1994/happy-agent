@@ -179,6 +179,40 @@ func (u *undoStack) Depth() int {
 	return d
 }
 
+// PendingChange 是一条待回滚的改动（供 /diff 展示）。
+type PendingChange struct {
+	Path    string
+	Existed bool // false 表示这个文件是本会话新建的
+	Turn    int  // 第几轮（从 1 开始）
+}
+
+// Pending 返回所有尚未回滚的改动，按轮次从近到远。
+//
+// 用途：/diff —— 让用户看到"我这一路改了哪些文件"，再决定 /undo 几次。
+func (u *undoStack) Pending() []PendingChange {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	var out []PendingChange
+	total := len(u.turns)
+	if len(u.current) > 0 {
+		total++
+	}
+	// 最近的轮次排在前面，便于用户从上往下数
+	idx := total
+	for i := len(u.turns) - 1; i >= 0; i-- {
+		for _, e := range u.turns[i] {
+			out = append(out, PendingChange{Path: e.Path, Existed: e.Existed, Turn: idx})
+		}
+		idx--
+	}
+	if len(u.current) > 0 {
+		for _, e := range u.current {
+			out = append(out, PendingChange{Path: e.Path, Existed: e.Existed, Turn: total})
+		}
+	}
+	return out
+}
+
 // FinalizeTurn 在一轮结束时调用：把当前组的快照条目回填"改完后"的哈希，
 // 并把该组封存进 turns。
 //

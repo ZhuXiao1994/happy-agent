@@ -4,6 +4,8 @@ package main
 import (
 	"bufio"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -235,7 +237,13 @@ func run(args []string) int {
 	}
 	gate := perm.NewGate(guard, approver, perm.Mode(cfg.Mode))
 	hook := policy.NewHook(gate, snap, root)
-	undo := NewUndoStack(snap, filepath.Join(snapDir, "undo-index.json"))
+	// undo 索引必须按工作区隔离。
+	//
+	// 真实缺陷（里程碑 59）：索引原本固定在 <HAPPY_HOME>/snapshots/undo-index.json，
+	// 所有项目共用一个回滚栈。实测在项目 B 里执行 /undo，
+	// **回滚了项目 A 的文件**——用户以为在操作 B，实际改了 A。
+	undoIdxName := "undo-index-" + workspaceKey(root) + ".json"
+	undo := NewUndoStack(snap, filepath.Join(snapDir, undoIdxName))
 	hook.SetObserver(func(path string) { undo.Note(path) })
 
 	planMode := cfg.Mode == "plan"
@@ -864,4 +872,10 @@ func reasonText(r *core.TurnResult) string {
 	default:
 		return r.Reason
 	}
+}
+
+// workspaceKey 返回工作区的稳定短标识，用于让 per-workspace 文件互不冲突。
+func workspaceKey(root string) string {
+	sum := sha256.Sum256([]byte(strings.ToLower(filepath.Clean(root))))
+	return hex.EncodeToString(sum[:8])
 }

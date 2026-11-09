@@ -346,3 +346,16 @@ func (l *liveSession) PojiaStats() tui.PojiaStatsInfo {
 		ContinuePerTurn: st.ContinuePerTurn,
 	}
 }
+
+// PendingChanges 返回本会话尚未回滚的改动（/diff 用）。
+func (l *liveSession) PendingChanges() []tui.PendingChange {
+	if l.undo == nil {
+		return nil
+	}
+	raw := l.undo.Pending()
+	out := make([]tui.PendingChange, 0, len(raw))
+	for _, p := range raw {
+		out = append(out, tui.PendingChange{Path: p.Path, Existed: p.Existed, Turn: p.Turn})
+	}
+	return out
+}
