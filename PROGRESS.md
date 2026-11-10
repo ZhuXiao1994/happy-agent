@@ -7846,6 +7846,78 @@ return core.ToolOutcome{Content: res.Content, IsError: true, Summary: "权限拒
 破甲开启组现在能跑（有了正确的拒绝提示），但三个任务里两个仍然依赖 python 或需要编译器，
 本机条件不足。**有效样本数依然是 0，不声称破甲有效或无效。**
 
+## 里程碑 149 · 顺着"信息被吞掉"这条线继续查
+
+上轮的教训是"可观测性本身就是一种测试"。这轮扫其余写死的提示文本。
+
+### 扫出三处硬编码 Summary
+
+```
+loop.go:362    unknown tool: X          ← Summary 固定 "unknown tool"
+adapter.go:66  权限拒绝                  ← 上一轮已修
+adapter.go:75  权限拒绝 · <具体原因>      ← 上一轮已修
+```
+
+只剩 `unknown tool` 这一处。
+
+### 它的问题：只报错，不给帮助
+
+模型调了不存在的工具时，原来只回：
+
+```
+unknown tool: read
+```
+
+而模型最常犯的错就是**大小写不匹配**（`read` vs `Read`）——
+我把工具名定义成全大写开头，模型偶尔会按小写调。
+拿到这条错误，它只能**再猜一轮**，白烧一次 API 调用。
+
+改成：
+
+```
+unknown tool: read；可用工具: Read, Write。你要用的是不是 Read?
+```
+
+三件事一起给了：**错了什么、有哪些可选、最可能想要哪个**。
+
+### 最接近匹配的实现
+
+`closestName` 两级判定：
+
+1. **忽略大小写完全相同** → 直接返回（覆盖 90% 的情况）
+2. **编辑距离 ≤ 2** → 返回最近的（覆盖 `Greb` → `Grep`、`writ` → `Write`）
+
+差得更远的（`CompletelyDifferent`）返回空串——**不瞎猜**，免得给错建议帮倒忙。
+
+`editDistance` 是标准 Levenshtein，工具数 < 20，不需要优化。
+
+### 意外发现：那条分支从没被测过
+
+写测试时想构造"调不存在的工具"，发现 `stubRunner` 的实现是：
+
+```go
+func (r *stubRunner) Exec(...) (ToolOutcome, bool) {
+    out, ok := r.outcomes[name]
+    if !ok {
+        return ToolOutcome{Content: "no", IsError: true}, true   // ← ok 恒为 true
+    }
+    return out, true
+}
+```
+
+**它永远返回 `ok=true`**，所以 `loop.go` 里 `if !ok` 那条分支
+90 个里程碑从来没被任何测试走到过。
+
+补了个 `rejectingRunner`，对未知名字返回 `false`——和真实 `Registry` 的语义一致。
+
+### 门禁
+
+```
+✓ Build  ✓ Vet  ✓ gofmt  ✓ Architecture  ✓ Loop size  ✓ Script hygiene  ✓ Test(19 包)
+```
+
+`loop.go` 492 行（新代码放进 `toolnames.go`，守住了 500 行上限）。
+
 ## 已知缺口（后续里程碑）
 
 - ~~会话持久化与 `--last`~~（第 4 周已完成）
