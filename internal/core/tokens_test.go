@@ -40,3 +40,30 @@ func TestTurnResultCarriesTokens(t *testing.T) {
 		}
 	}
 }
+
+// goal 模式的每条出口都要带 token。
+//
+// 里程碑 136：goalFinish（超时/轮次上限走这条）原来不带 token，
+// 而 met / blocked 两条直接返回内部的 res（带 token）——
+// 于是"跑很久因为超时停下"这种情况，用户完全看不到花了多少。
+func TestGoalResultCarriesTokens(t *testing.T) {
+	// 每轮都返回 usage，但永远不达成判据 → 最终走 max-turns 出口
+	m := &stubModel{onStream: func(req ModelRequest) []ModelDelta {
+		return []ModelDelta{
+			{Text: "<goal_check>status: pending\nevidence: 还在做</goal_check>"},
+			{UsageIn: 1000, UsageOut: 50, HasUsage: true},
+			{Stop: "stop"},
+		}
+	}}
+	s := NewSession(LoopConfig{Model: m, Tools: &stubRunner{}, MaxTurns: 5})
+	res, _ := s.RunGoal(context.Background(), "做个不可能完成的任务",
+		GoalConfig{Objective: "永远达不成", MaxTurns: 3})
+
+	t.Logf("reason=%s in=%d out=%d turns=%d", res.Reason, res.InputTokens, res.OutputTokens, res.TurnsRun)
+	if res.InputTokens == 0 {
+		t.Errorf("goal 出口（%s）没带 token", res.Reason)
+	}
+	if res.OutputTokens == 0 {
+		t.Errorf("goal 出口（%s）没带 output token", res.Reason)
+	}
+}
