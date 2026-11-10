@@ -447,7 +447,7 @@ func run(args []string) int {
 	//
 	// 只在交互模式提示（单次任务没有后续交互，提示了也没用）。
 	var bashChanges []string
-	hook.SetBashChangeObserver(func(added, removed, modified []string) {
+	hook.SetBashChangeObserver(func(added, removed, modified []string, omitted int) {
 		for _, p := range removed {
 			bashChanges = append(bashChanges, "删除 "+relTo(root, p))
 		}
@@ -456,6 +456,10 @@ func run(args []string) int {
 		}
 		for _, p := range added {
 			bashChanges = append(bashChanges, "新建 "+relTo(root, p))
+		}
+		// 截断时必须说明还有多少，否则用户以为就这些（里程碑 166）。
+		if omitted > 0 {
+			bashChanges = append(bashChanges, fmt.Sprintf("…另有 %d 个文件未列出", omitted))
 		}
 	})
 

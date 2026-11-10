@@ -105,15 +105,23 @@ func isSignificant(path string) bool {
 }
 
 // filterSignificant 过掉噪音，只留下值得报告的变化。
-func filterSignificant(paths []string, limit int) []string {
-	out := make([]string, 0, len(paths))
+//
+// 第二个返回值是被省略的条数。
+//
+// 里程碑 166：原来只返回前 limit 条，多余的**静默丢弃**——
+// 一次 Bash 改了 50 个文件，用户只看到 20 条，以为就这些。
+// 截断本身没问题（避免刷屏），但必须告诉用户"还有 N 个没列出"。
+func filterSignificant(paths []string, limit int) (kept []string, omitted int) {
+	kept = make([]string, 0, limit)
 	for _, p := range paths {
-		if isSignificant(p) {
-			out = append(out, p)
-			if len(out) >= limit {
-				break
-			}
+		if !isSignificant(p) {
+			continue
+		}
+		if len(kept) < limit {
+			kept = append(kept, p)
+		} else {
+			omitted++
 		}
 	}
-	return out
+	return kept, omitted
 }

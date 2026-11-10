@@ -28,7 +28,7 @@ func TestBashChangesAreDetected(t *testing.T) {
 	h := NewHook(gate, snap, root)
 
 	var gotAdded, gotRemoved, gotModified []string
-	h.SetBashChangeObserver(func(a, r, m []string) {
+	h.SetBashChangeObserver(func(a, r, m []string, omitted int) {
 		gotAdded, gotRemoved, gotModified = a, r, m
 	})
 

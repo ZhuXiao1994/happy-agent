@@ -24,14 +24,14 @@ type Hook struct {
 	// bashBefore / onBashChange 支撑"Bash 改动了什么"的检测（里程碑 165）。
 	// Bash 没有快照能力（事先不知道它会改哪些文件），所以走"前后比对"。
 	bashBefore   wsFingerprint
-	onBashChange func(added, removed, modified []string)
+	onBashChange func(added, removed, modified []string, omitted int)
 }
 
 // SetBashChangeObserver 设置"Bash 执行后发现了文件变化"的回调。
 //
 // 回调里收到的路径是**已经被非快照途径改动**的文件——
 // 它们无法 /undo，唯一能做的是告诉用户。
-func (h *Hook) SetBashChangeObserver(f func(added, removed, modified []string)) {
+func (h *Hook) SetBashChangeObserver(f func(added, removed, modified []string, omitted int)) {
 	h.onBashChange = f
 }
 
@@ -128,8 +128,10 @@ func (h *Hook) After(ctx context.Context, name string, args json.RawMessage, res
 		added, removed, modified := h.bashBefore.diff(after)
 		h.bashBefore = nil
 		if h.onBashChange != nil {
-			h.onBashChange(filterSignificant(added, 20),
-				filterSignificant(removed, 20), filterSignificant(modified, 20))
+			ka, oa := filterSignificant(added, 20)
+			kr, or := filterSignificant(removed, 20)
+			km, om := filterSignificant(modified, 20)
+			h.onBashChange(ka, kr, km, oa+or+om)
 		}
 	}
 
