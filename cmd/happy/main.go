@@ -998,6 +998,18 @@ func renderEvent(w *bufio.Writer, e core.Event) {
 				fmt.Fprintf(w, "\n[%s]\n", msg)
 			}
 		}
+	case core.EvCompacted:
+		// 上下文被压缩时必须告诉用户——否则他会困惑
+		// "为什么模型突然不记得前面说过的话了"。
+		//
+		// 缺陷（里程碑 133）：renderEvent 处理了 7 种事件，
+		// 唯独漏了 EvCompacted；REPL 的 sink 同样漏了。
+		// 两条路径都静默，用户完全无感。
+		n := 0
+		if e.Text != nil {
+			n = len([]rune(e.Text.Delta))
+		}
+		fmt.Fprintf(w, "\n  ⌁ 上下文已压缩（摘要 %d 字），后续对话基于摘要继续\n", n)
 	case core.EvGoalProgress:
 		if e.Text != nil && e.Text.Delta != "" {
 			fmt.Fprintf(w, "%s\n", e.Text.Delta)

@@ -133,6 +133,20 @@ func (r *REPL) EventSink() func(core.Event) {
 			fmt.Fprintf(r.out, "  %s %s\n", mark, summary)
 			r.out.Flush()
 
+		case core.EvCompacted:
+			// 与 cmd/happy 的 renderEvent 保持一致（里程碑 133）。
+			if streaming {
+				fmt.Fprintln(r.out)
+				streaming = false
+			}
+			n := 0
+			if e.Text != nil {
+				n = len([]rune(e.Text.Delta))
+			}
+			fmt.Fprintf(r.out, "%s\n",
+				style.FG(style.Muted, fmt.Sprintf("  ⌁ 上下文已压缩（摘要 %d 字），后续对话基于摘要继续", n)))
+			r.out.Flush()
+
 		case core.EvGoalProgress:
 			if e.Text != nil && e.Text.Delta != "" {
 				if streaming {

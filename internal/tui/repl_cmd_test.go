@@ -111,3 +111,20 @@ func TestREPLUnknownCommand(t *testing.T) {
 		t.Errorf("应提示未知命令，实际输出:\n%s", out.String())
 	}
 }
+
+// REPL 的 sink 也要提示压缩（里程碑 133：两条渲染路径都曾漏掉 EvCompacted）。
+func TestREPLSinkShowsCompacted(t *testing.T) {
+	fs := &fakeSession{mode: "default", boundary: "workspace"}
+	r, out := newTestREPL(fs, "")
+	sink := r.EventSink()
+	sink(core.Event{
+		Kind: core.EvCompacted,
+		Text: &core.TextDelta{Delta: "一段摘要"},
+	})
+	r.out.Flush()
+
+	if !strings.Contains(out.String(), "上下文已压缩") {
+		t.Errorf("REPL sink 应提示压缩，实际输出: %q", out.String())
+	}
+	t.Logf("输出: %s", strings.TrimSpace(out.String()))
+}
