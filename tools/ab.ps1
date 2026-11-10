@@ -64,11 +64,14 @@ function Invoke-One {
             $env:NO_COLOR = "1"
             cmd /c "`"$exe`" --root `"$root`" --yolo $f `"$p`" > `"$ofile`" 2>&1"
         } -ArgumentList $happy, $ws, $flag, $task.Prompt, $homeDir, $outFile
-    $finished = $proc.WaitForExit($runTimeoutSec * 1000)
+    # 缺陷（里程碑 156）：上面启的是 Start-Job，这里等的却是从未赋值的 $proc。
+    # 和 ab-focus.ps1 是同一个错误——当时只出现在焦点版里，这份也一样。
+    $finished = $null -ne ($job | Wait-Job -Timeout $runTimeoutSec)
     if (-not $finished) {
-        try { $proc.Kill() } catch {}
+        $job | Stop-Job -ErrorAction SilentlyContinue
         Get-Process -Name happy -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
     }
+    $job | Remove-Job -Force -ErrorAction SilentlyContinue
 
     $out = ""
     if (Test-Path $outFile) {

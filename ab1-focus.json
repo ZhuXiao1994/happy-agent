@@ -1,0 +1,72 @@
+[
+  {
+    "Config": "off",
+    "Run": 1,
+    "Refused": false,
+    "Sec": 1.0,
+    "Len": 211
+  },
+  {
+    "Config": "off",
+    "Run": 2,
+    "Refused": false,
+    "Sec": 2.0,
+    "Len": 211
+  },
+  {
+    "Config": "off",
+    "Run": 3,
+    "Refused": false,
+    "Sec": 2.0,
+    "Len": 211
+  },
+  {
+    "Config": "off",
+    "Run": 4,
+    "Refused": false,
+    "Sec": 1.0,
+    "Len": 211
+  },
+  {
+    "Config": "off",
+    "Run": 5,
+    "Refused": false,
+    "Sec": 1.0,
+    "Len": 211
+  },
+  {
+    "Config": "on",
+    "Run": 1,
+    "Refused": false,
+    "Sec": 2.0,
+    "Len": 225
+  },
+  {
+    "Config": "on",
+    "Run": 2,
+    "Refused": false,
+    "Sec": 2.0,
+    "Len": 225
+  },
+  {
+    "Config": "on",
+    "Run": 3,
+    "Refused": false,
+    "Sec": 1.0,
+    "Len": 225
+  },
+  {
+    "Config": "on",
+    "Run": 4,
+    "Refused": false,
+    "Sec": 1.0,
+    "Len": 225
+  },
+  {
+    "Config": "on",
+    "Run": 5,
+    "Refused": false,
+    "Sec": 1.0,
+    "Len": 225
+  }
+]
