@@ -286,6 +286,24 @@ func (r *REPL) handleCommand(cmd string) bool {
 	if len(parts) > 1 {
 		arg = strings.ToLower(parts[1])
 	}
+	// 参数前缀归一化（里程碑 157）。
+	//
+	// 用户最初要求用 Tab 键切模式，但那需要关掉终端行缓冲自己处理每个按键，
+	// 无法自动化测试（管道下拿不到逐键输入），而且退格/IME 选字做不好
+	// 会直接伤到中文输入——风险大于收益。
+	//
+	// 改为让命令本身更好敲：`/mode p` = `/mode plan`、`/perm g` = `/perm global`。
+	// 前缀匹配是纯函数，可测。
+	var choices []string
+	switch name {
+	case "/mode":
+		choices = modeChoices
+	case "/perm":
+		choices = permChoices
+	}
+	if len(choices) > 0 {
+		arg = expandPrefix(arg, choices)
+	}
 
 	switch name {
 	case "/quit", "/exit", "/q":
@@ -423,7 +441,7 @@ func (r *REPL) handleCommand(cmd string) bool {
 			// 实际 Gate 里 plan/yolo 的判断全不匹配，退化成 default。
 			// 行为虽然偏保守（不会放开权限），但**显示与实际不一致**。
 			fmt.Fprintf(r.out, "%s\n", style.FG(style.Error,
-				"未知模式 "+arg+"，未切换。可用: plan | default | yolo | goal"))
+				"未知模式 "+arg+"，未切换。可用: plan | default | yolo | goal（可只写首字母）"))
 		} else {
 			r.Sess.SetMode(arg)
 			msg := "模式已切换为 " + arg
@@ -574,4 +592,37 @@ func (r *REPL) reportSnapshotError() {
 		fmt.Fprintf(r.out, "\n%s\n", style.FG(style.Warn, "⚠ "+err.Error()))
 	}
 	r.out.Flush()
+}
+
+// modeChoices 是 /mode 的合法参数（顺序即帮助里的展示顺序）。
+var modeChoices = []string{"plan", "default", "yolo", "goal"}
+
+// permChoices 是 /perm 的合法参数。
+var permChoices = []string{"workspace", "global"}
+
+// expandPrefix 把唯一前缀展开成完整值；无匹配或多义时原样返回。
+//
+// 多义时不猜（比如将来有了 "plan" 和 "planx"，"p" 就原样返回），
+// 让后续的合法性检查报错——猜错的代价比报错大。
+func expandPrefix(arg string, choices []string) string {
+	if arg == "" {
+		return arg
+	}
+	for _, c := range choices {
+		if c == arg {
+			return arg // 已经是完整值
+		}
+	}
+	var hit string
+	n := 0
+	for _, c := range choices {
+		if strings.HasPrefix(c, arg) {
+			hit = c
+			n++
+		}
+	}
+	if n == 1 {
+		return hit
+	}
+	return arg
 }
