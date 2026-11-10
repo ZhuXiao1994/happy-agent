@@ -1,0 +1,113 @@
+package tui
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"strings"
+	"testing"
+
+	"happy-agent/internal/core"
+)
+
+// fakeSession 只实现 REPL 命令会碰到的部分。
+type fakeSession struct {
+	mode     string
+	boundary string
+	pojia    bool
+	commands []string
+}
+
+func (f *fakeSession) Run(ctx context.Context, text string) core.TurnResult {
+	f.commands = append(f.commands, "RUN:"+text)
+	return core.TurnResult{Reason: "completed"}
+}
+func (f *fakeSession) SetMode(m string) { f.commands = append(f.commands, "SetMode:"+m); f.mode = m }
+func (f *fakeSession) Mode() string     { return f.mode }
+func (f *fakeSession) SetBoundary(b string) {
+	f.commands = append(f.commands, "SetBoundary:"+b)
+	f.boundary = b
+}
+func (f *fakeSession) Boundary() string                { return f.boundary }
+func (f *fakeSession) SetPojia(on bool) bool           { f.pojia = on; return true }
+func (f *fakeSession) Pojia() bool                     { return f.pojia }
+func (f *fakeSession) Undo(n int) (int, error)         { return 0, nil }
+func (f *fakeSession) PendingChanges() []PendingChange { return nil }
+func (f *fakeSession) SnapshotUsage() (int, int64)     { return 0, 0 }
+func (f *fakeSession) CleanSnapshots() (int, int64)    { return 0, 0 }
+func (f *fakeSession) SnapshotError() error            { return nil }
+func (f *fakeSession) RecordError() error              { return nil }
+func (f *fakeSession) Sessions() []SessionInfo         { return nil }
+func (f *fakeSession) Resume(prefix string) error      { return nil }
+func (f *fakeSession) SetGoalObjective(obj string)     { f.commands = append(f.commands, "SetGoal:"+obj) }
+func (f *fakeSession) PojiaStats() PojiaStatsInfo      { return PojiaStatsInfo{} }
+
+func newTestREPL(s Session, input string) (*REPL, *bytes.Buffer) {
+	var out bytes.Buffer
+	r := New(s, "")
+	r.out = bufio.NewWriter(&out)
+	r.in = bufio.NewReader(strings.NewReader(input))
+	return r, &out
+}
+
+// 非法模式名必须被拒绝，且**不调用 SetMode**。
+//
+// 里程碑 89 的缺陷是"回显切换成功但实际退化"；
+// 里程碑 130 的批量变异扫描发现 REPL 命令层完全没有单元测试——
+// 把非法名判定改成 false，所有测试照样通过。
+func TestREPLRejectsInvalidMode(t *testing.T) {
+	fs := &fakeSession{mode: "default", boundary: "workspace"}
+	r, out := newTestREPL(fs, "/mode badmode\n/quit\n")
+	r.Loop(context.Background())
+
+	for _, c := range fs.commands {
+		if strings.HasPrefix(c, "SetMode:badmode") {
+			t.Fatal("非法模式名不应调用 SetMode")
+		}
+	}
+	if !strings.Contains(out.String(), "未知模式") {
+		t.Errorf("应提示未知模式，实际输出:\n%s", out.String())
+	}
+}
+
+// 合法模式名必须被接受。
+func TestREPLAcceptsValidModes(t *testing.T) {
+	for _, m := range []string{"plan", "yolo", "goal", "default"} {
+		fs := &fakeSession{mode: "default", boundary: "workspace"}
+		input := "/mode " + m + "\n/quit\n"
+		if m == "goal" {
+			// /mode goal 不带判据会追问，再给一句避免卡住
+			input = "/mode goal\n完成标准\n/quit\n"
+		}
+		r, _ := newTestREPL(fs, input)
+		r.Loop(context.Background())
+		if fs.mode != m {
+			t.Errorf("/mode %s 后模式应为 %s，实得 %s", m, m, fs.mode)
+		}
+	}
+}
+
+// /perm 非法值应给用法提示，不改边界。
+func TestREPLRejectsInvalidBoundary(t *testing.T) {
+	fs := &fakeSession{mode: "default", boundary: "workspace"}
+	r, out := newTestREPL(fs, "/perm bogus\n/quit\n")
+	r.Loop(context.Background())
+
+	if fs.boundary != "workspace" {
+		t.Errorf("非法边界不应改变设置，实得 %s", fs.boundary)
+	}
+	if !strings.Contains(out.String(), "用法") {
+		t.Errorf("应给用法提示，实际输出:\n%s", out.String())
+	}
+}
+
+// 未知命令不应被执行。
+func TestREPLUnknownCommand(t *testing.T) {
+	fs := &fakeSession{mode: "default", boundary: "workspace"}
+	r, out := newTestREPL(fs, "/nosuchcommand\n/quit\n")
+	r.Loop(context.Background())
+
+	if !strings.Contains(out.String(), "未知命令") {
+		t.Errorf("应提示未知命令，实际输出:\n%s", out.String())
+	}
+}
