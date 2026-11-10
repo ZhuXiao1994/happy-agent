@@ -148,6 +148,9 @@ func runDoctor(cfg *config.Config, root string) int {
 	} else {
 		line("ok", "terminal", "支持颜色")
 	}
+	// 逐键联想可用性（里程碑 181）：用户反馈"候选不能选"时，
+	// 先看这一行判断到底走的是逐键还是整行回退。
+	line("ok", "联想/逐键", tui.KeystrokeDiagnostic())
 
 	fmt.Printf("\n%d ok, %d warn, %d fail\n\n", ok, warn, fail)
 	if fail > 0 {

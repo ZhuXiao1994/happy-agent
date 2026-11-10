@@ -26,6 +26,8 @@ const (
 	vkTab        = 0x09
 	vkReturn     = 0x0D
 	vkEscape     = 0x1B
+	vkUp         = 0x26
+	vkDown       = 0x28
 )
 
 var procReadConsoleInput = kernel32.NewProc("ReadConsoleInputW")
@@ -125,7 +127,9 @@ func (r *REPL) readLineInteractive() (string, bool) {
 	}
 
 	var buf []rune
-	r.renderFrame(buf)
+	sel := 0           // 当前高亮的候选索引（0 起）
+	selecting := false // 是否已进入"↑↓ 选择"模式（第一次回车后）
+	r.renderFrameSel(buf, sel, selecting)
 	for {
 		ke, ok := readConsoleOneKey(hIn)
 		if !ok {
@@ -136,41 +140,86 @@ func (r *REPL) readLineInteractive() (string, bool) {
 		if !ke.down {
 			continue // 非键事件或 keyup，跳过
 		}
+		cs := computeCompletion(string(buf))
+		hasCands := len(cs.Candidates) > 0
+		if sel >= len(cs.Candidates) && len(cs.Candidates) > 0 {
+			sel = len(cs.Candidates) - 1
+		}
+		if sel < 0 {
+			sel = 0
+		}
+
 		switch ke.vk {
 		case vkReturn:
-			// 接受当前候选（若有唯一候选且 buf 是前缀）或提交原文。
+			// 第一次回车：若有多候选且还没进入选择 → 进入选择模式，不提交。
+			// 已进入选择（或只有唯一/无候选）→ 提交 hightlight 项/原文。
+			if !selecting && len(cs.Candidates) > 1 {
+				selecting = true
+				sel = 0
+				r.renderFrameSel(buf, sel, selecting)
+				continue
+			}
 			final := string(buf)
-			if cs := computeCompletion(final); len(cs.Candidates) == 1 {
-				// 唯一候选 → 补全完整命令名
-				final = cmdName(cs.Candidates[0])
+			if hasCands {
+				final = cmdName(cs.Candidates[sel])
 			}
 			fmt.Fprint(r.out, "\r\x1b[J")
 			fmt.Fprint(r.out, style.FG(style.User, "> ")+final+"\r\n")
 			r.out.Flush()
 			return final, true
+		case vkUp:
+			if hasCands {
+				sel--
+				if sel < 0 {
+					sel = len(cs.Candidates) - 1 // 循环到末项
+				}
+				r.renderFrameSel(buf, sel, selecting)
+			}
+		case vkDown:
+			if hasCands {
+				sel++
+				if sel >= len(cs.Candidates) {
+					sel = 0 // 循环到首项
+				}
+				r.renderFrameSel(buf, sel, selecting)
+			}
 		case vkBack:
-			if len(buf) > 0 {
+			if selecting {
+				selecting = false // 退格退出选择，回到打字
+			} else if len(buf) > 0 {
 				buf = buf[:len(buf)-1]
 			}
-			r.renderFrame(buf)
+			sel = 0
+			r.renderFrameSel(buf, sel, selecting)
 		case vkEscape:
-			buf = buf[:0]
-			r.renderFrame(buf)
+			if selecting {
+				selecting = false // Esc 退出选择模式
+			} else {
+				buf = buf[:0]
+			}
+			sel = 0
+			r.renderFrameSel(buf, sel, selecting)
 		case vkTab:
-			cs := computeCompletion(string(buf))
 			if len(cs.Candidates) == 1 {
 				buf = []rune(cmdName(cs.Candidates[0]))
+				selecting = false
+				sel = 0
 			} else if pre := commonPrefix(cs.Candidates); pre != "" {
 				buf = []rune(pre)
+				selecting = false
+				sel = 0
 			}
-			r.renderFrame(buf)
+			r.renderFrameSel(buf, sel, selecting)
 		default:
 			if ke.char == '\t' {
 				continue
 			}
 			if ke.char >= 32 && ke.char < 0x7F {
+				// 打字会退出选择模式并追加字符。
+				selecting = false
 				buf = append(buf, rune(ke.char))
-				r.renderFrame(buf)
+				sel = 0
+				r.renderFrameSel(buf, sel, selecting)
 			} else if ke.char >= 0x80 {
 				// IME/宽字符：交回整行。
 				setConsoleModeW(hIn, oldIn)
@@ -185,26 +234,60 @@ func (r *REPL) readLineInteractive() (string, bool) {
 	}
 }
 
-// renderFrame 重画输入行与候选区。
-func (r *REPL) renderFrame(buf []rune) {
+// renderFrameSel 重画输入行与候选区，高亮第 sel 项；
+// selecting=true 时提示"↑↓ 选择，Enter 确认，Esc 返回"。
+func (r *REPL) renderFrameSel(buf []rune, sel int, selecting bool) {
 	var b strings.Builder
 	b.WriteString("\r\x1b[J") // 回行首、清到屏幕底
 	b.WriteString(style.FG(style.User, "> ") + string(buf))
 	cs := computeCompletion(string(buf))
 	if cs.Active && len(cs.Candidates) > 0 {
-		for _, c := range cs.Candidates {
-			b.WriteString("\r\n  " + style.FG(style.Muted, c))
+		if sel < 0 {
+			sel = 0
 		}
-		// 候选打印后光标在最后一行；回到输入行末尾。
-		for i := 0; i < len(cs.Candidates); i++ {
+		if sel >= len(cs.Candidates) {
+			sel = len(cs.Candidates) - 1
+		}
+		for i, c := range cs.Candidates {
+			if i == sel {
+				// 高亮当前项：前导 ▶ + 加重色，让"能选"一目了然。
+				b.WriteString("\r\n  " + style.FG(style.Accent, "▶ "+c))
+			} else {
+				b.WriteString("\r\n    " + style.FG(style.Muted, c))
+			}
+		}
+		if selecting {
+			b.WriteString("\r\n  " + style.FG(style.Muted, "↑↓ 选择 · Enter 确认 · Esc 返回"))
+		}
+		// 回到输入行末尾：上移 (候选数 + 提示行) 行。
+		up := len(cs.Candidates)
+		if selecting {
+			up++
+		}
+		for i := 0; i < up; i++ {
 			b.WriteString("\x1b[A")
 		}
-		// 行首后移到 buf 末尾
 		b.WriteString("\r")
 		b.WriteString(style.FG(style.User, "> ") + string(buf))
 	}
 	fmt.Fprint(r.out, b.String())
 	r.out.Flush()
+}
+
+// KeystrokeDiagnostic 返回逐键读取能力的诊断字符串（供 --doctor 用）。
+//
+// 里程碑 181 的逐键联想在真终端的可用性无法在本机沙箱自测（stdin 是管道），
+// 这个函数让用户跑 `happy --doctor` 就能看出到底走的是逐键还是整行回退。
+func KeystrokeDiagnostic() string {
+	if !isInteractiveInput() {
+		return "stdin 不是交互终端（管道/重定向）→ 使用整行读取，无逐键联想"
+	}
+	hIn, _, _ := procGetStdHandle.Call(stdInputHandle)
+	mode, ok := getConsoleModeW(hIn)
+	if !ok {
+		return "无法读取 console 模式（GetConsoleMode 失败）→ 逐键联想不可用，回退整行"
+	}
+	return fmt.Sprintf("交互终端，console 模式 0x%x → 逐键联想可用", mode)
 }
 
 // cmdName 从 "命令  说明" 里取出命令名。
