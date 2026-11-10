@@ -6779,6 +6779,58 @@ TestREPLUnknownCommand         /nosuchcommand → 提示未知命令
 
 这轮把"未捕获"逐个查清后，**只有 tui 是真缺口**，其余都是我的变异选得不好。
 
+## 里程碑 131 · 扫描 tools 与 perm 两个大包 —— 六个变异全捕获
+
+上轮的批量扫描发现 tui 是唯一真缺口。这轮把两个最大的包
+（`tools` 34 个导出函数、`perm` 32 个）继续压一遍。
+
+### 六个变异，六个都被捕获
+
+| 包 | 变异 | 捕获它的测试 |
+|---|---|---|
+| tools | `normalizeOutput` 不检测非 UTF-8 | `TestS13_NonUTF8Flagged` |
+| tools | `friendlyIOError` 不翻译（返回原始错误） | 3 个，含 `TestWin_ReadOnlyFileWrite` |
+| tools | `paramHint` 永远返回空 | `TestMissingParamGivesHint` |
+| perm | `AnalyzeCommand` 永远返回 Allow | 4+ 个（S4/S5/命令矩阵）|
+| perm | `ExtractPaths` 永远返回空 | 4 个绕过测试（Bypass/重定向/Yolo）|
+| perm | `isSystemProtected` 永远 false | 3 个（S17/权限矩阵/系统目录）|
+
+### 两个"变异无效"的教训
+
+这轮又碰到两次改名类变异被工具拦下：
+
+```
+⚠️ 变异导致编译失败——这不是有效验证（编译器帮的忙，不是测试）
+```
+
+`paramHint` → `paramHintUnused`、`isSystemProtected` → `isSystemProtectedUnused`，
+都会让调用方编译失败。**改名不是有效变异**——它测的是编译器，不是测试。
+
+正确做法：在函数体里加一句 `return`，保持签名不变。
+
+工具把这种情况单独标成 exit 3 而不是"未捕获"，就是为了防止把编译错误当成测试有效。
+
+### 两个包的覆盖质量
+
+`tools` 和 `perm` 是项目里最大的两个包，也是安全与体验最直接的落点。
+六个变异全部被多个测试捕获，说明这两个包的测试不是摆设。
+
+对比上轮的 tui（零覆盖），差距很明显——
+tui 的 5 个测试文件全在测渲染和审批器，**没一个测命令解析**。
+
+### 累计覆盖图
+
+| 包 | 变异验证状态 |
+|---|---|
+| perm | ✅ 6 处（只读判定双向、CheckWrite/Command、junction、系统保护、路径提取）|
+| tools | ✅ 4 处（输出上限、编码、IO 错误翻译、参数提示）|
+| pojia | ✅ 5 道闸 + hardStop |
+| core | ✅ 压缩三函数 + restoreHistory |
+| session | ✅ 快照/undo/索引/清理 |
+| policy | ✅ MCP 确认 |
+| repomap | ✅ 忽略目录 |
+| **tui** | ⚠️ **上轮才补上（原为零覆盖）** |
+
 ## 已知缺口（后续里程碑）
 
 - ~~会话持久化与 `--last`~~（第 4 周已完成）
