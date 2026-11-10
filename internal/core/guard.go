@@ -44,12 +44,6 @@ func guardText(g Guard) (s string) {
 	return g.ContinueText()
 }
 
-// guardReset 带 panic 保护的 ResetTurn。
-func guardReset(g Guard, sessionID string) {
-	defer func() { _ = recover() }()
-	g.ResetTurn(sessionID)
-}
-
 // hasHumanMessageThisTurn 判断本次 turn 里是否出现过真人消息（非 Synthetic）。
 //
 // 用途：G9「人工优先」——真实用户中途发话后，破甲的自动注入应当退让，

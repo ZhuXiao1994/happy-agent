@@ -7984,6 +7984,81 @@ func (f *fakeSession) Resume(prefix string) error { return nil }
 第 2 种更隐蔽：覆盖率工具会显示"这行执行过了"，
 因为替身确实调用到了那一行，只是**永远走同一条分支**。
 
+## 里程碑 151 · 找死代码，以及一次我自己造成的假警报
+
+上轮查测试替身。这轮换个方向：**代码里有没有写了却永远不会执行的东西**。
+
+### 用 AST 找未被引用的非导出函数
+
+写了个临时扫描器（统计标识符出现次数，只出现 1 次即声明本身）：
+
+```
+未被引用的非导出函数：
+  guard.go:48      guardReset
+  readonly.go:256  trimParens
+  readonly.go:273  lastIndexAny     ← 误报（实际调用的是 strings.LastIndexAny）
+  readonly.go:277  trimSuffix       ← 误报（实际调用的是 strings.TrimSuffix）
+```
+
+两个真死代码，两个是跟标准库同名造成的误报。
+
+删掉了 `guardReset` 和 `trimParens`。
+
+### 🔴 然后我误判了一次：以为 `ResetTurn` 从来没被调用
+
+删 `guardReset` 时注意到：`core` 的 `Guard` 接口里有 `ResetTurn`，
+`pojia` 也有完整实现，**但 core 从来没调用过**。
+
+第一反应：这是个 bug——`perTurn` 只增不减，"每轮限次"（G6）会退化成"会话限次"。
+
+还写了个测试去证明它。结果……
+
+```go
+t.Log("确认：不重置时 turn 2 拿不到额度（当前行为）")
+```
+
+**测试 SKIP 了。** 说明 turn 2 拿到了额度——和我预期相反。
+
+回去读 `ShouldRecover`：
+
+```go
+if c.turn != turn {
+    c.turn = turn
+    c.perTurn = 0      // ← 换 turn 时自己重置了
+    c.lastKey = ""
+}
+```
+
+**它靠 `c.turn != turn` 自动重置，根本不需要外部调 `ResetTurn`。**
+
+所以：
+- `ResetTurn` 是"强制清零"用的冗余接口，当前没人调也不影响正确性
+- 我删掉的 `guardReset` 确实是死代码，删得对
+- **但"ResetTurn 没被调用 = 缺陷"这个判断是错的**
+
+### 怎么处理这个误判
+
+没有假装没发生过。把那个错误的测试**改写成记录真实行为的测试**：
+
+`TestG6ResetsByTurnNumber` —— 断言"换 turn 额度自动恢复"，
+并加了断言"turn 1 第 5 次不注入"，把 G6 的两面都钉住。
+
+`TestResetTurnStillWorks` —— 确认显式调用也有效（虽然没人调）。
+
+统计输出印证了行为：
+
+```
+{RefusalPerTurn:1 RefusalTotal:5 ...}
+         ↑ 已重置      ↑ 跨 turn 累计
+```
+
+### 这一轮的教训
+
+**"接口存在但没被调用"不等于"功能失效"。**
+调用方可能通过别的方式（这里是 turn 编号比较）达到了同样效果。
+
+报缺陷之前先问一句：**这个效果是不是已经在别处实现了？**
+
 ## 已知缺口（后续里程碑）
 
 - ~~会话持久化与 `--last`~~（第 4 周已完成）

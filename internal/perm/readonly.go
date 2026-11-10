@@ -253,10 +253,6 @@ func trimSpace(s string) string {
 	return strings.TrimSpace(s)
 }
 
-func trimParens(s string) string {
-	return strings.Trim(s, "()")
-}
-
 // toLowerASCII 转小写（命令名只含 ASCII，用标准库即可）。
 func toLowerASCII(s string) string {
 	return strings.ToLower(s)
