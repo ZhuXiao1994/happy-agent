@@ -109,6 +109,10 @@ type REPL struct {
 	// awaitGoalCriteria：/mode goal 后等待用户给出判据
 	awaitGoalCriteria bool
 
+	// interactive 为 true 且 stdin 是真终端时，启用逐键读行 + 实时候选。
+	// 测试构造的 REPL 默认 false，走整行读取（可用管道喂输入）。
+	interactive bool
+
 	out *bufio.Writer
 	in  *bufio.Reader
 }
@@ -119,10 +123,11 @@ func New(sess Session, banner string) *REPL {
 	// Windows 传统控制台不支持 ANSI 的情况（里程碑 178 乱码缺陷）。
 	style.Init(!ColorEnabled())
 	return &REPL{
-		Sess:   sess,
-		Banner: banner,
-		out:    bufio.NewWriter(os.Stdout),
-		in:     bufio.NewReader(os.Stdin),
+		Sess:        sess,
+		Banner:      banner,
+		interactive: true,
+		out:         bufio.NewWriter(os.Stdout),
+		in:          bufio.NewReader(os.Stdin),
 	}
 }
 
@@ -265,10 +270,24 @@ func (r *REPL) Loop(ctx context.Context) error {
 	}
 	for {
 		r.printStatusBar()
-		fmt.Fprint(r.out, style.FG(style.User, "> "))
-		r.out.Flush()
 
-		line, err := r.in.ReadString('\n')
+		// 真终端里用逐键读行（边打边弹命令候选）；管道/测试环境退回整行。
+		var line string
+		var err error
+		if r.interactive && isInteractiveInput() {
+			// 逐键层自己会画提示符与候选。
+			var got bool
+			line, got = r.readLineInteractive()
+			if !got {
+				fmt.Fprint(r.out, style.FG(style.User, "> "))
+				r.out.Flush()
+				line, err = r.in.ReadString('\n')
+			}
+		} else {
+			fmt.Fprint(r.out, style.FG(style.User, "> "))
+			r.out.Flush()
+			line, err = r.in.ReadString('\n')
+		}
 		if err != nil {
 			fmt.Fprintln(r.out)
 			return nil

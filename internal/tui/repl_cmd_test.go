@@ -99,6 +99,7 @@ func (f *fakeSession) RemoveProvider(name string) error {
 func newTestREPL(s Session, input string) (*REPL, *bytes.Buffer) {
 	var out bytes.Buffer
 	r := New(s, "")
+	r.interactive = false // 测试走整行读取（管道喂输入），不走逐键
 	r.out = bufio.NewWriter(&out)
 	r.in = bufio.NewReader(strings.NewReader(input))
 	return r, &out
