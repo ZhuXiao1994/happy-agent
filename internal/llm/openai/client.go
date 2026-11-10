@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -207,8 +208,12 @@ func (c *Client) Stream(ctx context.Context, req llm.Request) (<-chan llm.Delta,
 	if resp.StatusCode != http.StatusOK {
 		defer resp.Body.Close()
 		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		// 里程碑 172：provider 的错误响应体里**可能回显 api key**
+		// （实测 DeepSeek 的 401 会写 "Your api key: sk-xxx is invalid"）。
+		// 用户截图求助或把日志贴到 issue 时，key 就泄露了。
+		// 转述前先脱敏——这是我们能做的保护。
 		return nil, fmt.Errorf("provider HTTP %d: %s\n%s",
-			resp.StatusCode, strings.TrimSpace(string(msg)), httpStatusHint(resp.StatusCode))
+			resp.StatusCode, redactSecrets(strings.TrimSpace(string(msg))), httpStatusHint(resp.StatusCode))
 	}
 
 	ch := make(chan llm.Delta)
@@ -349,7 +354,7 @@ func (c *Client) doWithRetry(ctx context.Context, req *http.Request) (*http.Resp
 		if resp.StatusCode >= 500 || resp.StatusCode == http.StatusTooManyRequests {
 			body, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
 			resp.Body.Close()
-			lastErr = fmt.Errorf("provider HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+			lastErr = fmt.Errorf("provider HTTP %d: %s", resp.StatusCode, redactSecrets(strings.TrimSpace(string(body))))
 			continue
 		}
 		ok = true
@@ -573,3 +578,24 @@ func httpStatusHint(status int) string {
 	}
 	return ""
 }
+
+// redactSecrets 把错误文本里形似 API key 的片段打码。
+//
+// 为什么需要（里程碑 172）：provider 在 401 里会回显 "Your api key: sk-xxx"。
+// happy 原样转述，用户一截图就泄露了。
+//
+// 只打码**明显的密钥形态**，避免误伤正常文本：
+//   - sk- + 至少 8 个字符
+//   - 其它常见的 Bearer token（32 位以上连续 base62）
+func redactSecrets(s string) string {
+	// sk- 开头的密钥
+	s = skPattern.ReplaceAllString(s, "sk-****")
+	// "api key: xxxx" / "api_key=xxxx" 这类后面跟的长串
+	s = apiKeyPattern.ReplaceAllString(s, "${1}****")
+	return s
+}
+
+var (
+	skPattern     = regexp.MustCompile(`sk-[A-Za-z0-9_\-]{8,}`)
+	apiKeyPattern = regexp.MustCompile(`(?i)((?:api[_ ]?key|token|authorization)["'\s:=]*(?:bearer\s+)?)([A-Za-z0-9_\-\.]{12,})`)
+)

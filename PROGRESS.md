@@ -9777,6 +9777,74 @@ REPL 增加一个分支：
 
 "谎"比"哑"更危险——**因为它看起来是正常工作的**。
 
+## 里程碑 172 · provider 的错误响应里带着 api key
+
+继续查"错误信息看不懂"这一层。逐个测配置错误的变体，看用户能读到什么。
+
+### 大部分做得不错
+
+```
+base_url 缺协议 → 诊断：base_url 里没有域名（检查是否漏了 https:// 和主机名）
+鉴权失败       → 排查：检查 api_key 是否正确、是否过期...
+域名不存在     → 诊断：被解析到 198.18.x.x（TUN 保留段）...
+```
+
+其中第三条我一开始怀疑是**误诊**——`.invalid` 是 RFC 2606 规定的保留域名，
+按理不该解析到任何地址。
+
+用 `nslookup` 验证：**本机代理确实把它解析到了 198.18.1.141**。
+
+诊断是对的，我又错了一次。
+
+### 🔴 但发现一个真实问题
+
+```
+[错误: provider HTTP 401: {"error":{"message":"Authentication Fails,
+Your api key: k is invalid", ...}}]
+```
+
+**provider 在 401 响应体里回显了 api key。**
+
+happy 原样转述。用户要是在 GitHub issue 里贴这段、或者截图求助，**key 就泄露了**。
+
+而且这个泄露渠道很隐蔽：没人会想到"报错信息里会带自己的密钥"。
+
+### 修法：转述前脱敏
+
+```go
+func redactSecrets(s string) string {
+    s = skPattern.ReplaceAllString(s, "sk-****")
+    s = apiKeyPattern.ReplaceAllString(s, "${1}****")
+    return s
+}
+```
+
+覆盖三种形态：
+
+| 输入 | 输出 |
+|---|---|
+| `Your api key: sk-abcdefghijklmnop12345` | `Your api key: sk-****` |
+| `"api_key=sk-1234567890abcdefXYZ"` | `"api_key=sk-****"` |
+| `Authorization: Bearer abcdef...` | `Authorization: Bearer ****` |
+
+同时验证**不误伤**：
+
+```
+model gpt-4o is not available     → 原样
+rate limit exceeded, retry 30s    → 原样
+context_length_exceeded           → 原样
+```
+
+### 一个反直觉的点
+
+第一次测的时候，输出显示 `****2345`——看起来脱敏成功了。
+
+但那**是 DeepSeek 自己打的码**（它只回显后四位）。我的脱敏根本没被执行到。
+
+用短 key（`k`）再测才发现：短 key 不被 DeepSeek 打码，happy 原样显示。
+
+**"看起来对"和"是我的代码做的"是两回事。** 得用能区分两者的输入去测。
+
 ## 已知缺口（后续里程碑）
 
 - ~~会话持久化与 `--last`~~（第 4 周已完成）
