@@ -88,6 +88,7 @@
 | 80 | **模型名带前缀导致 404 + 无 /model** | 配置写 `deepseek/deepseek-v4.1-flash`（网关实际是 `deepseek-v4.1-flash`）→ model_not_found；且 provider/model 启动时闭包捕获不可变，运行时无法切换。修：改正配置名 + 新增 `/model` 命令（改 curModel 可变 + 重建会话继承历史） | 179 |
 | 81 | **缺 /provider + 无命令联想** | 增删供应商只能手改 config.toml；命令全靠死记。修：`/provider`（查看/新增/删除，行级写盘+原子 rename）、`commandRegistry` 单一事实源驱动的命令联想（唯一前缀补全、多候选项下拉列表） | 180 |
 | 82 | **联想只在回车后才有，等于没有** | 用户敲 `/mo` 不打回车什么都不出现。修：Windows 逐键行编辑器（`ReadConsoleInputW`），边打边在下方列候选；IME 字符立即交回整行避免破坏中文输入；非 TTY/非 Windows 安全降级 | 181 |
+| 83 | **逐键在某些终端不生效，选择无从谈起** | `/provider` 列完就回提示符，无法选。根因：该终端走整行读取，逐键 UI 未运行。修：`/provider` 改带编号 + "输入编号切换"，纯整行可用、不依赖逐键；REPL 与 doctor 输出当前走逐键还是整行 | 182 |
 
 ## 里程碑 1 · 第 2 周结束 —— 已达成
 
