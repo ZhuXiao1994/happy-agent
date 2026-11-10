@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strings"
 
 	"happy-agent/internal/core"
 	"happy-agent/internal/perm"
@@ -64,7 +65,14 @@ func (a *runnerAdapter) Exec(ctx context.Context, name string, args []byte) (cor
 				res.Content = "用户拒绝并停止：" + err.Error()
 				return core.ToolOutcome{Content: res.Content, IsError: true, Summary: "用户中止", Stop: true}, true
 			}
-			return core.ToolOutcome{Content: res.Content, IsError: true, Summary: "权限拒绝"}, true
+			// Summary 就是终端上那一行。
+			//
+			// 缺陷（里程碑 148）：原来固定写"权限拒绝"，把 err 里的具体原因全丢了——
+			// 用户只看到四个字，不知道被拒的是哪个路径、哪条规则，
+			// 也就无从判断该换个写法还是该改边界。
+			// content 里有完整原因（给模型看），这里给用户看要点。
+			return core.ToolOutcome{Content: res.Content, IsError: true,
+				Summary: "权限拒绝 · " + summarizeDenial(err)}, true
 		}
 	}
 
@@ -106,4 +114,19 @@ func summaryOf(name string, r Result) string {
 		return ""
 	}
 	return name + " 完成"
+}
+
+// summarizeDenial 从权限错误里抽出给人看的一句话。
+//
+// perm 包的错误已经写得够具体（"权限拒绝：C:\x 不可写入（越界或系统保护目录）"），
+// 只是前缀重复，去掉即可；太长的话截到 80 字。
+func summarizeDenial(err error) string {
+	s := err.Error()
+	s = strings.TrimPrefix(s, "权限拒绝：")
+	s = strings.TrimPrefix(s, "权限拒绝: ")
+	r := []rune(s)
+	if len(r) > 80 {
+		return string(r[:80]) + "…"
+	}
+	return s
 }

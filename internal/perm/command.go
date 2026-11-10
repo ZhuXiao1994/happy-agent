@@ -160,8 +160,8 @@ func splitSubcommands(c string) []string {
 func ExtractPaths(cmd string) []string {
 	var out []string
 	for _, sub := range splitSubcommands(cmd) {
-		for _, tok := range strings.Fields(sub) {
-			t := strings.Trim(tok, `"'\`)
+		for _, tok := range splitQuoted(sub) {
+			t := strings.Trim(tok, `"'`)
 			if t == "" || strings.HasPrefix(t, "-") {
 				continue
 			}
@@ -193,4 +193,47 @@ func looksLikeFileName(s string) bool {
 		}
 	}
 	return true
+}
+
+// splitQuoted 按空白切分，但**尊重引号**。
+//
+// 缺陷（里程碑 148）：原来用 strings.Fields，它不知道引号是什么。
+// 于是 `copy x.txt "C:\Program Files\evil.exe"` 被切成
+// `["x.txt", "C:\Program", "Files\evil.exe"]`——
+// 边界检查看到的是两条错误路径，而不是真正的目标。
+// 更糟的是 UNC：`copy a "\\server\share\out.txt"` 里
+// `\\server` 的前导反斜杠会被 Trim 掉，变成相对路径 `server\share\out.txt`，
+// 边界判定直接失效。
+//
+// 这里保留引号内的原样内容（包括 \\ 前缀），交给调用方处理。
+func splitQuoted(s string) []string {
+	var out []string
+	var cur strings.Builder
+	inQuote := rune(0)
+	hadQuote := false
+	for _, r := range s {
+		switch {
+		case inQuote != 0:
+			if r == inQuote {
+				inQuote = 0
+			} else {
+				cur.WriteRune(r)
+			}
+		case r == '"' || r == '\'':
+			inQuote = r
+			hadQuote = true
+		case r == ' ' || r == '\t' || r == '\n' || r == '\r':
+			if cur.Len() > 0 || hadQuote {
+				out = append(out, cur.String())
+				cur.Reset()
+				hadQuote = false
+			}
+		default:
+			cur.WriteRune(r)
+		}
+	}
+	if cur.Len() > 0 || hadQuote {
+		out = append(out, cur.String())
+	}
+	return out
 }
