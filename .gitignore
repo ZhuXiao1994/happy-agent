@@ -69,3 +69,7 @@ duptest-*/
 /ab1-focus.json
 /ab1-result.json
 /ab*-*.json
+# 里程碑 167：测试工作区（.w165 / .w166b / .w167c 这类），按前缀忽略
+/.w[0-9]*/
+/.perf-ws/
+/.scan-ws/
