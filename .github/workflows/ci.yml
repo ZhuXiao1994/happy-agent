@@ -59,11 +59,12 @@ jobs:
             Write-Host "FAIL: loop.go 超过 500 行约束"
             exit 1
           }
-        # 脚本卫生检查（里程碑 121）
-        #
-        # 背景：里程碑 91 和 120 两次踩到"中文参数在空格处被截断"，
-        # 两次都只记录在 PROGRESS 里，第三次照样会踩。
-        # 把规则写成检查，跑一遍就知道有没有人又写错了。
-        - name: Script hygiene
-          shell: pwsh
-          run: pwsh -File tools/check-scripts.ps1
+
+      # 脚本卫生检查（里程碑 121）
+      #
+      # 背景：里程碑 91 和 120 两次踩到"中文参数在空格处被截断"，
+      # 两次都只记录在 PROGRESS 里，第三次照样会踩。
+      # 把规则写成检查，跑一遍就知道有没有人又写错了。
+      - name: Script hygiene
+        shell: pwsh
+        run: pwsh -File tools/check-scripts.ps1
