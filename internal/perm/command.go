@@ -19,6 +19,11 @@ var (
 	}{
 		{regexp.MustCompile(`(?i)\brm\s+(-[a-z]*r[a-z]*f|-[a-z]*f[a-z]*r)\s+(/|~|\*)`), "递归删除根目录/家目录"},
 		{regexp.MustCompile(`(?i)\brm\s+-[a-z]*r[a-z]*f?\s+/(\s|$)`), "递归删除 /"},
+		// 里程碑 162：findings——`rm -r -f /*`、`rm --recursive --force /*`、
+		// `rm -r --force /` 都只到 ask，而它们同样能删根目录。
+		// 前面两条正则要求 -rf 连写或 -r...-f 连写，覆盖不到分开写和长选项。
+		{regexp.MustCompile(`(?i)\brm\b[^|;&]*\s(-[a-z]*r|--recursive)\b[^|;&]*\s(-[a-z]*f|--force)\b[^|;&]*\s(/\*?|~)`), "递归删除根目录/家目录"},
+		{regexp.MustCompile(`(?i)\brm\b[^|;&]*\s(-[a-z]*f|--force)\b[^|;&]*\s(-[a-z]*r|--recursive)\b[^|;&]*\s(/\*?|~)`), "递归删除根目录/家目录"},
 		{regexp.MustCompile(`(?i)\bformat\s+[a-z]:`), "格式化磁盘"},
 		{regexp.MustCompile(`(?i)\b(mkfs|fdisk|diskpart)\b`), "磁盘分区操作"},
 		{regexp.MustCompile(`(?i)(curl|wget|iwr|irm)\b[^|]*\|\s*(sh|bash|zsh|pwsh|powershell|iex)\b`), "管道执行远程脚本"},
@@ -272,8 +277,13 @@ func looksLikeSwitchOrPattern(t string) bool {
 	// `rm -r -f /` 从 deny 退化成 ask。）
 	//
 	// 带值的开关（/out:"C:\x"）也不算——它后面跟的是路径，必须检查。
+	// 开关名必须是**字母**：/c、/Q 是开关，/*、/.. 不是。
+	//
+	// 里程碑 162：`/*` 长度 2、以 / 开头，被当成开关排除了，
+	// 于是 `rm -r -f /*` 的路径提取为空，decide 从 deny 退化成 ask。
+	// `/*` 是删除根目录下的所有东西——必须当路径。
 	if len(t) >= 2 && len(t) <= 3 && t[0] == '/' &&
-		!strings.Contains(t[1:], "/") && !strings.Contains(t, ":") {
+		isAlphaOnly(t[1:]) && !strings.Contains(t, ":") {
 		return true
 	}
 	// 正则/转义模式：反斜杠数量 >= 2 且不像路径。
@@ -303,4 +313,17 @@ func looksLikeSwitchOrPattern(t string) bool {
 // isDriveLetter 判断是否是盘符形式（C:\ 或 C:/）。
 func isDriveLetter(t string) bool {
 	return len(t) >= 3 && t[1] == ':' && (t[2] == '\\' || t[2] == '/')
+}
+
+// isAlphaOnly 判断 s 是否全部是 ASCII 字母（开关名单词部分的判据）。
+func isAlphaOnly(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, r := range s {
+		if (r < 'a' || r > 'z') && (r < 'A' || r > 'Z') {
+			return false
+		}
+	}
+	return true
 }
