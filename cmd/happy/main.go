@@ -920,6 +920,22 @@ func dump(cfg *config.Config, root, boundary string) {
 		}
 		fmt.Println(strings.Join(names, ", "))
 	}
+
+	// MCP 服务器也要显示（里程碑 143）。
+	// 原来 --dump-config 只打印 provider，MCP 段落写了却看不到——
+	// 用户没法确认自己的 [[mcp.servers]] 到底有没有被读到。
+	if len(cfg.MCPServers) > 0 {
+		fmt.Printf("已配置 MCP 服务器: %d 个\n", len(cfg.MCPServers))
+		for _, s := range cfg.MCPServers {
+			state := "启用"
+			if !s.Enabled {
+				state = "禁用"
+			}
+			fmt.Printf("  - %s (%s): %s %s\n", s.Name, state, s.Command, strings.Join(s.Args, " "))
+		}
+	} else {
+		fmt.Println("已配置 MCP 服务器: 无")
+	}
 }
 
 func firstNonEmpty(vals ...string) string {

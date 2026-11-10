@@ -7468,6 +7468,62 @@ guard.go:  70 行（新增）
 一条写进 CI 但本地没有的检查，等于**没有检查**——
 因为写代码的人（我）永远不会看到它失败。
 
+## 里程碑 143 · 核对样板配置 —— 发现 `--dump-config` 看不见 MCP
+
+上轮修了 CI 的 YAML 缩进。这轮接着查配置类的静默失效，
+对象是 `config.example.toml`——用户照着它写的那个文件。
+
+### 先说一个我自己制造的假阳性
+
+第一版测试脚本想"把所有注释掉的配置行改成有效行"，写成：
+
+```powershell
+if($l -match '^#\s+([a-z_]+\s*=.*)$'){ $out += $matches[1] }
+```
+
+结果生成出了 `providers.myendpoint.max_turns` —— 报错说未知配置项。
+
+**一度以为样板写错了。** 查下来是我的脚本把 `[limits]` 段的键
+接到了 `[providers.myendpoint]` 段后面（注释行没被正确处理，段落标记丢了）。
+
+**手工按正确结构拼一份配置再测：所有字段都正常加载。**
+
+教训：**测试脚本出错时，第一反应应该是怀疑脚本，不是怀疑被测对象。**
+差一点就去"修"一个没有 bug 的样板文件。
+
+### 真问题：`--dump-config` 不显示 MCP 配置
+
+`MCPServers` 在 `config.go` 里正常解析（`[[mcp.servers]]` 段），
+但 `--dump-config` 的输出里**一个字都没有**——只打印 provider。
+
+用户写好了 `[[mcp.servers]]`，想确认有没有被读到，没有任何办法。
+
+补上之后：
+
+```
+已配置供应商: deepseek
+已配置 MCP 服务器: 1 个
+  - filesystem (启用): npx -y @modelcontextprotocol/server-filesystem /tmp
+```
+
+### 补了两个测试守住样板
+
+`config.example.toml` 里写着"**本文件的每一行都经过实测验证**"——
+但没有任何测试守着这句话。
+
+**`TestExampleConfigFieldsAreValid`**：用样板里出现的每个字段拼一份完整配置，
+加载后不只检查"没报错"，还抽查字段是否**真的生效**
+（`max_turns == 200`、`MCP[0].Name == "filesystem"`、`args` 长度 == 3）。
+
+**`TestSectionScopeErrorMentionsKey`**：把 `max_turns` 写进 `[providers.deepseek]` 段，
+确认报错里带完整路径 `providers.deepseek.max_turns` 和行号。
+
+### 门禁
+
+```
+✓ Build  ✓ Vet  ✓ gofmt  ✓ Architecture  ✓ Loop size  ✓ Script hygiene  ✓ Test(19 包)
+```
+
 ## 已知缺口（后续里程碑）
 
 - ~~会话持久化与 `--last`~~（第 4 周已完成）
