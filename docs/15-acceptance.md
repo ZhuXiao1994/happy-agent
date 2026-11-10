@@ -7,11 +7,11 @@
 
 | 项目 | 数值 |
 |---|---|
-| 生产代码 | 64 文件 / 11,500 行（`cmd/` + `internal/`，不含 `tools/` 开发工具）|
-| 测试代码 | 174 文件 / 13,181 行 |
-| 测试用例 | 504 项（全部通过）|
+| 生产代码 | 66 文件 / 12,044 行（`cmd/` + `internal/`，不含 `tools/` 开发工具）|
+| 测试代码 | 176 文件 / 13,568 行 |
+| 测试用例 | 526 项（全部通过）|
 | 外部依赖 | **0**（`go.mod` 只有模块声明）|
-| 单二进制大小 | 10.13 MB |
+| 单二进制大小 | 10.17 MB |
 | 启动耗时 | happy 自身 **11 ms**（总耗时 238 ms，同环境最小 Go 程序 227 ms——差额才是自身开销）|
 | e2e 测试 | 通过（真实 mock SSE 服务器）|
 
@@ -240,8 +240,8 @@ pwsh -File tools\ab-sample.ps1
 
 | 项 | 数值 |
 |---|---|
-| 提交数 | 219 |
-| 测试用例 | 504 项全部通过 |
+| 提交数 | 222 |
+| 测试用例 | 526 项全部通过 |
 | 门禁 | 9 项全绿 |
 | 工作区 | 干净 |
 
@@ -335,4 +335,36 @@ conhost 不解析 256 色，屏幕上显示成字面量 `[38;5;240m`。
 
 **实测**（真实二进制）：`/model` 显示 `opendesign / deepseek-v4.1-flash / 可切换 deepseek | opendesign`；
 临时双 provider 配置下 `/model b` 切到 `deepseek-v4-pro`，随后 `1+1=?` 得到 `2`。
+门禁 9/9 全绿（含 e2e）。
+
+### 功能点 4（里程碑 180）：`/provider` 命令 + 指令联想
+
+**需求**：① 新增 `/provider` 供应商配置管理；② 输入 `/mo` 能补成 `/model`，并有下拉候选列表。
+
+**`/provider`**：
+- `/provider` 列出全部 provider（`*` 标当前、显示模型/网关/有无 key）。
+- `/provider add <名字>` 交互式问 base_url / model / key；输入 `@ENV` 则写
+  `api_key_env`（不落明文），否则写 `api_key`。
+- `/provider rm <名字>` 删除；拒绝删当前在用的。
+- 写盘在 `internal/config/save.go`：**行级文本处理**，只增删 `[providers.x]` 段，
+  保留其它段与注释；`临时文件 + rename` 原子写，崩溃不会写坏配置。
+  往返一致性有测试（写完重新 `Load` 得到同样的 `ProviderConfig`）。
+
+**指令联想**：`commandRegistry` 作为命令的单一事实源（名字+别名+说明），
+联想与 `/help` 都从它派生。
+- 唯一前缀 → 自动补全并执行（`/pro` → `/provider`，保留尾部参数）。
+- 多候选 → 打印**下拉式候选列表**（`/mo` → 列出 `/mode`、`/model`）。
+- 完整命令/别名 → 直接执行，不联想。
+
+**关于"下拉列表"的实现边界**：做的是**回车后**的候选展示，不是逐键实时高亮选择。
+真·逐键下拉需要关终端行缓冲、自己处理每个按键与退格/方向键，会破坏中文输入法
+——项目此前已明确评估过不这么做。当前方案在管道下也能测，且不伤 IME。
+
+**变异验证**：
+- 去掉唯一前缀的 `resolved` 赋值 → `TestCommandSuggestionsResolve`、`TestLoopAutoCompletesUniquePrefix` 变红（✅捕获）。
+- `@env` 分支改成 `case false` → `TestREPLProviderAddKeyEnv` 变红（✅捕获）。
+- `setTopLevelKey` 的 `HasPrefix`→`Contains` 是**等效变异**（第二层 `rest` 前缀判断仍挡住误匹配），不产生可观察 bug，故不算测试漏洞。
+
+**实测**（真实二进制）：`/provider` 列表正确、`/provider add` 写入并保留原配置、
+`@TEST_KEY` 正确变成 `api_key_env`；`/pro` 补全执行、`/mo` 列出两个候选。
 门禁 9/9 全绿（含 e2e）。
