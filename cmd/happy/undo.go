@@ -166,7 +166,16 @@ func (u *undoStack) Undo(n int) (int, error) {
 			}
 			if err := u.snap.Restore(e); err != nil {
 				u.save()
-				return restored, err
+				// 里程碑 171：必须说明**已经回滚了几个**。
+				//
+				// 原来直接 `return restored, err`，而 REPL 只要 err != nil
+				// 就显示"回滚失败: ..."——用户以为一个都没恢复，
+				// 实际前面几个已经改回去了。他可能再手动改一遍，
+				// 造成新的不一致。
+				if restored > 0 {
+					return restored, fmt.Errorf("%s（但已成功回滚 %d 个文件）", err, restored)
+				}
+				return 0, err
 			}
 			restored++
 		}

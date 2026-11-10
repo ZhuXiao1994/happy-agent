@@ -302,3 +302,37 @@ func TestREPLNoNoticeWhenAbsent(t *testing.T) {
 		t.Error("没有改动时不该显示提示")
 	}
 }
+
+// /undo 部分成功时必须显示"已回滚 N 个"，不能只说"回滚失败"。
+//
+// 里程碑 171：原来只要 err != nil 就走"回滚失败"分支，
+// 用户以为一个文件都没恢复，实际前面几个已经改回去了。
+func TestREPLUndoPartialSuccess(t *testing.T) {
+	fs := &fakeSession{mode: "default", boundary: "workspace",
+		undoCount: 2, undoErr: errors.New("第 3 个文件写入失败")}
+	r, out := newTestREPL(fs, "/undo 3\n/quit\n")
+	r.Loop(context.Background())
+
+	got := stripANSI(out.String())
+	if !strings.Contains(got, "已回滚 2 个文件") {
+		t.Errorf("部分成功时应说明已回滚数量，实际:\n%s", got)
+	}
+	if !strings.Contains(got, "第 3 个文件写入失败") {
+		t.Errorf("应带上失败原因，实际:\n%s", got)
+	}
+	if strings.Contains(got, "回滚失败:") {
+		t.Errorf("部分成功不该报成完全失败，实际:\n%s", got)
+	}
+}
+
+// 完全失败（0 个）仍应报"回滚失败"。
+func TestREPLUndoTotalFailure(t *testing.T) {
+	fs := &fakeSession{mode: "default", boundary: "workspace",
+		undoCount: 0, undoErr: errors.New("快照目录只读")}
+	r, out := newTestREPL(fs, "/undo\n/quit\n")
+	r.Loop(context.Background())
+
+	if !strings.Contains(stripANSI(out.String()), "回滚失败") {
+		t.Errorf("0 个回滚时应报失败，实际:\n%s", stripANSI(out.String()))
+	}
+}

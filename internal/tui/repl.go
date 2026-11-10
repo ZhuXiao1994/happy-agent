@@ -396,6 +396,11 @@ func (r *REPL) handleCommand(cmd string) bool {
 			msg := err.Error()
 			if strings.Contains(msg, "没有可回滚") {
 				fmt.Fprintf(r.out, "%s\n", style.FG(style.Muted, "没有可回滚的改动（本会话还没改过文件，或已经全部回滚）"))
+			} else if cnt > 0 {
+				// 部分成功：里程碑 171。
+				// 只说"回滚失败"会让用户以为一个都没恢复。
+				fmt.Fprintf(r.out, "%s\n",
+					style.FG(style.Warn, fmt.Sprintf("已回滚 %d 个文件，其余失败: %s", cnt, msg)))
 			} else {
 				fmt.Fprintf(r.out, "%s\n", style.FG(style.Error, "回滚失败: "+msg))
 			}
