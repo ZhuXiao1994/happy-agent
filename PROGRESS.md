@@ -7086,6 +7086,62 @@ r := TurnResult{Reason: "completed", Final: res.Text, TurnsRun: turnsRun}
 教训：**`git checkout` 撤销的是整个文件，不是"最后那次编辑"。**
 要保留的改动应该先提交，再做会触发 checkout 的调试。
 
+## 里程碑 136 · 给"多路径容易漏"这件事做一道自动闸
+
+里程碑 135 我在 `finish()` 里加了 token，实测不显示——
+因为 `completed` 那条最常走的路**直接构造 `TurnResult`**。
+这种"有 N 条路，只修了 1 条"的坑，前面已经踩过四次（43/92/117/122/133）。
+
+这轮不靠记忆，直接做成检查。
+
+### 先补上第四个构造点
+
+扫 `TurnResult{` 发现 **4 处**，上一轮只改了 3 处：
+
+| 位置 | 上一轮状态 |
+|---|---|
+| `loop.go` 的 `finish()` | ✅ 已改 |
+| `loop.go` 的 `completed` 分支 | ✅ 已改 |
+| `loop.go` 的 `empty-response` 分支 | ✅ 已改 |
+| **`goal.go` 的 `goalFinish()`** | ❌ **漏了** |
+
+`RunGoal` 里 `met` / `blocked` 两条路径返回的是内部 `res`（带 token），
+但**超时和轮次上限走 `goalFinish`，那条不带**——
+于是"goal 跑了很久因为超时停下"这种情况，用户看不到花了多少。
+
+补上后实测：`reason=max-turns in=3000 out=150 turns=4`（跨 3 轮累计）。
+
+### 然后用 AST 做成自动检查
+
+```go
+// 遍历所有 TurnResult 复合字面量，检查有没有 InputTokens 字段
+ast.Inspect(file, func(n ast.Node) bool {
+    if cl, ok := n.(*ast.CompositeLit); ok { ... }
+})
+```
+
+实测检查了 **4 个构造点，全部带 token**。
+
+### 变异验证
+
+把 `goalFinish` 的 token 字段去掉：
+
+```
+✅ TestGoalResultCarriesTokens        （行为测试）
+✅ TestAllTurnResultLiteralsCarryTokens（AST 检查）
+```
+
+**两个都红了。**
+
+### AST 检查相比行为测试的额外价值
+
+行为测试只能覆盖"我想到要测"的路径。
+`TestGoalResultCarriesTokens` 只测了 max-turns 出口——
+如果将来新增一个 `goal-budget-exceeded` 出口，行为测试不会知道。
+
+**AST 检查是结构性的**：只要有人写 `TurnResult{...}` 而没带 token，立刻就红，
+不管那条路径有没有对应的行为测试。
+
 ## 已知缺口（后续里程碑）
 
 - ~~会话持久化与 `--last`~~（第 4 周已完成）
