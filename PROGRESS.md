@@ -6552,6 +6552,74 @@ texts := []string{
 
 **唯一的办法还是变异验证。**
 
+## 里程碑 127 · 对核心链路做变异验证 —— 会话恢复是个漏洞
+
+上轮抓到"用例不进分支"的假测试。这轮对**核心链路**逐个做变异，看哪些真的被保护。
+
+### 压缩：三个变异全捕获
+
+| 变异 | 结果 |
+|---|---|
+| `NeedsCompact` 永远返回 false | ✓ 3 个测试失败 |
+| `Sanitize` 原样返回（不清理序列） | ✓ 3 个测试失败 |
+| `dropRepeatedFailures` 什么都不删 | ✓ 1 个测试失败 |
+
+### 快照与 undo：全部捕获
+
+| 变异 | 结果 |
+|---|---|
+| `Snapshot.Restore` 不写回文件 | ✓ 3 个测试失败 |
+| `ModifiedSince` 永远返回 false | ✓ `TestModifiedSince` 失败 |
+| `undoStack.Undo` 不实际恢复 | ✓ 4 个测试失败 |
+
+### 🔴 但 `restoreHistory` 是空的
+
+把 `restoreHistory` 改成空操作（`if true { return }`）：
+
+```
+单元测试：❌ 未捕获
+e2e 测试：❌ 未捕获
+```
+
+`--last` / `/resume` 之后看到的上下文是空的，**没有任何测试会发现**。
+
+查原因：`resume_ctx_test.go` 的断言是
+
+```go
+if !hasCall   { t.Error("会话记录里没有 tool_call") }
+if !hasResult { t.Error("会话记录里没有 tool_result") }
+```
+
+**它只验证"会话文件里写了什么"，没验证"恢复后模型能看到什么"。**
+文件写得再全，`restoreHistory` 坏了也不会红。
+
+补了 `TestRestoreHistoryActual`：直接构造 4 条记录 → 调 `restoreHistory` →
+断言 Session 历史里真的有 user / tool_call / tool_result / 真实内容。
+
+再变异：**✓ 捕获**，报错信息是「restoreHistory 之后历史是空的（变异测试抓的就是这个）」。
+
+### 操作上的两个教训
+
+**1. 变异还原必须用 `git checkout`，不能靠手工备份文件**
+
+一个命令里连做两次变异时，第一次的还原会把备份删掉，第二次就还原不了。
+本轮就遇到了，`compact.go` 一度停在变异状态——靠 `git checkout` 救回来。
+
+**2. `git checkout` 会把文件写成 CRLF，让 `gofmt -l` 报未格式化**
+
+`gofmt -d` 显示"整个文件被替换"，看着像大改动，其实**纯行尾差异**。
+用 `git diff --ignore-all-space` 确认后 `gofmt -w` 规范化即可。
+
+### 累计发现的三类假测试
+
+| 类型 | 例子 |
+|---|---|
+| 没有断言（只 Logf） | `TestReadOnly_ReadCommandsAllowed`、`TestImmediateDisconnect` |
+| 有断言但用例不进分支 | `TestDetectHardStopExempt` |
+| **断言在错误的层面** | **`resume_ctx_test.go`（测了写盘，没测恢复）** |
+
+第三类最难发现：测试写得很认真、断言很具体，只是**验的不是那个函数**。
+
 ## 已知缺口（后续里程碑）
 
 - ~~会话持久化与 `--last`~~（第 4 周已完成）
