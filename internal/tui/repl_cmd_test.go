@@ -152,12 +152,23 @@ func TestREPLHintsReferenceRealCommands(t *testing.T) {
 			continue
 		}
 		cmd := "/" + rest[:end]
-		// 该命令必须能被 REPL 识别
-		fs2 := &fakeSession{mode: "default", boundary: "workspace"}
-		r2, out2 := newTestREPL(fs2, cmd+"\n/quit\n")
-		r2.Loop(context.Background())
-		if strings.Contains(stripANSI(out2.String()), "未知命令") {
-			t.Errorf("提示里提到了 %q，但 REPL 不认识这个命令", cmd)
+
+		// 第一版判据只检查"这个命令存在"，结果不通过：
+		// /sessions 本身是合法命令（只是列会话），所以"用 /sessions 恢复"照样过。
+		// 正确判据要看**提示要用户做什么**：说"恢复"，那就必须是 /resume。
+		switch {
+		case strings.Contains(line, "恢复"):
+			if cmd != "/resume" {
+				t.Errorf("提示说用 %q 恢复，但恢复命令是 /resume", cmd)
+			}
+		default:
+			// 其他提示：至少得是真命令
+			fs2 := &fakeSession{mode: "default", boundary: "workspace"}
+			r2, out2 := newTestREPL(fs2, cmd+"\n/quit\n")
+			r2.Loop(context.Background())
+			if strings.Contains(stripANSI(out2.String()), "未知命令") {
+				t.Errorf("提示里提到了 %q，但 REPL 不认识这个命令", cmd)
+			}
 		}
 	}
 }
