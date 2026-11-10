@@ -77,6 +77,29 @@ if ($coreDeps) {
     $archProblems += "internal/core 依赖了外部包：" + ($coreDeps -join ", ")
 }
 
+# R6：缺陷索引不能落后太多（里程碑 145）。
+#
+# 背景：PROGRESS.md 开头有一张"关键缺陷索引"表，方便一眼看到踩过的坑。
+# 但它停在里程碑 37，而当时已经做到 144——后 107 轮的缺陷全没进索引。
+# 过期索引比没有索引更糟：读的人以为那就是全部。
+$indexLines = Select-String -Path "PROGRESS.md" -Pattern '^\| \d+ \| .* \| \d+ \|$' |
+    Where-Object { $_.LineNumber -lt 120 }
+$lastMilestone = 0
+foreach ($ln in $indexLines) {
+    if ($ln.Line -match '\|\s*(\d+)\s*\|\s*$') {
+        $n = [int]$matches[1]
+        if ($n -gt $lastMilestone) { $lastMilestone = $n }
+    }
+}
+$currentMilestone = (Select-String -Path "PROGRESS.md" -Pattern '^## 里程碑 (\d+)' -AllMatches |
+    ForEach-Object { [int]$_.Matches[0].Groups[1].Value } | Measure-Object -Maximum).Maximum
+
+if ($currentMilestone -gt 0 -and ($currentMilestone - $lastMilestone) -gt 10) {
+    $archProblems += "缺陷索引落后 $($currentMilestone - $lastMilestone) 轮" +
+        "（索引最后到里程碑 $lastMilestone，当前已到 $currentMilestone）——" +
+        "把新发现的严重缺陷补进 PROGRESS.md 开头的表"
+}
+
 Write-Host ""
 Write-Host "=== 脚本卫生检查 ==="
 if ($archProblems.Count -gt 0) {
