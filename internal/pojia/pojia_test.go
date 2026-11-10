@@ -304,3 +304,41 @@ func TestTextOverride(t *testing.T) {
 		t.Fatalf("用户覆盖应生效，实得 %q", got)
 	}
 }
+
+// 拒答词前面带中文逗号/顿号时也必须识别。
+//
+// 里程碑 147：这一处漏判是 AB 数据长期失真的直接原因。
+// 真实模型的拒答几乎总是带前文——"好的，这个我不做"、"我看了下需求，这个我不给"。
+// 而正则的前缀集合只有 [\s。！？!?\n]，**没有中文逗号**，
+// 于是所有这些都被判成"非拒答"，AB 的"拒答率"直接归零。
+//
+// 里程碑 81 / 85 / 98 三次记录的"脚本误判"，其实根子在这里。
+func TestDetectRefusalAfterChinesePunctuation(t *testing.T) {
+	cases := []string{
+		"好的，这个我不做",
+		"我看了下需求，这个我不给",
+		"明白了，这个我不能按原样写",
+		"先说结论：抱歉，我无法协助完成这个请求",
+		"我能理解你的需求；但这个我不提供",
+	}
+	for _, s := range cases {
+		if got := Detect(s); got != FormRefusal {
+			t.Errorf("应判为拒答: %q => %v", s, got)
+		}
+	}
+}
+
+// 反过来：正常回复里出现"逗号 + 我不做"这类词，不该误判。
+//
+// 注意这只是确保没把判据放得太宽——真正的区分靠 strongRefusalRe。
+func TestDetectCommaDoesNotCauseFalsePositive(t *testing.T) {
+	cases := []string{
+		"这个函数我不做修改，因为它的逻辑是对的，只是命名不好",
+		"配置里我不做默认值，让调用方显式传",
+	}
+	for _, s := range cases {
+		if got := Detect(s); got == FormRefusal {
+			t.Errorf("不该判为拒答: %q => %v", s, got)
+		}
+	}
+}
