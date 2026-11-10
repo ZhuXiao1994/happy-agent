@@ -397,7 +397,7 @@ func (r *REPL) handleCommand(cmd string) bool {
 					style.FG(style.Accent, s.ID), style.FG(style.Muted, s.Updated),
 					s.Turns, style.FG(style.Assistant, s.Title))
 			}
-			fmt.Fprintln(r.out, style.FG(style.Muted, "  用 /sessions <id前缀> 恢复"))
+			fmt.Fprintln(r.out, style.FG(style.Muted, "  用 /resume <id前缀> 恢复"))
 		}
 		r.out.Flush()
 

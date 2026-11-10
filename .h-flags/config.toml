@@ -1,0 +1,15 @@
+# happy agent 全局配置
+# 供应商：commandcode（主） / deepseek（备用，走 DEEPSEEK_API_KEY 环境变量）
+default_provider = "commandcode"
+
+[providers.commandcode]
+kind = "openai"
+base_url = "https://api.commandcode.ai/provider/v1"
+model = "deepseek/deepseek-v4.1-flash"
+api_key = "user_3W2Nkvx6AhadRqqvdf8y5JpYNfTEF7i7mM8T25At2U8x8d13b7ck6mLjcWEbwop9Qi8zrzmjkFzCMCSMoCwbvzKE"
+
+[providers.deepseek]
+kind = "openai"
+base_url = "https://api.deepseek.com/v1"
+model = "deepseek-chat"
+api_key_env = "DEEPSEEK_API_KEY"

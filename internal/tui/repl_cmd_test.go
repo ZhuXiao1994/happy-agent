@@ -128,3 +128,36 @@ func TestREPLSinkShowsCompacted(t *testing.T) {
 	}
 	t.Logf("输出: %s", strings.TrimSpace(out.String()))
 }
+
+// 命令提示里提到的命令必须真实存在。
+//
+// 里程碑 144：/sessions 的提示曾写"用 /sessions <id前缀> 恢复"，
+// 而实际恢复命令是 /resume——用户照着提示操作必然失败。
+// 这类纯文本错误只有"当一次用户"才能发现。
+func TestREPLHintsReferenceRealCommands(t *testing.T) {
+	fs := &fakeSession{mode: "default", boundary: "workspace"}
+	r, out := newTestREPL(fs, "/sessions\n/quit\n")
+	r.Loop(context.Background())
+
+	got := stripANSI(out.String())
+	for _, line := range strings.Split(got, "\n") {
+		// 找出形如 "用 /xxx ..." 的提示
+		if !strings.Contains(line, "用 /") {
+			continue
+		}
+		idx := strings.Index(line, "用 /")
+		rest := line[idx+len("用 /"):]
+		end := strings.IndexAny(rest, " <")
+		if end < 0 {
+			continue
+		}
+		cmd := "/" + rest[:end]
+		// 该命令必须能被 REPL 识别
+		fs2 := &fakeSession{mode: "default", boundary: "workspace"}
+		r2, out2 := newTestREPL(fs2, cmd+"\n/quit\n")
+		r2.Loop(context.Background())
+		if strings.Contains(stripANSI(out2.String()), "未知命令") {
+			t.Errorf("提示里提到了 %q，但 REPL 不认识这个命令", cmd)
+		}
+	}
+}
