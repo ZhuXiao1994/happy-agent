@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"errors"
 	"strings"
 	"testing"
 
@@ -20,6 +21,10 @@ type fakeSession struct {
 	// 里程碑 144 的提示行只在**有会话时**才打印，
 	// 所以测提示必须提供一个非空列表。
 	sessions []SessionInfo
+	// undoCount/undoErr 让 /undo 的三条分支都能被测到。
+	undoCount int
+	undoErr   error
+	resumeErr error
 }
 
 func (f *fakeSession) Run(ctx context.Context, text string) core.TurnResult {
@@ -35,14 +40,14 @@ func (f *fakeSession) SetBoundary(b string) {
 func (f *fakeSession) Boundary() string                { return f.boundary }
 func (f *fakeSession) SetPojia(on bool) bool           { f.pojia = on; return true }
 func (f *fakeSession) Pojia() bool                     { return f.pojia }
-func (f *fakeSession) Undo(n int) (int, error)         { return 0, nil }
+func (f *fakeSession) Undo(n int) (int, error)         { return f.undoCount, f.undoErr }
 func (f *fakeSession) PendingChanges() []PendingChange { return nil }
 func (f *fakeSession) SnapshotUsage() (int, int64)     { return 0, 0 }
 func (f *fakeSession) CleanSnapshots() (int, int64)    { return 0, 0 }
 func (f *fakeSession) SnapshotError() error            { return nil }
 func (f *fakeSession) RecordError() error              { return nil }
 func (f *fakeSession) Sessions() []SessionInfo         { return f.sessions }
-func (f *fakeSession) Resume(prefix string) error      { return nil }
+func (f *fakeSession) Resume(prefix string) error      { return f.resumeErr }
 func (f *fakeSession) SetGoalObjective(obj string)     { f.commands = append(f.commands, "SetGoal:"+obj) }
 func (f *fakeSession) PojiaStats() PojiaStatsInfo      { return PojiaStatsInfo{} }
 
@@ -179,4 +184,80 @@ func TestREPLHintsReferenceRealCommands(t *testing.T) {
 			}
 		}
 	}
+}
+
+// /undo 的三条分支都要能走到。
+//
+// 里程碑 150：fakeSession.Undo 原来固定返回 (0, nil)，
+// 只覆盖"成功"一条；"没有可回滚"和"回滚失败"两条分支从没被测过。
+func TestREPLUndoBranches(t *testing.T) {
+	t.Run("没有可回滚", func(t *testing.T) {
+		fs := &fakeSession{mode: "default", boundary: "workspace",
+			undoErr: errors.New("没有可回滚的改动")}
+		r, out := newTestREPL(fs, "/undo\n/quit\n")
+		r.Loop(context.Background())
+		got := stripANSI(out.String())
+		if !strings.Contains(got, "没有可回滚的改动") {
+			t.Errorf("应提示没有可回滚，实际:\n%s", got)
+		}
+		if strings.Contains(got, "回滚失败") {
+			t.Errorf("不该报成失败（那是正常状态），实际:\n%s", got)
+		}
+	})
+
+	t.Run("回滚失败", func(t *testing.T) {
+		fs := &fakeSession{mode: "default", boundary: "workspace",
+			undoErr: errors.New("磁盘只读")}
+		r, out := newTestREPL(fs, "/undo\n/quit\n")
+		r.Loop(context.Background())
+		got := stripANSI(out.String())
+		if !strings.Contains(got, "回滚失败") {
+			t.Errorf("应报失败，实际:\n%s", got)
+		}
+		if !strings.Contains(got, "磁盘只读") {
+			t.Errorf("应带上具体原因，实际:\n%s", got)
+		}
+	})
+
+	t.Run("回滚成功", func(t *testing.T) {
+		fs := &fakeSession{mode: "default", boundary: "workspace", undoCount: 3}
+		r, out := newTestREPL(fs, "/undo 2\n/quit\n")
+		r.Loop(context.Background())
+		got := stripANSI(out.String())
+		if !strings.Contains(got, "已回滚 3 个文件") {
+			t.Errorf("应报回滚数，实际:\n%s", got)
+		}
+	})
+}
+
+// /resume 的三条分支。
+func TestREPLResumeBranches(t *testing.T) {
+	t.Run("缺参数", func(t *testing.T) {
+		fs := &fakeSession{mode: "default", boundary: "workspace"}
+		r, out := newTestREPL(fs, "/resume\n/quit\n")
+		r.Loop(context.Background())
+		if !strings.Contains(stripANSI(out.String()), "用法: /resume") {
+			t.Errorf("应给用法提示，实际:\n%s", stripANSI(out.String()))
+		}
+	})
+
+	t.Run("恢复失败", func(t *testing.T) {
+		fs := &fakeSession{mode: "default", boundary: "workspace",
+			resumeErr: errors.New("找不到匹配的会话")}
+		r, out := newTestREPL(fs, "/resume zzzz\n/quit\n")
+		r.Loop(context.Background())
+		got := stripANSI(out.String())
+		if !strings.Contains(got, "找不到匹配的会话") {
+			t.Errorf("应显示原因，实际:\n%s", got)
+		}
+	})
+
+	t.Run("恢复成功", func(t *testing.T) {
+		fs := &fakeSession{mode: "default", boundary: "workspace"}
+		r, out := newTestREPL(fs, "/resume 20260101\n/quit\n")
+		r.Loop(context.Background())
+		if !strings.Contains(stripANSI(out.String()), "已恢复会话") {
+			t.Errorf("应提示已恢复，实际:\n%s", stripANSI(out.String()))
+		}
+	})
 }
