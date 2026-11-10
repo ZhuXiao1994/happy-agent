@@ -105,6 +105,11 @@ func (r *REPL) clearMenu(n int) {
 
 // drawMenu 画标题 + 选项列表，高亮 sel；先清掉 prev 行旧内容。
 // 返回本次画出的行数（供下次清除）。
+//
+// 为什么必须传 prev 并先上移：`\r` 只回当前行行首、`ESC[J` 只清当前行到屏幕底，
+// 画完多行后光标停在最后一行，若不先上移 prev 行，上面的旧行清不掉，每按一次键
+// 就多叠一份（里程碑 183 用户实测三层菜单）。详见 docs/15-acceptance.md
+// 「TUI 终端重绘的铁律」。改这里务必保留 prev 上移，并跑 TestDrawMenuClearsPreviousLines。
 func (r *REPL) drawMenu(title string, options []string, sel int, prev int) int {
 	var b strings.Builder
 	// 先回到菜单起点并清屏。

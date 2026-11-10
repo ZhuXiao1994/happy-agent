@@ -242,6 +242,10 @@ func (r *REPL) readLineInteractive() (string, bool) {
 
 // renderFrameSel 重画输入行与候选区，高亮第 sel 项；
 // selecting=true 时提示"↑↓ 选择，Enter 确认，Esc 返回"。
+//
+// 重绘铁律（里程碑 183）：必须先清到屏幕底再从锚点重画，且画完要把光标移回
+// 输入行末尾。若改成"画完不管光标"，下次 `\r`+`ESC[J` 只清最后一行，上面会累加。
+// 详见 docs/15-acceptance.md「TUI 终端重绘的铁律」。
 func (r *REPL) renderFrameSel(buf []rune, sel int, selecting bool) {
 	var b strings.Builder
 	b.WriteString("\r\x1b[J") // 回行首、清到屏幕底
