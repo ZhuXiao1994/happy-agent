@@ -6306,6 +6306,63 @@ _ = exec.CommandContext(ctx, p, "/T", "/F", "/PID", ...).Run()
 这次的教训更具体——修完之后应该 `grep` 一下函数名的近亲
 （`killTree` / `killResidualTree` / `taskkill`），看看还有没有第二份。
 
+## 里程碑 123 · 按上轮的教训，把所有重复实现查一遍
+
+上轮的教训是：**修完之后应该 grep 函数名的近亲，看还有没有第二份实现。**
+这轮直接把这件事做成了工具。
+
+### 用 AST 扫全项目的同名函数
+
+PowerShell 用 `$matches` 在 `ForEach-Object` 里失效，写出了满屏报错。
+改用 Go 的 `go/ast` 写了个一次性扫描器，输出干净：
+
+```
+Build       internal/prompt/system.go, internal/repomap/map.go
+Load        internal/config/config.go, internal/pojia/state.go
+New         internal/llm/fake/fake.go, internal/llm/openai/client.go, internal/tui/repl.go
+NewGuard    internal/perm/guard.go, internal/pojia/guard.go
+NewStore    internal/pojia/state.go, internal/session/store.go
+truncate    internal/tools/truncate.go, tools/benchrun/main.go
+```
+
+**8 组，逐个核对。**
+
+### 大部分是同名不同义
+
+`NewGuard`（权限守卫 vs 破甲守卫）、`NewStore`（状态存储 vs 会话存储）、
+`Build`（提示词 vs 符号地图）——签名和语义都不一样，属于正常的包内命名。
+
+### 🔴 但 `truncate` 那组是真问题
+
+| 位置 | 实现 |
+|---|---|
+| `internal/tools/truncate.go` | 按**行**截断，处理了 `… [省略前 N 行]` |
+| `tools/benchrun/main.go` | `s[:n] + "…"` —— **按字节切** |
+
+实测：
+
+```
+truncate("这是一段中文测试文本", 5) = "这\xe6\x98…"     ← 非法 UTF-8
+truncate("这是一段中文测试文本", 7) = "这是\xe4…"       ← 非法 UTF-8
+truncate("这是一段中文测试文本", 9) = "这是一…"          ← 凑巧完整
+```
+
+中文被切成半个字符，打印出来是乱码，写进报告也会污染结果。
+
+修复：`[]rune` 转换后按字符截断。
+
+```
+truncate(5) = "这是一段中…"
+```
+
+### 这一轮的意义
+
+上轮我说"修完应该 grep 近亲"——这轮把它变成了一个**实际查了一遍**的动作，
+结果真找到一个。虽然只是测试工具的 3 行代码，但它印证了那条教训是可操作的。
+
+顺带也确认了：**同名不等于重复**。8 组里只有 1 组是真问题，
+其余都是不同包里的不同概念——不能因为名字一样就硬合并。
+
 ## 已知缺口（后续里程碑）
 
 - ~~会话持久化与 `--last`~~（第 4 周已完成）

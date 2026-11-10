@@ -634,11 +634,18 @@ func copyDir(src, dst string) error {
 	})
 }
 
+// truncate 按**字符**（rune）截断，不是按字节。
+//
+// 里程碑 123：原来写的是 `s[:n]`，按字节切会让中文变成非法 UTF-8。
+// 实测 truncate("这是一段中文", 5) 产出 "这\xe6\x98…"——
+// 打印出来是乱码，写进报告也会污染结果。
+// 项目里 tools/truncate.go 的实现一直是按行处理的，这里漏了同样的考虑。
 func truncate(s string, n int) string {
-	if len(s) <= n {
+	r := []rune(s)
+	if len(r) <= n {
 		return s
 	}
-	return s[:n] + "…"
+	return string(r[:n]) + "…"
 }
 
 // runRaceTest 用 -race 反复跑，验证并发修复稳定。
