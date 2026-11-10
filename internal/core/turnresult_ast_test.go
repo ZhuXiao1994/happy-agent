@@ -55,6 +55,14 @@ func TestAllTurnResultLiteralsCarryTokens(t *testing.T) {
 					t.Errorf("%s:%d 的 TurnResult 字面量没带 InputTokens——"+
 						"这条路径的用户将看不到 token 用量", filepath.Base(path), pos.Line)
 				}
+				// 里程碑 137：TurnResult 只允许在 newTurnResult 里构造。
+				// 其他位置必须调用构造器，否则必填字段迟早会漏。
+				if filepath.Base(path) != "event.go" {
+					pos := fset.Position(cl.Pos())
+					t.Errorf("%s:%d 直接构造了 TurnResult——"+
+						"请改用 newTurnResult()，否则必填字段（tokens/TurnsRun）迟早会漏",
+						filepath.Base(path), pos.Line)
+				}
 				return true
 			})
 		}
@@ -62,5 +70,5 @@ func TestAllTurnResultLiteralsCarryTokens(t *testing.T) {
 	if checked == 0 {
 		t.Fatal("没找到任何 TurnResult 字面量，检查逻辑可能失效了")
 	}
-	t.Logf("检查了 %d 个 TurnResult 构造点，全部带 token", checked)
+	t.Logf("检查了 %d 个 TurnResult 构造点：全部带 token，且只在 event.go 的 newTurnResult 内构造", checked)
 }

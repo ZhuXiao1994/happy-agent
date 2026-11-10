@@ -188,8 +188,7 @@ func (s *Session) Run(ctx context.Context, userText string) TurnResult {
 	// 教训：此前只有 completed 设置 Final，其余 8 个终止点都丢弃了产出，
 	// 用户拿到"跑了 20 分钟然后一句提示语"。
 	finish := func(reason, note string) TurnResult {
-		r := TurnResult{Reason: reason, TurnsRun: turnsRun,
-			InputTokens: turnInTokens, OutputTokens: turnOutTokens}
+		r := newTurnResult(reason, turnsRun, turnInTokens, turnOutTokens)
 		body := strings.TrimSpace(progress.String())
 		switch {
 		case body != "" && note != "":
@@ -334,16 +333,15 @@ func (s *Session) Run(ctx context.Context, userText string) TurnResult {
 			// 这和里程碑 72（ctx 超时误报 completed）是同一类问题：
 			// **"没有内容"不等于"成功"**。
 			if strings.TrimSpace(res.Text) == "" && turnsRun > 0 {
-				r := TurnResult{Reason: "empty-response", TurnsRun: turnsRun,
-					InputTokens: turnInTokens, OutputTokens: turnOutTokens,
-					Final: "（模型返回了空响应：finish_reason=stop 但没有内容。" +
-						"可能原因：请求被上游过滤、模型过载、或该 provider 对该内容返回空。" +
-						"可以重试一次，或换个模型/provider）"}
+				r := newTurnResult("empty-response", turnsRun, turnInTokens, turnOutTokens)
+				r.Final = "（模型返回了空响应：finish_reason=stop 但没有内容。" +
+					"可能原因：请求被上游过滤、模型过载、或该 provider 对该内容返回空。" +
+					"可以重试一次，或换个模型/provider）"
 				s.emit(Event{Kind: EvTurnFinished, Finished: &r})
 				return r
 			}
-			r := TurnResult{Reason: "completed", Final: res.Text, TurnsRun: turnsRun,
-				InputTokens: turnInTokens, OutputTokens: turnOutTokens}
+			r := newTurnResult("completed", turnsRun, turnInTokens, turnOutTokens)
+			r.Final = res.Text
 			s.emit(Event{Kind: EvTurnFinished, Finished: &r})
 			return r
 		}

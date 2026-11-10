@@ -86,3 +86,24 @@ func textEvent(turn int, d string) Event {
 
 // now 便于测试注入。
 var now = time.Now
+
+// newTurnResult 是 TurnResult 的**唯一构造入口**。
+//
+// 为什么需要（里程碑 137）：
+// "每条出口都要带 token" 这件事，前面踩了五次——
+// 里程碑 43（9 个终止点只修了 1 个）、92（两条组装路径）、
+// 117/122（两份 taskkill）、133（两条渲染路径）、135/136（4 个 TurnResult 构造点）。
+//
+// 里程碑 136 加了 AST 检查兜底，但那只是"事后报警"。
+// 收成一个构造器之后，新增出口时**编译器**就会提醒你填这几个字段——
+// 比 AST 检查更早一步。
+//
+// Final 由调用方组装（各出口的文案不同），这里只负责必须一致的那几项。
+func newTurnResult(reason string, turns, inTokens, outTokens int) TurnResult {
+	return TurnResult{
+		Reason:       reason,
+		TurnsRun:     turns,
+		InputTokens:  inTokens,
+		OutputTokens: outTokens,
+	}
+}

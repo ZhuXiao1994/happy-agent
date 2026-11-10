@@ -135,8 +135,7 @@ func (s *Session) RunGoal(ctx context.Context, userText string, gcfg GoalConfig)
 			// 缺陷：原来这里构造 TurnResult 时**不带 token**，
 			// 而 `met` / `blocked` 两条路径又是直接返回内部的 res（带 token）——
 			// 于是"跑很久超时了"这种情况用户完全看不到花了多少。
-			res := TurnResult{Reason: reason, TurnsRun: outer,
-				InputTokens: goalInTokens, OutputTokens: goalOutTokens}
+			res := newTurnResult(reason, outer, goalInTokens, goalOutTokens)
 			switch {
 			case prev != "" && note != "":
 				res.Final = prev + "\n\n" + note
