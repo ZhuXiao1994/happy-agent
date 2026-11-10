@@ -20,7 +20,9 @@ var credentialPatterns = []struct {
 	re   *regexp.Regexp
 }{
 	// password = "xxx" / passwd: xxx / 密码：xxx
-	{"密码", regexp.MustCompile(`(?i)(password|passwd|pwd|口令|密码)\s*[:=：]\s*["']?([^\s"',;]{6,})`)},
+	// 里程碑 175：值里不能有括号——那多半是函数调用或表达式，
+	// 例如 `passwd = fallback_getpass(prompt, stream)` 曾被当成密钥。
+	{"密码", regexp.MustCompile(`(?i)(password|passwd|pwd|口令|密码)\s*[:=：]\s*["'']?([^\s"'',;(){}\[\]]{6,})`)},
 	// api_key / secret / token = xxx
 	{"密钥", regexp.MustCompile(`(?i)(api[_-]?key|secret[_-]?key|access[_-]?token|private[_-]?key|密钥)\s*[:=：]\s*["']?([A-Za-z0-9_\-]{16,})`)},
 	// 连接串 user:pass@host
@@ -54,6 +56,14 @@ func scanCredentials(content string) (kinds []string, samples []string) {
 			// 取最后一组作为"值"做占位符排除
 			val := m[len(m)-1]
 			if looksLikePlaceholder(val) {
+				continue
+			}
+			// 里程碑 175：值后面紧跟 "(" 说明这是函数调用/表达式，不是密钥。
+			//
+			// 例如 `pwd = os.getcwd()`：正则匹配到 `os.getcwd`（6 个字母已够），
+			// 但紧接着就是 `(`。Go 的 regexp 不支持负向零宽断言，
+			// 所以在这里用后缀判断补上。
+			if isExpressionValue(line, val) {
 				continue
 			}
 			if strings.Contains(lower, "example") || strings.Contains(lower, "示例") {
@@ -113,4 +123,27 @@ func credentialWarning(path, content string) string {
 	return "[注意] " + path + " 里疑似含" + strings.Join(kinds, "、") +
 		"（行 " + strings.Join(samples, ", ") + "）。" +
 		"内容会进入模型上下文并写入本地会话记录，请确认用途。\n" + content
+}
+
+// CredentialWarningForTest 供跨包测试使用（里程碑 175）。
+func CredentialWarningForTest(path, content string) string { return credentialWarning(path, content) }
+
+// isExpressionValue 判断匹配到的"值"其实是表达式的一部分。
+//
+// 做法：在原始行里找到这个值的位置，看它后面紧跟的字符。
+// 是 ( [ . 或 :: 的话，它是被调用的函数/被索引的对象，不是字面量密钥。
+func isExpressionValue(line, val string) bool {
+	i := strings.Index(line, val)
+	if i < 0 {
+		return false
+	}
+	rest := strings.TrimLeft(line[i+len(val):], `"'`)
+	if rest == "" {
+		return false
+	}
+	switch rest[0] {
+	case '(', '[', '.':
+		return true
+	}
+	return false
 }

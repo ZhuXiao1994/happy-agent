@@ -85,3 +85,41 @@ func TestScanCredentials_RealSourceNoFalsePositive(t *testing.T) {
 		t.Skipf("样本太少（%d），跳过", checked)
 	}
 }
+
+// 函数调用不是密钥（里程碑 175）。
+//
+// 实测：Python 标准库 5000 个文件里 88 个误报，最多的一类是
+//
+//	pwd = os.getcwd()
+//	passwd = fallback_getpass(prompt, stream)
+//
+// ——赋值右边是函数调用，只是变量名里带 password/pwd。
+// 修法：值里不允许括号。真密钥不会长成 foo(bar)。
+func TestScanCredentialsFunctionCallNotSecret(t *testing.T) {
+	cases := []string{
+		`pwd = os.getcwd()`,
+		`passwd = fallback_getpass(prompt, stream)`,
+		`password = getpass.getpass('Password: ')`,
+	}
+	for _, s := range cases {
+		if kinds, _ := scanCredentials(s); len(kinds) > 0 {
+			t.Errorf("%q 被误报为 %v——右边是函数调用，不是密钥", s, kinds)
+		}
+	}
+}
+
+// 真密钥一个都不能漏——安全方向。
+func TestScanCredentialsNoFalseNegative(t *testing.T) {
+	cases := []string{
+		`DB_PASSWORD = "hunter2secret"`,
+		`api_key = "sk-abcdefghijklmnopqrstuvwx"`,
+		`postgres://user:pass1234@host:5432/db`,
+		`token = "ghp_abcdefghijklmnopqrstuvwxyz123456"`,
+		`password: myS3cretPass`,
+	}
+	for _, s := range cases {
+		if kinds, _ := scanCredentials(s); len(kinds) == 0 {
+			t.Errorf("%q 应被检出为含凭据", s)
+		}
+	}
+}
