@@ -8247,6 +8247,85 @@ fork/exec .../TestCallTool1664035283/001/fakeserver.exe: The system cannot find 
 
 以后凡是看到 `t.Skipf`，都该问一句：**这个前提在当前环境成立吗？**
 
+## 里程碑 154 · 把"测试静默跳过"查一遍，结论比预期的好
+
+上一轮发现 mcp 的集成测试全部跳过、覆盖率假的。这轮把全项目扫一遍。
+
+### 全项目只有 3 个 SKIP
+
+```
+TestE2EMidStreamDisconnect          ← 构建标签，正常
+TestJunctionCannotWriteSystemDir    ← 环境限制（新发现）
+TestS2_SymlinkEscape                ← 需要管理员权限，正常
+```
+
+第 1 个加 `-tags e2e` 就 PASS，是标准的构建标签机制。
+第 3 个需要 Windows 的 `SeCreateSymbolicLinkPrivilege`，普通用户本就没有，跳过合理。
+
+### 🔴 第三个：`mklink /J` 在 Go 子进程里 Access denied
+
+```
+无法创建 junction: exit status 1 (Access is denied.)
+```
+
+但**在 PowerShell 里手动执行同样的命令是成功的**。
+
+写了个 Go 程序验证：
+
+```
+路径: ...\mktest-xxx\root\syslink
+err=exit status 1
+out="Access is denied."
+```
+
+**从 Go 进程调 `mklink` 就失败**——和里程碑 147 的 `python.exe` 是同一现象：
+**DSH 沙箱对 Go 创建的子进程有额外限制**。
+
+这不是 happy 的缺陷。
+
+### 我的第一反应是"安全测试被跳过了，必须补替代验证"
+
+于是补了 6 个纯函数单测（`isJunction` / `resolveJunction` / `evalSymlinksForTarget`）。
+
+写的时候想验证这些测试有没有用，做了个变异——**去掉 `\\?\Global\` 前缀剥离**。
+
+结果：
+
+```
+✅ 捕获
+   --- FAIL: TestS2_JunctionEscape
+   --- FAIL: TestNestedJunctionEscape
+```
+
+**捕获它的是两个我没想到的测试**——它们一直在正常运行，从没跳过。
+
+### 结论：junction 保护本来就是被充分验证的
+
+把 junction 相关的 7 个测试列出来：
+
+| 测试 | 状态 |
+|---|---|
+| `TestS2_JunctionEscape` | ✅ 运行并通过 |
+| `TestJunctionInsideWorkspaceAllowed` | ✅ 运行并通过 |
+| `TestNestedJunctionEscape` | ✅ 运行并通过 |
+| `TestJunctionCannotWriteSystemDir` | ⏭ SKIP（环境）|
+| 新增 5 个纯函数单测 | ✅ |
+
+**只有 1 个跳过，而且它的保护逻辑被另外几个测试覆盖着。**
+
+我在补测试之前的判断（"安全测试被跳过 = 没验证"）**是错的**。
+
+### 这一轮的教训
+
+和上一轮正好相反：
+
+- 上一轮：Skip 是真的掩盖了缺陷（mcp 的 `Call` 确实 0%）
+- 这一轮：Skip 的那一个，其功能**已经被别的测试守着**了
+
+所以看到 SKIP 时正确的反应不是"赶紧补"，而是**先问：这个 SKIP 掩盖的那部分，还有别的地方在测吗？**
+
+验证方法就是变异测试——如果变异能被现有测试捕获，说明不缺覆盖。
+
 ## 已知缺口（后续里程碑）
 
 - ~~会话持久化与 `--last`~~（第 4 周已完成）
