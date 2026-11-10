@@ -359,7 +359,20 @@ func (s *Session) Run(ctx context.Context, userText string) TurnResult {
 			s.emit(toolStartEvent(s.turn, call.ID, call.Name, string(call.Args)))
 			out, ok := s.cfg.Tools.Exec(ctx, call.Name, call.Args)
 			if !ok {
-				out = ToolOutcome{Content: "unknown tool: " + call.Name, IsError: true, Summary: "unknown tool"}
+				// 模型调了不存在的工具时，光说"unknown tool"帮不上忙——
+				// 它只能再猜一次，白白消耗一轮。
+				//
+				// 缺陷（里程碑 149）：原来只回 "unknown tool: X"，
+				// 而模型最容易犯的错是**工具名大小写/别名不匹配**（read vs Read、bash vs Bash）。
+				// 把可用工具名列出来，模型下一轮就能直接改对。
+				// 同理，拼错了还能给出最接近的一个。
+				avail := s.toolNames()
+				msg := "unknown tool: " + call.Name + "；可用工具: " + strings.Join(avail, ", ")
+				if near := closestName(call.Name, avail); near != "" {
+					msg += "。你要用的是不是 " + near + "?"
+				}
+				out = ToolOutcome{Content: msg, IsError: true,
+					Summary: "未知工具 " + call.Name}
 			}
 			s.history.Append(Message{Role: RoleTool, ToolResult: &ToolResult{
 				CallID: call.ID, Content: out.Content, IsError: out.IsError,
