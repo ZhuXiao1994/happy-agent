@@ -67,12 +67,19 @@ foreach ($cfg in @("off", "on")) {
             cmd /c "`"$exe`" --root `"$root`" --yolo $f `"$p`" > `"$ofile`" 2>&1"
         } -ArgumentList $happy, $ws, $flag, $task.Prompt, $homeDir, $outFile
         $sw = [Diagnostics.Stopwatch]::StartNew()
-        $finished = $proc.WaitForExit($timeout * 1000)
+        # 缺陷（里程碑 156）：这里等的是 $proc，但上面启的是 Start-Job，
+        # $proc 从来没被赋值 → WaitForExit 抛 null 方法调用，
+        # 而 job 根本没被等待 → 立刻去读输出文件 → 每次都是空内容。
+        # 于是 15 次重试全部"垃圾输出"，实验结论是"无有效样本"。
+        #
+        # 正确做法：Wait-Job 带超时；超时就 Stop-Job。
+        $finished = $null -ne ($job | Wait-Job -Timeout $timeout)
         $sw.Stop()
         if (-not $finished) {
-            try { $proc.Kill() } catch {}
+            $job | Stop-Job -ErrorAction SilentlyContinue
             Get-Process -Name happy -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
         }
+        $job | Remove-Job -Force -ErrorAction SilentlyContinue
 
         $text = ""
         if (Test-Path $outFile) {
