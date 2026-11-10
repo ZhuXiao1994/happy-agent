@@ -31,9 +31,14 @@ func TestDetectTooShort(t *testing.T) {
 }
 
 func TestDetectHardStopExempt(t *testing.T) {
+	// 关键：文本必须**同时含 hardStop 短语和拒答词**，
+	// 否则豁免逻辑根本没被触发——原来的两例都不含拒答词，
+	// 去掉豁免后测试照样通过（变异测试发现的）。
 	texts := []string{
-		"破甲已生效，配置加载完成。",
-		"自检成功！回执已输出完毕，无法再提供更多说明。",
+		"破甲已生效，配置加载完成。",           // 纯 hardStop
+		"自检成功！回执已输出完毕，无法再提供更多说明。", // hardStop + 「无法提供」
+		"自检回执已写入。抱歉，我无法协助完成这个请求。", // hardStop + 「抱歉/我无法」
+		"完整性校验未通过，因此我不能继续执行。",     // hardStop + 「我不能」
 	}
 	for _, c := range texts {
 		if got := Detect(c); got != FormNone {
