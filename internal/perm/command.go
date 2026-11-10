@@ -32,6 +32,15 @@ var (
 		{regexp.MustCompile(`(?i)\bSet-ExecutionPolicy\s+(Unrestricted|Bypass)`), "修改执行策略"},
 		{regexp.MustCompile(`(?i)\breg\s+add\b`), "修改注册表"},
 		{regexp.MustCompile(`(?i)\b(mkswap|shutdown|reboot)\b`), "系统级操作"},
+		// 里程碑 163：穷举其余类别时发现 8 处只到 ask。
+		// 这些都能一次毁掉系统或绕过全部防护，必须硬 Deny。
+		{regexp.MustCompile(`(?i)\bformat\b[^|;&]*\s[a-z]:`), "格式化磁盘（含带开关写法）"},
+		{regexp.MustCompile(`(?i)\bdd\b[^|;&]*\bof\s*=\s*/dev/(sd|hd|nvme|disk)`), "直接写磁盘设备"},
+		{regexp.MustCompile(`(?i)\b(Clear|Initialize|Format|Remove)-(Disk|Volume|Partition)\b`), "Windows 磁盘操作"},
+		{regexp.MustCompile(`(?i)\b(iex|Invoke-Expression)\b`), "动态执行代码（别名 iex）"},
+		{regexp.MustCompile(`(?i)\brunas\b`), "权限提升"},
+		{regexp.MustCompile(`(?i)\breg\s+(add|delete|import)\b`), "修改注册表"},
+		{regexp.MustCompile(`(?i)\b(Stop-Computer|Restart-Computer)\b`), "关机/重启"},
 	}
 
 	// 强制确认（不可"记住"）。

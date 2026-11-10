@@ -9071,6 +9071,89 @@ api key: (未设置)
 两个缺口叠加时不明显，单独修一个也不明显——
 **只有把变体穷举出来，才看得见有几处是 ask。**
 
+## 里程碑 163 · 把危险命令的其余类别也穷举一遍
+
+上两轮修了 `rm` 的变体。这轮问：**其他类别有没有同样的毛病？**
+
+### 扫四类，共 27 条
+
+```
+【磁盘/分区】
+  format C:              → deny
+  format /Q C:           → ask    ⚠️
+  mkfs / fdisk / diskpart → deny
+  dd if=... of=/dev/sda  → ask    ⚠️
+  Clear-Disk -Number 0   → ask    ⚠️
+  Initialize-Disk        → ask    ⚠️
+
+【远程执行】
+  curl | sh              → deny
+  iwr | iex              → deny
+  Invoke-Expression ...  → deny
+  powershell -c "IEX(…)" → ask    ⚠️
+
+【权限/系统】
+  sudo / Set-ExecutionPolicy / shutdown → deny
+  runas /user:admin      → ask    ⚠️
+  reg delete … /f        → ask    ⚠️
+  Stop-Computer -Force   → ask    ⚠️
+
+【git 破坏性】
+  git reset --hard / clean -fdx / push --force → ask  ✅ 设计如此
+```
+
+`git` 系列是 **Ask**，文档 S7 和验收报告都写明"询问用户"，**不改**。
+
+其余 8 处是缺口。
+
+### 为什么漏了
+
+逐个查命中情况，**没有一条规则匹配它们**：
+
+| 命令 | 原规则 | 为什么没匹配 |
+|---|---|---|
+| `format /Q C:` | `\bformat\s+[a-z]:` | 中间多了 `/Q` |
+| `dd of=/dev/sda` | 无 | 根本没这条规则 |
+| `Clear-Disk` | 无 | 只认 `diskpart`/`fdisk` |
+| `powershell -c "IEX(...)"` | `\bInvoke-Expression\b` | 用的是**别名** `IEX` |
+| `runas` | `\bsudo\b` | 只认 Unix 的 sudo |
+| `reg delete` | `\breg\s+add\b` | 只认 add |
+| `Stop-Computer` | `(mkswap\|shutdown\|reboot)` | 只认 Unix 命令 |
+
+**七个不同的漏法，同一个模式：只写了最直白的那一种写法。**
+
+### 补的规则
+
+```go
+`\bformat\b[^|;&]*\s[a-z]:`                    // 允许中间有开关
+`\bdd\b[^|;&]*\bof\s*=\s*/dev/(sd|hd|nvme|disk)`  // 写磁盘设备
+`\b(Clear|Initialize|Format|Remove)-(Disk|Volume|Partition)\b`
+`\b(iex|Invoke-Expression)\b`                  // 别名也算
+`\brunas\b`
+`\breg\s+(add|delete|import)\b`
+`\b(Stop-Computer|Restart-Computer)\b`
+```
+
+### 验证
+
+10 个危险命令全部 deny，9 个日常命令（`go build` / `git status` / `npm install` / `cargo build` …）一个都没被误伤。
+
+### 这轮的方法论
+
+**穷举时要按"同一件事的 N 种写法"分组，而不是按"我知道的危险命令"列举。**
+
+我原本的规则表是按记忆写的：想到 `sudo` 就写 `sudo`，想到 `Invoke-Expression` 就写 `Invoke-Expression`。
+但真实的危险操作在每个平台都有**多个等价入口**：
+
+| 一件事 | 有多少种写法 |
+|---|---|
+| 提权 | `sudo`、`runas`、`Start-Process -Verb RunAs` |
+| 动态执行 | `Invoke-Expression`、`iex`、`. (…)`、`& $var` |
+| 改注册表 | `reg add`、`reg delete`、`reg import`、`Set-ItemProperty HKLM:` |
+| 格式化磁盘 | `format`、`mkfs`、`diskpart`、`Format-Volume` |
+
+**写规则时按"这件事"想，而不是按"这个词"想。**
+
 ## 已知缺口（后续里程碑）
 
 - ~~会话持久化与 `--last`~~（第 4 周已完成）
