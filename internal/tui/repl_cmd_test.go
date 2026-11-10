@@ -16,6 +16,10 @@ type fakeSession struct {
 	boundary string
 	pojia    bool
 	commands []string
+	// sessions 非空时 /sessions 会列出它们——
+	// 里程碑 144 的提示行只在**有会话时**才打印，
+	// 所以测提示必须提供一个非空列表。
+	sessions []SessionInfo
 }
 
 func (f *fakeSession) Run(ctx context.Context, text string) core.TurnResult {
@@ -37,7 +41,7 @@ func (f *fakeSession) SnapshotUsage() (int, int64)     { return 0, 0 }
 func (f *fakeSession) CleanSnapshots() (int, int64)    { return 0, 0 }
 func (f *fakeSession) SnapshotError() error            { return nil }
 func (f *fakeSession) RecordError() error              { return nil }
-func (f *fakeSession) Sessions() []SessionInfo         { return nil }
+func (f *fakeSession) Sessions() []SessionInfo         { return f.sessions }
 func (f *fakeSession) Resume(prefix string) error      { return nil }
 func (f *fakeSession) SetGoalObjective(obj string)     { f.commands = append(f.commands, "SetGoal:"+obj) }
 func (f *fakeSession) PojiaStats() PojiaStatsInfo      { return PojiaStatsInfo{} }
@@ -135,11 +139,15 @@ func TestREPLSinkShowsCompacted(t *testing.T) {
 // 而实际恢复命令是 /resume——用户照着提示操作必然失败。
 // 这类纯文本错误只有"当一次用户"才能发现。
 func TestREPLHintsReferenceRealCommands(t *testing.T) {
-	fs := &fakeSession{mode: "default", boundary: "workspace"}
+	fs := &fakeSession{mode: "default", boundary: "workspace",
+		sessions: []SessionInfo{{ID: "20260101-000000-abcd", Updated: "01-01 00:00", Turns: 2}}}
 	r, out := newTestREPL(fs, "/sessions\n/quit\n")
 	r.Loop(context.Background())
 
 	got := stripANSI(out.String())
+	if !strings.Contains(got, "历史会话") {
+		t.Fatalf("测试前提失效：没有列出会话，提示行不会打印。输出:\n%s", got)
+	}
 	for _, line := range strings.Split(got, "\n") {
 		// 找出形如 "用 /xxx ..." 的提示
 		if !strings.Contains(line, "用 /") {
