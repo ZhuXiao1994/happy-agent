@@ -56,6 +56,12 @@ type liveSession struct {
 	// modelStatus 返回当前状态供展示；switchModel 真正切换并返回错误。
 	modelStatus func() tui.ModelStatusInfo
 	switchModel func(name string) error
+
+	// 供应商管理（里程碑 180）：/provider 命令用。
+	// 由 main 注入，读写 config.toml。
+	providerList   func() []tui.ProviderEntry
+	providerAdd    func(tui.ProviderEntry) error
+	providerRemove func(name string) error
 }
 
 // Run 执行一轮。goal 模式走判据循环（docs/14 §4.2）。
@@ -451,6 +457,39 @@ func (l *liveSession) SwitchModel(name string) error {
 	l.mu.Unlock()
 	if fn == nil {
 		return fmt.Errorf("此会话不支持切换 provider")
+	}
+	return fn(name)
+}
+
+// ProviderList 返回全部 provider 概要（/provider 用）。
+func (l *liveSession) ProviderList() []tui.ProviderEntry {
+	l.mu.Lock()
+	fn := l.providerList
+	l.mu.Unlock()
+	if fn == nil {
+		return nil
+	}
+	return fn()
+}
+
+// AddProvider 新增/更新 provider 并写盘（/provider add）。
+func (l *liveSession) AddProvider(e tui.ProviderEntry) error {
+	l.mu.Lock()
+	fn := l.providerAdd
+	l.mu.Unlock()
+	if fn == nil {
+		return fmt.Errorf("此会话不支持配置 provider")
+	}
+	return fn(e)
+}
+
+// RemoveProvider 删除 provider 配置（/provider rm）。
+func (l *liveSession) RemoveProvider(name string) error {
+	l.mu.Lock()
+	fn := l.providerRemove
+	l.mu.Unlock()
+	if fn == nil {
+		return fmt.Errorf("此会话不支持配置 provider")
 	}
 	return fn(name)
 }

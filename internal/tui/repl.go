@@ -48,6 +48,23 @@ type Session interface {
 	ModelStatus() ModelStatusInfo
 	// SwitchModel 切换到指定名字的已配置 provider，返回错误（名字未知 / 无 key 等）。
 	SwitchModel(providerName string) error
+	// ProviderList 返回全部已配置 provider 的概要（/provider 用）。
+	ProviderList() []ProviderEntry
+	// AddProvider 新增/更新一个 provider 并写入配置文件（/provider add）。
+	AddProvider(e ProviderEntry) error
+	// RemoveProvider 删除一个 provider 配置（/provider rm）。
+	RemoveProvider(name string) error
+}
+
+// ProviderEntry 是一个 provider 的概要，用于 /provider 展示与增删。
+type ProviderEntry struct {
+	Name    string
+	Model   string
+	BaseURL string
+	KeyEnv  string
+	APIKey  string // 仅新增时从交互输入携带；列表展示时为空
+	HasKey  bool   // 是否已配置 key（明文或环境变量可解析到）
+	Current bool   // 是否为当前使用的 provider
 }
 
 // ModelStatusInfo 是 /model 命令的展示数据。
@@ -261,6 +278,14 @@ func (r *REPL) Loop(ctx context.Context) error {
 			continue
 		}
 		if strings.HasPrefix(text, "/") {
+			// 指令联想（里程碑 180）：唯一前缀自动补全并执行；多候选则
+			// 打印下拉列表；完全没有任何匹配才交给 handleCommand 报未知命令。
+			if expanded, handled := r.expandCommand(text); handled {
+				if expanded == "" {
+					continue // 只展示了候选列表，不执行
+				}
+				text = expanded
+			}
 			if quit := r.handleCommand(text); quit {
 				return nil
 			}
@@ -511,6 +536,10 @@ func (r *REPL) handleCommand(cmd string) bool {
 		}
 		r.out.Flush()
 
+	case "/provider":
+		r.handleProvider(parts)
+		r.out.Flush()
+
 	case "/perm":
 		switch arg {
 		case "":
@@ -569,10 +598,182 @@ func (r *REPL) handleCommand(cmd string) bool {
 	return false
 }
 
+// handleProvider 处理 /provider 命令（里程碑 180）。
+//
+//	/provider                 列出全部 provider
+//	/provider add <名字>      交互式新增（base_url / model / key 或 key_env）
+//	/provider rm <名字>       删除（不能删当前在用的）
+func (r *REPL) handleProvider(parts []string) {
+	sub := ""
+	if len(parts) > 1 {
+		sub = strings.ToLower(parts[1])
+	}
+	switch sub {
+	case "":
+		list := r.Sess.ProviderList()
+		if len(list) == 0 {
+			fmt.Fprintln(r.out, style.FG(style.Muted, "尚未配置任何 provider。用 /provider add <名字> 新增。"))
+			return
+		}
+		fmt.Fprintln(r.out, style.FG(style.Accent, "已配置的 provider:"))
+		for _, p := range list {
+			mark := "  "
+			if p.Current {
+				mark = "* "
+			}
+			keyState := "无 key"
+			if p.HasKey {
+				keyState = "有 key"
+			}
+			line := fmt.Sprintf("%s%-14s %s · %s · %s",
+				mark, p.Name, p.Model, p.BaseURL, keyState)
+			if p.Current {
+				fmt.Fprintln(r.out, style.FG(style.Accent, line))
+			} else {
+				fmt.Fprintln(r.out, line)
+			}
+		}
+		fmt.Fprintln(r.out, style.FG(style.Muted, "（* 为当前使用；/provider add <名字> 新增，/provider rm <名字> 删除）"))
+
+	case "add":
+		if len(parts) < 3 {
+			fmt.Fprintln(r.out, "用法: /provider add <名字>")
+			return
+		}
+		name := parts[2]
+		// 若已存在，提示将覆盖。
+		for _, p := range r.Sess.ProviderList() {
+			if p.Name == name {
+				fmt.Fprintf(r.out, "%s\n", style.FG(style.Warn,
+					fmt.Sprintf("提示：provider %q 已存在，继续将覆盖其配置。", name)))
+			}
+		}
+		e := ProviderEntry{Name: name}
+		var err error
+		if e.BaseURL, err = r.askField("base_url（如 https://api.deepseek.com/v1）"); err != nil {
+			r.providerAbort(err)
+			return
+		}
+		if strings.TrimSpace(e.BaseURL) == "" {
+			fmt.Fprintln(r.out, style.FG(style.Error, "base_url 不能为空，已取消。"))
+			return
+		}
+		if e.Model, err = r.askField("model（如 deepseek-chat）"); err != nil {
+			r.providerAbort(err)
+			return
+		}
+		if strings.TrimSpace(e.Model) == "" {
+			fmt.Fprintln(r.out, style.FG(style.Error, "model 不能为空，已取消。"))
+			return
+		}
+		keyInput, err := r.askField("api_key（直接填 key；输入 @环境变量名 则用环境变量，如 @DEEPSEEK_API_KEY）")
+		if err != nil {
+			r.providerAbort(err)
+			return
+		}
+		keyInput = strings.TrimSpace(keyInput)
+		switch {
+		case keyInput == "":
+			fmt.Fprintln(r.out, style.FG(style.Error, "必须提供 api_key 或 @环境变量名，已取消。"))
+			return
+		case strings.HasPrefix(keyInput, "@"):
+			e.KeyEnv = strings.TrimPrefix(keyInput, "@")
+		default:
+			e.APIKey = keyInput
+		}
+		if err := r.Sess.AddProvider(e); err != nil {
+			fmt.Fprintf(r.out, "%s\n", style.FG(style.Error, "新增失败: "+err.Error()))
+			return
+		}
+		fmt.Fprintf(r.out, "%s\n", style.FG(style.Accent,
+			fmt.Sprintf("已新增 provider %q（模型 %s），已写入配置文件。用 /model %s 切换过去。", name, e.Model, name)))
+
+	case "rm", "remove", "del", "delete":
+		if len(parts) < 3 {
+			fmt.Fprintln(r.out, "用法: /provider rm <名字>")
+			return
+		}
+		name := parts[2]
+		if err := r.Sess.RemoveProvider(name); err != nil {
+			fmt.Fprintf(r.out, "%s\n", style.FG(style.Error, "删除失败: "+err.Error()))
+			return
+		}
+		fmt.Fprintf(r.out, "%s\n", style.FG(style.Accent, fmt.Sprintf("已删除 provider %q 的配置。", name)))
+
+	default:
+		fmt.Fprintln(r.out, "用法: /provider [add <名字>|rm <名字>]")
+	}
+}
+
+// askField 打印提示并读取一行输入。
+func (r *REPL) askField(label string) (string, error) {
+	fmt.Fprintf(r.out, "%s: ", style.FG(style.Muted, label))
+	r.out.Flush()
+	var s string
+	if err := r.readAnswer(&s); err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(s), nil
+}
+
+// providerAbort 在读取中断（EOF）时提示并回滚本次操作（未写入即安全）。
+func (r *REPL) providerAbort(err error) {
+	fmt.Fprintf(r.out, "%s\n", style.FG(style.Error, "输入中断，已取消: "+err.Error()))
+}
+
+// expandCommand 对以 / 开头的输入做联想处理。
+//
+// 返回值 (expanded, handled)：
+//   - handled=false：输入已经是完整命令（或无法联想），交给 handleCommand。
+//   - handled=true, expanded!=""：补全后的完整命令，调用方用它替换后再执行。
+//   - handled=true, expanded==""：只打印了候选列表，调用方不应执行。
+func (r *REPL) expandCommand(text string) (string, bool) {
+	parts := strings.Fields(text)
+	name := parts[0]
+	// 已经是精确命中的命令或别名 → 直接执行，不做联想。
+	if isExactCommand(name) {
+		return text, false
+	}
+	matches, resolved := commandSuggestions(name)
+	if len(matches) == 0 {
+		return text, false // 无任何联想，交给 handleCommand 报未知命令
+	}
+	if resolved != "" {
+		// 唯一前缀：补全命令名，保留后面的参数。
+		rest := strings.TrimSpace(strings.TrimPrefix(text, name))
+		if rest != "" {
+			return resolved + " " + rest, true
+		}
+		return resolved, true
+	}
+	// 多个候选：展示下拉列表。
+	fmt.Fprintf(r.out, "%s\n", style.FG(style.Muted, fmt.Sprintf("匹配 \"%s\" 的命令:", name)))
+	for _, m := range matches {
+		fmt.Fprintf(r.out, "  %s\n", m)
+	}
+	return "", true
+}
+
+// isExactCommand 判断 name 是否精确等于某个命令或别名。
+func isExactCommand(name string) bool {
+	for _, c := range commandRegistry {
+		if c.Name == name {
+			return true
+		}
+		for _, a := range c.Aliases {
+			if a == name {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func helpText() string {
 	return `可用命令:
   /mode [plan|default|yolo|goal]   切换运行模式（默认 default）
   /model [名字]                    查看 / 切换 provider（模型）
+  /provider [add|rm 名字]          查看 / 新增 / 删除供应商配置
   /perm [global|workspace]         切换文件边界
   /pojia [on|off|stats]            切换破甲 / 查看注入计数
   /diff                            列出本会话未回滚的文件改动

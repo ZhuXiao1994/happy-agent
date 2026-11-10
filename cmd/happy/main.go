@@ -841,6 +841,66 @@ func run(args []string) int {
 		live.mu.Unlock()
 		return nil
 	}
+
+	// /provider：查看、新增、删除供应商配置（里程碑 180）。
+	cfgPath := config.DefaultConfigPath()
+	live.providerList = func() []tui.ProviderEntry {
+		names := make([]string, 0, len(cfg.Providers))
+		for n := range cfg.Providers {
+			names = append(names, n)
+		}
+		sort.Strings(names)
+		out := make([]tui.ProviderEntry, 0, len(names))
+		for _, n := range names {
+			p := cfg.Providers[n]
+			hasKey := p.APIKey != ""
+			if p.APIKeyEnv != "" && os.Getenv(p.APIKeyEnv) != "" {
+				hasKey = true
+			}
+			out = append(out, tui.ProviderEntry{
+				Name:    n,
+				Model:   p.Model,
+				BaseURL: p.BaseURL,
+				KeyEnv:  p.APIKeyEnv,
+				HasKey:  hasKey,
+				Current: n == curProvName,
+			})
+		}
+		return out
+	}
+	live.providerAdd = func(e tui.ProviderEntry) error {
+		if e.Name == "" {
+			return fmt.Errorf("名字不能为空")
+		}
+		pc := config.ProviderConfig{
+			Name:      e.Name,
+			Kind:      "openai",
+			BaseURL:   e.BaseURL,
+			Model:     e.Model,
+			APIKey:    e.APIKey, // 从交互拿到；若用 env 则 APIKey 为空、APIKeyEnv 非空
+			APIKeyEnv: e.KeyEnv,
+		}
+		if err := config.UpsertProvider(cfgPath, pc, false); err != nil {
+			return err
+		}
+		// 同步更新内存配置，使下次 /provider 与 /model 立即看到。
+		cfg.Providers[e.Name] = pc
+		return nil
+	}
+	live.providerRemove = func(name string) error {
+		if name == curProvName {
+			return fmt.Errorf("不能删除当前正在使用的 provider %q（先用 /model 切走）", name)
+		}
+		ok, err := config.RemoveProvider(cfgPath, name)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return fmt.Errorf("没有名为 %q 的 provider", name)
+		}
+		delete(cfg.Providers, name)
+		return nil
+	}
 	// goal 模式：判据变化时重建 session 的 system prompt（docs/14 §4.2）
 	live.onGoalSet = func(obj string) {
 		if obj == "" {

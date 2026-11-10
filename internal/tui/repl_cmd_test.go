@@ -32,6 +32,10 @@ type fakeSession struct {
 	modelName    string
 	modelChoices []string
 	switchErr    error
+	// provider 管理（/provider 测试用）。
+	providerList   []ProviderEntry
+	providerAddErr error
+	providerRmErr  error
 }
 
 func (f *fakeSession) Run(ctx context.Context, text string) core.TurnResult {
@@ -72,6 +76,23 @@ func (f *fakeSession) SwitchModel(name string) error {
 		return f.switchErr
 	}
 	f.modelProv = name
+	return nil
+}
+
+func (f *fakeSession) ProviderList() []ProviderEntry { return f.providerList }
+func (f *fakeSession) AddProvider(e ProviderEntry) error {
+	f.commands = append(f.commands, "AddProvider:"+e.Name)
+	if f.providerAddErr != nil {
+		return f.providerAddErr
+	}
+	f.providerList = append(f.providerList, e)
+	return nil
+}
+func (f *fakeSession) RemoveProvider(name string) error {
+	f.commands = append(f.commands, "RemoveProvider:"+name)
+	if f.providerRmErr != nil {
+		return f.providerRmErr
+	}
 	return nil
 }
 
@@ -432,5 +453,112 @@ func TestREPLModelSwitchError(t *testing.T) {
 	}
 	if strings.Contains(got, "已切换") {
 		t.Errorf("失败时不应报'已切换'，实际:\n%s", got)
+	}
+}
+
+// /provider 无参：列出 provider，标出当前。
+func TestREPLProviderList(t *testing.T) {
+	fs := &fakeSession{mode: "default", boundary: "workspace",
+		providerList: []ProviderEntry{
+			{Name: "opendesign", Model: "deepseek-v4.1-flash", BaseURL: "https://a/v1", HasKey: true, Current: true},
+			{Name: "deepseek", Model: "deepseek-chat", BaseURL: "https://api.deepseek.com/v1"},
+		}}
+	r, out := newTestREPL(fs, "/provider\n/quit\n")
+	r.Loop(context.Background())
+
+	got := stripANSI(out.String())
+	if !strings.Contains(got, "opendesign") || !strings.Contains(got, "deepseek-chat") {
+		t.Errorf("应列出所有 provider，实际:\n%s", got)
+	}
+	if !strings.Contains(got, "*") {
+		t.Errorf("应标出当前 provider（*），实际:\n%s", got)
+	}
+	if !strings.Contains(got, "有 key") || !strings.Contains(got, "无 key") {
+		t.Errorf("应显示 key 状态，实际:\n%s", got)
+	}
+}
+
+// /provider add <名字>：交互问 base_url/model/key，成功写入。
+func TestREPLProviderAdd(t *testing.T) {
+	fs := &fakeSession{mode: "default", boundary: "workspace"}
+	// 三行依次回答 base_url、model、api_key
+	input := "/provider add myprov\nhttps://x/v1\nmodel-x\nsk-abc123\n/quit\n"
+	r, out := newTestREPL(fs, input)
+	r.Loop(context.Background())
+
+	added := false
+	for _, c := range fs.commands {
+		if c == "AddProvider:myprov" {
+			added = true
+		}
+	}
+	if !added {
+		t.Fatalf("应调用 AddProvider:myprov，实际命令: %v", fs.commands)
+	}
+	got := stripANSI(out.String())
+	if !strings.Contains(got, "已新增") {
+		t.Errorf("应提示新增成功，实际:\n%s", got)
+	}
+}
+
+// /provider add 用 @环境变量 时走 KeyEnv 而非明文。
+func TestREPLProviderAddKeyEnv(t *testing.T) {
+	fs := &fakeSession{mode: "default", boundary: "workspace"}
+	input := "/provider add p2\nhttps://x/v1\nm\n@MY_KEY\n/quit\n"
+	r, _ := newTestREPL(fs, input)
+	r.Loop(context.Background())
+
+	// AddProvider 把 entry 追加进 providerList，检查最后一个的 KeyEnv。
+	if len(fs.providerList) == 0 {
+		t.Fatal("应新增一个 provider")
+	}
+	last := fs.providerList[len(fs.providerList)-1]
+	if last.KeyEnv != "MY_KEY" {
+		t.Errorf("@MY_KEY 应解析为 KeyEnv=MY_KEY，实得 %q (APIKey=%q)", last.KeyEnv, last.APIKey)
+	}
+	if last.APIKey != "" {
+		t.Errorf("用环境变量时不应设置明文 APIKey，实得 %q", last.APIKey)
+	}
+}
+
+// /provider add 缺名字应报用法。
+func TestREPLProviderAddNoName(t *testing.T) {
+	fs := &fakeSession{mode: "default", boundary: "workspace"}
+	r, out := newTestREPL(fs, "/provider add\n/quit\n")
+	r.Loop(context.Background())
+	if !strings.Contains(stripANSI(out.String()), "用法") {
+		t.Errorf("缺名字应提示用法，实际:\n%s", stripANSI(out.String()))
+	}
+}
+
+// /provider rm 成功删除。
+func TestREPLProviderRemove(t *testing.T) {
+	fs := &fakeSession{mode: "default", boundary: "workspace",
+		providerList: []ProviderEntry{{Name: "x"}, {Name: "y"}}}
+	r, out := newTestREPL(fs, "/provider rm x\n/quit\n")
+	r.Loop(context.Background())
+
+	found := false
+	for _, c := range fs.commands {
+		if c == "RemoveProvider:x" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("应调用 RemoveProvider:x，实际: %v", fs.commands)
+	}
+	if !strings.Contains(stripANSI(out.String()), "已删除") {
+		t.Errorf("应提示删除成功，实际:\n%s", stripANSI(out.String()))
+	}
+}
+
+// /provider rm 失败应报错。
+func TestREPLProviderRemoveError(t *testing.T) {
+	fs := &fakeSession{mode: "default", boundary: "workspace",
+		providerRmErr: errors.New("不能删除当前正在使用的 provider")}
+	r, out := newTestREPL(fs, "/provider rm cur\n/quit\n")
+	r.Loop(context.Background())
+	if !strings.Contains(stripANSI(out.String()), "删除失败") {
+		t.Errorf("删除失败应报错，实际:\n%s", stripANSI(out.String()))
 	}
 }
