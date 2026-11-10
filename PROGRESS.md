@@ -8138,6 +8138,115 @@ if modified, err := session.ModifiedSince(e.Path, expected); ... {
 `policy` 52.5% 这个数字把我带到了 `After` 和 `buildEditPreview`——
 两个都是"链路完整但零验证"的关键路径。
 
+## 里程碑 153 · MCP 的集成测试从来没跑过
+
+延续覆盖率路线，这轮查 `mcp`（54.7%）。
+
+### 覆盖率把我带到 `Call` = 0%
+
+`Call` 是"通过 MCP 调用工具"的唯一入口，覆盖率 **0%**。
+
+但它明明有测试：
+
+```go
+func TestCallTool(t *testing.T) { ... c.Call(...) ... }
+func TestCallToolError(t *testing.T) { ... c.Call(...) ... }
+```
+
+单独跑一下：
+
+```
+=== RUN   TestCallTool
+--- SKIP: TestCallTool (0.00s)
+=== RUN   TestCallToolError
+--- SKIP: TestCallToolError (0.00s)
+```
+
+**两个都 SKIP。**
+
+### 根因：`buildFakeServer` 建不起来
+
+```go
+dir, err := os.MkdirTemp("", "mcpfake-")
+if err != nil {
+    fakeServerErr = err.Error()
+    return
+}
+...
+if fakeServerErr != "" {
+    t.Skipf("无法构建测试用 MCP server: %s", fakeServerErr)
+}
+```
+
+实际错误：
+
+```
+无法构建测试用 MCP server: mkdir C:\Users\94438\AppData\Local\Temp\mcpfake-...: Access is denied.
+```
+
+**系统临时目录在本环境不可写** → 所有依赖 fake server 的集成测试
+**静默 Skip** → `Call` 从未被执行。
+
+这不是"某个测试写错了"，是**一整类测试全部没跑**，而且 Skip 不算失败，
+门禁一直是绿的。
+
+### 修好之后，立刻暴露出第二个问题
+
+把 `os.MkdirTemp("")` 换成可写目录后，`TestCallTool` 通过，
+但 `TestCallToolError` **每次 panic**：
+
+```
+panic: runtime error: invalid memory address or nil pointer dereference
+  (*Client).Call(0x0, ...)
+```
+
+原因：
+
+```go
+c, _ := Connect(...)   // ← 忽略错误
+defer c.Close()        // c 可能是 nil
+```
+
+这个测试从里程碑 97 写下来就一直是 SKIP，**代码里的错误处理是坏的也没人知道**。
+
+补上 `if err != nil { t.Fatalf }` 之后通过。
+
+### 第三个坑：t.TempDir() 不能配 sync.Once
+
+第一次修的时候我用了 `t.TempDir()`，结果第二个测试报：
+
+```
+fork/exec .../TestCallTool1664035283/001/fakeserver.exe: The system cannot find the path specified.
+```
+
+`t.TempDir()` 在该测试结束时删除，而 `fakeServerOnce` 是**进程级缓存**，
+第二个测试拿到的是已删除路径。
+
+最终用 `os.Getenv("GOTMPDIR")`（测试环境已设置、可写、不会被单个测试清掉）。
+
+### 效果
+
+| 指标 | 之前 | 之后 |
+|---|---|---|
+| `mcp` 覆盖率 | 54.7% | **84.2%** |
+| `Call` 覆盖率 | 0% | **88.9%** |
+| `readLoop` / `fail` | 35.3% / 0% | **100% / 100%** |
+
+另外补了 3 个 `readLoop` 的单元测试，覆盖三条 `continue` 路径
+（无法解析的 JSON、无 id 的通知、孤儿响应），之前都是 0%。
+
+### 这类问题的名字
+
+**测试静默跳过**比测试失败更危险：
+
+- 失败会红，会被看见
+- Skip 是绿的，**被当成"通过"**
+
+而且 `t.Skipf` 的理由（"环境不具备"）看起来完全合理，
+`go test` 的输出里也只是一行 SKIP，非常容易滑过去。
+
+以后凡是看到 `t.Skipf`，都该问一句：**这个前提在当前环境成立吗？**
+
 ## 已知缺口（后续里程碑）
 
 - ~~会话持久化与 `--last`~~（第 4 周已完成）

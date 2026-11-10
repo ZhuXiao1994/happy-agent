@@ -84,7 +84,19 @@ var (
 func buildFakeServer(t *testing.T) string {
 	t.Helper()
 	fakeServerOnce.Do(func() {
-		dir, err := os.MkdirTemp("", "mcpfake-")
+		// 临时目录的选择要同时避开两个坑（里程碑 153）：
+		//
+		// 1. `os.MkdirTemp("")` 用 %TEMP%，在受限环境下 Access denied，
+		//    导致**所有依赖 fake server 的集成测试静默 t.Skip**。
+		// 2. `t.TempDir()` 会在该测试结束时删除，而这里是 sync.Once 的
+		//    进程级缓存，第二个测试拿到的是已删除路径。
+		//
+		// 所以用 GOTMPDIR（测试环境已设置，可写且不会被单个测试清掉）。
+		base := os.Getenv("GOTMPDIR")
+		if base == "" {
+			base = os.TempDir()
+		}
+		dir, err := os.MkdirTemp(base, "mcpfake-")
 		if err != nil {
 			fakeServerErr = err.Error()
 			return
@@ -153,10 +165,17 @@ func TestCallTool(t *testing.T) {
 
 func TestCallToolError(t *testing.T) {
 	exe := buildFakeServer(t)
-	c, _ := Connect(context.Background(), Server{Name: "fake", Command: exe})
+	// 里程碑 153：原来这里写的是 `c, _ := Connect(...)`，
+	// 忽略错误后 c 可能是 nil，`defer c.Close()` 和 `c.Call()` 直接 panic。
+	// 这个测试从里程碑 97 起一直是 SKIP（fake server 建不起来），
+	// 所以从来没人发现它的错误处理是坏的。
+	c, err := Connect(context.Background(), Server{Name: "fake", Command: exe})
+	if err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
 	defer c.Close()
 
-	_, err := c.Call(context.Background(), "fail-tool", json.RawMessage(`{}`))
+	_, err = c.Call(context.Background(), "fail-tool", json.RawMessage(`{}`))
 	if err == nil {
 		t.Fatal("isError=true 应返回 error")
 	}
