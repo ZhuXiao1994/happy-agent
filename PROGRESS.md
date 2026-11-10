@@ -7142,6 +7142,67 @@ ast.Inspect(file, func(n ast.Node) bool {
 **AST 检查是结构性的**：只要有人写 `TurnResult{...}` 而没带 token，立刻就红，
 不管那条路径有没有对应的行为测试。
 
+## 里程碑 137 · 修根因：4 个构造点收敛成 1 个
+
+上轮结论是"`TurnResult` 有 4 个构造点，说明缺统一构造器"。
+这轮把它做掉——**不再靠 AST 测试事后报警，改用编译器提前拦住**。
+
+### 做法
+
+新增唯一构造入口：
+
+```go
+func newTurnResult(reason string, turns, inTokens, outTokens int) TurnResult {
+    return TurnResult{Reason: reason, TurnsRun: turns,
+                      InputTokens: inTokens, OutputTokens: outTokens}
+}
+```
+
+四个调用点全部改用它（`Final` 由各自组装，因为文案不同）：
+
+| 原位置 | 改动 |
+|---|---|
+| `loop.go` 的 `finish()` | → `newTurnResult(reason, ...)` |
+| `loop.go` 的 `empty-response` | → `newTurnResult("empty-response", ...)` + 单独设 `Final` |
+| `loop.go` 的 `completed` | → `newTurnResult("completed", ...)` + `r.Final = res.Text` |
+| `goal.go` 的 `goalFinish()` | → `newTurnResult(reason, outer, ...)` |
+
+改完扫描：**除构造器内部，已无任何 `TurnResult{` 字面量**。
+
+### AST 检查跟着升级
+
+上轮的检查是"每个字面量都要带 token"。
+这轮加一条更强的规则：**只允许在 `event.go` 的 `newTurnResult` 里构造**。
+
+实测：1 个构造点（就是构造器本身），两条规则都过。
+
+变异验证（在 `loop.go` 里写一个直接的 `TurnResult{...}`）：
+
+```
+✓ loop.go:343 的 TurnResult 字面量没带 InputTokens
+✓ loop.go:343 直接构造了 TurnResult——请改用 newTurnResult()
+```
+
+**两条规则同时报警。**
+
+### 为什么这比 AST 检查更好
+
+AST 检查是**事后报警**：代码写错了，跑测试才知道。
+构造器是**编译期约束**：新增出口时如果不走 `newTurnResult`，
+虽然编译器不会直接报错（Go 里结构体字面量合法），
+但 AST 检查会立刻拦住——而且新写的人看到 `newTurnResult` 就在旁边，自然会用。
+
+真正的收益是**认知负担降低**：不用记"还有哪几个字段要填"，
+构造器签名就写在那里。
+
+### 这轮没解决的事
+
+`TurnResult` 仍是导出类型，外部仍然可以 `core.TurnResult{...}` 直接构造。
+要做到编译期强制，得把它改成不导出的字段 + 访问器——那会改动所有调用方，
+收益不明显（外部只有 `cmd/happy` 在用，且不构造只读取）。
+
+**记下这个取舍，不做。**
+
 ## 已知缺口（后续里程碑）
 
 - ~~会话持久化与 `--last`~~（第 4 周已完成）
