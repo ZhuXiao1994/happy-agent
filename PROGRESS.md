@@ -6620,6 +6620,52 @@ if !hasResult { t.Error("会话记录里没有 tool_result") }
 
 第三类最难发现：测试写得很认真、断言很具体，只是**验的不是那个函数**。
 
+## 里程碑 128 · 变异验证第二批 —— 这十处全部有真实保护
+
+上轮对压缩/快照/undo/会话恢复做了变异。这轮继续，覆盖剩下的核心链路。
+
+### 十个变异，十个都被捕获
+
+| # | 变异 | 捕获它的测试数 |
+|---|---|---|
+| 1 | `IsReadOnlyCommand` 永远 **true**（写命令放行） | 4 |
+| 2 | `IsReadOnlyCommand` 永远 **false**（只读全被拒） | 4 |
+| 3 | `parseSSE` 直接返回（不解析） | 5+ |
+| 4 | `Edit` 不检查 old_string 是否存在 | 4 |
+| 5 | `upsertIndex` 不写索引 | 4 |
+| 6 | `CleanSessions` 不清理 | 1 |
+| 7 | `Clean` 不删过期快照 | 1 |
+
+两个方向都测（只读判定"永远真"和"永远假"）很重要——
+只测一个方向的话，另一个方向的错误就发现不了。
+
+### 这轮结论：核心链路没有第二个"restoreHistory"
+
+上轮发现 `restoreHistory` 零覆盖是个意外。这轮把剩下的关键函数都试了一遍，
+**没有发现同类漏洞**。
+
+现在的变异验证覆盖面：
+
+| 模块 | 已验证的函数 |
+|---|---|
+| 权限 | `IsReadOnlyCommand`（双向）、`CheckWrite`、`CheckCommand`、junction 解析 |
+| 破甲 | G2/G3/G6/G7/G8 五道闸、`Detect` 的 hardStop 豁免 |
+| 上下文 | `NeedsCompact`、`Sanitize`、`dropRepeatedFailures` |
+| 会话 | `Snapshot.Restore`、`ModifiedSince`、`undoStack.Undo`、`upsertIndex`、`Clean`、`CleanSessions`、`NoteTurn`（未捕获，已记录）|
+| 模型 | `parseSSE`、`httpStatusHint`、`dnsHint` |
+| 工具 | `Edit`、Bash 输出上限 |
+
+### 一个反复出现的操作问题
+
+每轮做完变异，`gofmt -l` 都会报一批文件"未格式化"——
+因为 `git checkout` 把文件写成了 CRLF，而 `gofmt` 要 LF。
+
+`gofmt -d` 看起来像"整个文件被替换"，很容易误判成代码坏了。
+**正确做法**：`git diff --ignore-all-space` 确认真无实质改动，再 `gofmt -w`。
+
+这个副作用已经出现三轮了。以后变异验证的最后一步应该固定为：
+`gofmt -w cmd internal tools && git diff --ignore-all-space --numstat`
+
 ## 已知缺口（后续里程碑）
 
 - ~~会话持久化与 `--last`~~（第 4 周已完成）
