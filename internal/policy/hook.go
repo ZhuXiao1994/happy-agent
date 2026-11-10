@@ -20,6 +20,19 @@ type Hook struct {
 
 	saved    map[string]bool   // 同一文件在本次 turn 只快照一次
 	observer func(path string) // 每次写入前通知（用于 undo 栈，docs/08 §3.4）
+
+	// bashBefore / onBashChange 支撑"Bash 改动了什么"的检测（里程碑 165）。
+	// Bash 没有快照能力（事先不知道它会改哪些文件），所以走"前后比对"。
+	bashBefore   wsFingerprint
+	onBashChange func(added, removed, modified []string)
+}
+
+// SetBashChangeObserver 设置"Bash 执行后发现了文件变化"的回调。
+//
+// 回调里收到的路径是**已经被非快照途径改动**的文件——
+// 它们无法 /undo，唯一能做的是告诉用户。
+func (h *Hook) SetBashChangeObserver(f func(added, removed, modified []string)) {
+	h.onBashChange = f
 }
 
 // SetObserver 设置写入前观察者。
@@ -37,6 +50,17 @@ func (h *Hook) Before(ctx context.Context, name string, args json.RawMessage) er
 		cmd, _ := extractCommand(args)
 		if err := h.Gate.CheckCommand(ctx, cmd); err != nil {
 			return err
+		}
+		// 记录执行前的工作区指纹（里程碑 165），供 After 比对。
+		//
+		// 位置很关键：这一段必须在这个 return 之前。
+		// 我先把它放在函数中段（extractPath 之前），以为够了——
+		// 但 Bash 在**函数开头就 return**，中段根本执行不到。
+		//
+		// 这是同一个坑的第 3 次：里程碑 83 的 MCP 检查、
+		// 以及我这一版，都是"放对了顺序但放错了分支"。
+		if h.onBashChange != nil && h.Root != "" {
+			h.bashBefore = fingerprint(h.Root)
 		}
 		return nil
 	}
@@ -97,6 +121,18 @@ func isForeignTool(name string) bool {
 
 // After 目前无额外处理（快照已在执行前保存）。
 func (h *Hook) After(ctx context.Context, name string, args json.RawMessage, res tools.Result) {
+	// Bash 的改动检测（里程碑 165）——与是否出错无关，
+	// 失败的删除命令也可能删掉了一半。
+	if name == "Bash" && h.bashBefore != nil {
+		after := fingerprint(h.Root)
+		added, removed, modified := h.bashBefore.diff(after)
+		h.bashBefore = nil
+		if h.onBashChange != nil {
+			h.onBashChange(filterSignificant(added, 20),
+				filterSignificant(removed, 20), filterSignificant(modified, 20))
+		}
+	}
+
 	// 写入成功后记录文件的新内容哈希，供 /undo 判断"之后是否又被外部改过"。
 	if res.IsError || h.Snap == nil {
 		return

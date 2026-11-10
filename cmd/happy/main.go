@@ -439,6 +439,26 @@ func run(args []string) int {
 	undo := NewUndoStack(snap, filepath.Join(snapDir, undoIdxName))
 	hook.SetObserver(func(path string) { undo.Note(path) })
 
+	// Bash 改动的告知（里程碑 165）。
+	//
+	// Bash 没有快照能力，它删掉/改掉的文件 /undo 救不回来。
+	// 四轮安全加固都是靠"事前枚举危险命令"，但枚举必然有遗漏；
+	// 这里是**事后兜底**：不管命令怎么写，只要文件变了就告诉用户。
+	//
+	// 只在交互模式提示（单次任务没有后续交互，提示了也没用）。
+	var bashChanges []string
+	hook.SetBashChangeObserver(func(added, removed, modified []string) {
+		for _, p := range removed {
+			bashChanges = append(bashChanges, "删除 "+relTo(root, p))
+		}
+		for _, p := range modified {
+			bashChanges = append(bashChanges, "修改 "+relTo(root, p))
+		}
+		for _, p := range added {
+			bashChanges = append(bashChanges, "新建 "+relTo(root, p))
+		}
+	})
+
 	planMode := cfg.Mode == "plan"
 
 	// 破甲：加载状态与文本
@@ -633,6 +653,18 @@ func run(args []string) int {
 		} else {
 			res = sess.Run(ctx, single)
 		}
+		// Bash 改动的告知（里程碑 165）。
+		//
+		// **单次任务不经过 liveSession**，所以那里的提示在这里不会出现。
+		// 这又是"多路径只改一条"——第一次我把它加在 liveSession.Run，
+		// 端到端一测发现单次模式没有提示。
+		if len(bashChanges) > 0 {
+			fmt.Fprintf(w, "\n（Bash 直接改了这些文件，无法回滚：）\n")
+			for _, it := range bashChanges {
+				fmt.Fprintf(w, "  · %s\n", it)
+			}
+			bashChanges = nil
+		}
 		w.Flush()
 
 		if writer != nil {
@@ -665,6 +697,7 @@ func run(args []string) int {
 		mode: cfg.Mode, boundary: boundaryArg, pojia: pojiaState.Enabled,
 		undo: undo, store: store, goalMaxMinutes: cfg.GoalMaxMinutes,
 		pojiaGuardImpl: pojiaGuardImpl, sessionID: sid, snapDir: snapDir,
+		bashChanges: &bashChanges,
 	}
 
 	// session 工厂：模式切换时重建，但必须**继承当前对话历史**，
@@ -1221,4 +1254,13 @@ func validateMode(m string) error {
 // 所以任何拼写错误都会**静默放宽**成全盘可读。必须在入口拦掉。
 func validBoundary(b string) bool {
 	return b == string(perm.BoundaryWorkspace) || b == string(perm.BoundaryGlobal)
+}
+
+// relTo 把绝对路径转成相对 root 的形式，方便展示。
+// 不在 root 之下时原样返回。
+func relTo(root, p string) string {
+	if r, err := filepath.Rel(root, p); err == nil && !strings.HasPrefix(r, "..") {
+		return r
+	}
+	return p
 }

@@ -33,6 +33,11 @@ type liveSession struct {
 	cancelTurn  context.CancelCauseFunc // 当前 turn 的取消函数（Ctrl+C）
 	onTurnReady func()                  // 测试钩子：turn 可取消时回调
 
+	// bashChanges 是 Bash 改动的文件（里程碑 165）。
+	// Bash 没有快照能力，这些改动 /undo 救不回来——
+	// 攒起来在回合结束时一次性告诉用户。
+	bashChanges *[]string
+
 	// toolRecs 收集本轮工具调用（由 sink 填充，Run 结束时落盘）
 	toolRecMu sync.Mutex
 	toolRecs  []session.Record
@@ -139,6 +144,20 @@ func (l *liveSession) Run(ctx context.Context, text string) core.TurnResult {
 	if l.undo != nil {
 		l.undo.FinalizeTurn()
 
+	}
+
+	// Bash 改动的告知（里程碑 165）。
+	//
+	// Bash 没有快照，它删掉/改掉的文件 /undo 救不回来。
+	// 事前靠"枚举危险命令"拦（四轮补了 26 条规则），
+	// 事后靠这里兜底：**不管命令怎么写，只要文件变了就说一声**。
+	if l.bashChanges != nil && len(*l.bashChanges) > 0 {
+		lines := *l.bashChanges
+		*l.bashChanges = nil // 只报告一次
+		res.Final += "\n\n（Bash 直接改了这些文件，/undo 无法回滚：）"
+		for _, it := range lines {
+			res.Final += "\n  · " + it
+		}
 	}
 	return res
 }
