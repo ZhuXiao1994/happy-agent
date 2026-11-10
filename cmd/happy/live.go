@@ -307,7 +307,15 @@ func (l *liveSession) Sessions() []tui.SessionInfo {
 	}
 	entries, err := st.List()
 	if err != nil {
-		return nil
+		// 里程碑 170：索引读不出来时不能返回空切片——
+		// REPL 看到空列表会显示"本工作区没有历史会话"，
+		// 用户会以为会话全丢了，实际只是索引坏了。
+		//
+		// 用一条哨兵记录把错误带到界面上（不改接口签名）。
+		return []tui.SessionInfo{{
+			ID:    "⚠️",
+			Title: "读取会话索引失败：" + err.Error(),
+		}}
 	}
 	out := make([]tui.SessionInfo, 0, len(entries))
 	for _, e := range entries {

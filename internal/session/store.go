@@ -1,6 +1,7 @@
 package session
 
 import (
+	"bufio"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -176,13 +177,31 @@ func (s *Store) List() ([]IndexEntry, error) {
 	data, err := os.ReadFile(s.indexPath())
 	if err != nil {
 		if os.IsNotExist(err) {
-			return nil, nil
+			// 索引文件不见了（被删、或首次从别的机器同步来）——
+			// 同样应该从磁盘重建，否则会话文件成了孤儿（里程碑 170）。
+			return s.rebuildIndex()
 		}
 		return nil, err
 	}
 	var entries []IndexEntry
 	if err := json.Unmarshal(data, &entries); err != nil {
-		return nil, nil // 索引损坏：当作空
+		// 里程碑 170：索引损坏**不能**当成空列表返回。
+		//
+		// 原来是 `return nil, nil`，于是：
+		//   - /sessions 显示"本工作区没有历史会话"
+		//   - 用户以为所有会话都丢了
+		//   - 实际它们都还在磁盘上，只是索引这个 JSON 坏了
+		//
+		// 会话文件才是真相，索引只是加速器。索引坏了应该
+		// ① 告诉用户 ② 尝试从磁盘重建，而不是假装什么都没有。
+		// 但**不能直接返回错误**就完事——那会让 /sessions 一直不可用。
+		// 正确的做法是从磁盘上的会话文件重建（它们才是真相）。
+		rebuilt, rerr := s.rebuildIndex()
+		if rerr != nil {
+			return nil, fmt.Errorf("会话索引已损坏（%w）且重建失败（%w）——索引文件：%s",
+				err, rerr, s.indexPath())
+		}
+		return rebuilt, nil
 	}
 	sort.Slice(entries, func(i, j int) bool { return entries[i].UpdatedAt > entries[j].UpdatedAt })
 	return entries, nil
@@ -337,4 +356,87 @@ func truncateRunes(s string, n int) string {
 
 func randSuffix() string {
 	return fmt.Sprintf("%04x", time.Now().UnixNano()&0xffff)
+}
+
+// rebuildIndex 从磁盘上的 .jsonl 会话文件重建索引。
+//
+// 里程碑 170：索引损坏时原来 `return nil, nil`（当成空），
+// 后果是 /sessions 显示"没有历史会话"，而**新写入又会整个重写索引**——
+// 旧会话永久从列表里消失，文件却还在磁盘上。
+//
+// 会话文件才是真相，索引只是加速器。索引坏了就重建。
+func (s *Store) rebuildIndex() ([]IndexEntry, error) {
+	dir := s.sessionsDir()
+	files, err := os.ReadDir(dir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+
+	var out []IndexEntry
+	for _, fi := range files {
+		if fi.IsDir() || !strings.HasSuffix(fi.Name(), ".jsonl") {
+			continue
+		}
+		p := filepath.Join(dir, fi.Name())
+		e, ok := entryFromSessionFile(p, fi.Name())
+		if !ok {
+			continue
+		}
+		out = append(out, e)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].UpdatedAt > out[j].UpdatedAt })
+
+	// 把重建结果写回去，下次就不用再扫了。写失败不致命——
+	// 至少这一次用户能看到完整的列表。
+	if len(out) > 0 {
+		_ = writeJSONAtomic(s.indexPath(), out)
+	}
+	return out, nil
+}
+
+// entryFromSessionFile 从会话文件里读出索引字段。
+// 读不出来就跳过（文件损坏不该拖垮整个重建）。
+func entryFromSessionFile(path, name string) (IndexEntry, bool) {
+	f, err := os.Open(path)
+	if err != nil {
+		return IndexEntry{}, false
+	}
+	defer f.Close()
+
+	e := IndexEntry{ID: strings.TrimSuffix(name, ".jsonl"), File: name}
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
+	userSeen := 0
+	for sc.Scan() {
+		var r Record
+		if json.Unmarshal(sc.Bytes(), &r) != nil {
+			continue
+		}
+		if r.At != "" {
+			if e.CreatedAt == "" {
+				e.CreatedAt = r.At
+			}
+			e.UpdatedAt = r.At
+		}
+		switch r.T {
+		case "meta":
+			e.Model = r.Model
+		case "user":
+			userSeen++
+			e.Turns++
+			if e.Title == "" && strings.TrimSpace(r.Text) != "" {
+				e.Title = truncateRunes(strings.TrimSpace(r.Text), 40)
+			}
+		}
+	}
+	if e.CreatedAt == "" {
+		if info, err := f.Stat(); err == nil {
+			ts := info.ModTime().Format(time.RFC3339)
+			e.CreatedAt, e.UpdatedAt = ts, ts
+		}
+	}
+	return e, true
 }
