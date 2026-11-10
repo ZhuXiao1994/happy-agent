@@ -98,15 +98,20 @@ type Event struct {
 |---|---|---|
 | `EvTurnStarted` | turn 号 | 状态栏进入 running |
 | `EvTextDelta` | 文本增量 | 打字机追加到当前 assistant 气泡 |
-| `EvTextDone` | 完整文本 | 追加到 transcript |
-| `EvToolStart` | 工具名 + 参数摘要 | 插入工具卡片（spinner） |
-| `EvToolEnd` | 结果摘要 + Display | 卡片转成结果态（可折叠） |
-| `EvApprovalRequested` | ApprovalRequest | 弹出确认框，暂停渲染其他 |
-| `EvUsage` | tokens / 成本 / 缓存命中 | 更新状态栏 |
-| `EvCompacted` | before/after tokens | 插入一条系统提示行 |
-| `EvTurnFinished` | 终态原因 | 状态栏回到 idle |
+| `EvTextDone` | 完整文本 | 追加到 transcript（REPL 用 `streaming` 标志收尾） |
+| `EvToolStart` | CallID + 工具名 + 参数 | 插入工具卡片（spinner） |
+| `EvToolEnd` | CallID + 摘要 + 完整内容 + IsError | 卡片转成结果态 |
+| `EvUsage` | InputTokens / OutputTokens | **回合结束时打印一行** `N in / M out tokens` |
+| `EvCompacted` | 摘要文本 | 插入一条提示行，含摘要字数 |
+| `EvGoalProgress` | `🎯 goal 进度 [turn N/max] …` | 插入进度行（goal 模式） |
+| `EvPojiaInjected` | 注入文本 | 插入 `↻ 破甲注入: …`（截前 40 字） |
+| `EvTurnFinished` | `*TurnResult`（原因 + token 汇总） | 打印终态原因 + token |
 | `EvError` | error | 插入红色错误块 |
-| `EvPojiaState` | 开关状态 + 拦截统计 | 更新状态栏标识 |
+
+> **里程碑 140 校正**：这张表曾列出 `EvApprovalRequested` 和 `EvPojiaState`，
+> 但两者**从未实现**——审批走 `ConsoleApprover` 同步阻塞（不经事件流），
+> 破甲开关状态走 `Session.Pojia()` 查询。同时 `EvGoalProgress` / `EvPojiaInjected`
+> 是后来加的实现，原表遗漏。现已按实际代码校正。
 
 **设计要点**：Event 携带的是**已结构化的数据**，不是渲染好的字符串。UI 决定怎么画。这样同一套 core 可以接 TUI、将来的 Web UI、以及测试用的 transcript recorder。
 
@@ -168,7 +173,7 @@ func (s *Session) emit(e Event) {
 1. 通道 buffer 64
 2. `EvTextDelta` 在 UI 侧合并后再渲染
 3. 通道满超过 500ms：**有损合并** `EvTextDelta`（保留累计文本而非逐个增量），记警告
-4. `EvError` / `EvApprovalRequested` **永不丢弃**
+4. `EvError` **永不丢弃**
 
 > 这一节曾经写的是「通道 buffer 64 / 有损合并 / 无界队列」，但**代码里并不存在**——
 > 是设计文档与实现的偏差，本轮已按实际实现改写。
@@ -243,7 +248,15 @@ var (
 
 ## 5. 权限确认弹窗
 
-### 5.1 模态处理
+> **里程碑 140 说明**：本节描述的是**早期设计的 Bubbletea 模态方案，并未实现**。
+> 实际实现是 `tui.ConsoleApprover`——同步阻塞读 stdin，
+> 打印一个方框（`┌─ 需要确认: …`）然后等用户输入 `y/a/n/x`。
+> 因为项目最终选了"单二进制、零依赖、bufio REPL"，没有引入 Bubbletea。
+>
+> 下面保留原设计，作为"如果将来要做全屏 TUI"的参考。
+> 参数审批**不走事件流**，这一点以 §3 的表为准。
+
+### 5.1 模态处理（未实现的设计）
 
 `EvApprovalRequested` 到达时：
 1. 设置 `m.modal = &approvalModal{...}`

@@ -249,7 +249,33 @@ func (l *liveSession) Undo(n int) (int, error) {
 	if u == nil {
 		return 0, fmt.Errorf("未启用快照，无法回滚")
 	}
-	return u.Undo(n)
+	cnt, err := u.Undo(n)
+	if err != nil || cnt == 0 {
+		return cnt, err
+	}
+
+	// 回滚后必须让模型知道"那些改动已经撤销了"。
+	//
+	// 缺陷（里程碑 140）：docs/08 §3.4 明确要求
+	// "同时从历史中移除对应的 assistant/tool 消息，否则模型会以为改动还在"，
+	// 并标注"这是所有 agent 的经典 bug"。但 /undo 只调了 u.Undo(n)，
+	// 历史原样保留 —— 模型下一轮仍然以为自己改过的文件还在。
+	//
+	// 这里没有"移除消息"（那会破坏 tool_call/tool_result 配对，导致下一次请求 400），
+	// 而是**追加一条合成提示**，把事实告诉模型。安全性更高，序列也保持合法。
+	l.mu.Lock()
+	sess := l.sess
+	l.mu.Unlock()
+	if sess != nil {
+		sess.History().Append(core.Message{
+			Role: core.RoleUser,
+			Text: fmt.Sprintf("（系统提示）用户撤销了最近 %d 轮文件改动，共 %d 个文件已恢复到改动前的状态。"+
+				"之前对话里提到的那些编辑**已经不存在了**，不要假设文件还是你改过的样子；"+
+				"需要的话请重新 Read 确认当前内容。", n, cnt),
+			Meta: core.Meta{Synthetic: true, Origin: core.Origin{Kind: "undo"}},
+		})
+	}
+	return cnt, nil
 }
 
 // Sessions 列出历史会话（docs/08 §1.5）。
