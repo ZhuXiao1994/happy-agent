@@ -6245,6 +6245,67 @@ func (c *cappedBuffer) Write(p []byte) (int, error) {
 
 按之前的教训，不确定的就不写成结论——**记在这里，当作一个待查项**。
 
+## 里程碑 122 · 查清了那个 27 秒 —— 是里程碑 117 漏掉的第二处
+
+上轮留了个待查项：MCP 崩溃场景下 27 秒没查到底。这轮查清了。
+
+### 定位过程
+
+给 `internal/mcp` 写计时测试：
+
+```
+Connect 耗时 58.2s / 21.1s / 25.4s   （三次，不稳定）
+```
+
+再用临时 println 打点：
+
+```
+[计时] initialize 失败耗时: 91.6ms
+Connect 耗时 18.3s
+```
+
+**`initialize` 只用 91ms，剩下 18 秒全在别处。**
+那个"别处"就是 `Connect` 失败后的 `c.Close()` → `killTree(c.cmd)` → `taskkill /T /F`。
+
+### 🔴 和里程碑 117 是同一个 bug，但我只修了一半
+
+里程碑 117 我已经发现过：
+
+> 对"已经退出的 pid"跑 `taskkill /T /F` 会白等 **5.7–28 秒**。
+
+当时修的是 `internal/tools/bash.go` 的 `killResidualTree`，
+**没意识到 `internal/mcp` 里还有一份独立的 `killTree`**。
+
+而且我第一次尝试修改时改错了文件（改 `client.go`，函数实际在 `proc.go`），
+`Replace` 没匹配上也不报错——`grep` 一下才找到真实位置。
+
+### 修复与效果
+
+```go
+ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+defer cancel()
+_ = exec.CommandContext(ctx, p, "/T", "/F", "/PID", ...).Run()
+```
+
+| | 之前 | 之后 |
+|---|---|---|
+| `Connect`（server 崩溃） | 21–58 秒 | **2.1 秒** |
+| 全量单测 | 65s | **44s** |
+| e2e | 47s | **41s** |
+
+### 这是"修一处不等于修全部"的第三次
+
+| 轮次 | 同一个问题的第二处 |
+|---|---|
+| 92 | 即时落盘只改了 REPL，漏了单次任务路径 |
+| 105/107 | 断言有竞态，实际两条路径都串行 |
+| **117/122** | **taskkill 超时只改了 tools，漏了 mcp** |
+
+模式很清楚：**同一个工具函数在多个包里各有一份实现时，修了一处就以为修好了。**
+
+这次的教训更具体——修完之后应该 `grep` 一下函数名的近亲
+（`killTree` / `killResidualTree` / `taskkill`），看看还有没有第二份。
+
 ## 已知缺口（后续里程碑）
 
 - ~~会话持久化与 `--last`~~（第 4 周已完成）
