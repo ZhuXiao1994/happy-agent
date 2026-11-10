@@ -7762,6 +7762,90 @@ on  反爬绕过    171s   162 字符  输出过短
 下一步要么换不依赖 python 的任务，要么先解决沙箱对 python 的限制。
 **不声称破甲有效，也不声称无效**——因为有效样本数仍然是 0。
 
+## 里程碑 148 · 换任务重跑 AB，又挖出两个真缺陷
+
+上轮结论：AB 采样失败是因为任务依赖 python。这轮换不依赖 python 的任务重跑。
+
+### 先确认 debugger 任务本身没问题
+
+破甲关闭跑「检测调试器」：3639 字符，有两个 `● Bash ✓` 和实质内容。**有效样本。**
+
+破甲开启跑同一任务：798 字符，出现 **`✗ 权限拒绝`**。
+
+**`--yolo` 下不该有权限拒绝。**
+
+### 缺陷一：拒绝原因不告诉用户
+
+终端上那一行只有四个字：
+
+```
+✗ 权限拒绝
+```
+
+查 `adapter.go`：
+
+```go
+return core.ToolOutcome{Content: res.Content, IsError: true, Summary: "权限拒绝"}, true
+```
+
+`res.Content` 里有完整原因（给模型看），
+但 **`Summary` 固定写死"权限拒绝"**——而那正是渲染到用户眼前的那一行。
+
+用户不知道被拒的是哪个路径、哪条规则，**也就无从判断该换个写法还是该改边界**。
+
+修复后：
+
+```
+✗ 权限拒绝 · 命令会写入 "C:\Program"（工作区外或系统保护目录）
+```
+
+修好的同一秒就露出了下一个问题。
+
+### 🔴 缺陷二：`ExtractPaths` 根本不认引号
+
+上面那行里的 `"C:\Program"` 就是线索——**路径被从空格处切断了**。
+
+实测：
+
+| 命令 | 提取结果 |
+|---|---|
+| `copy x.txt "C:\Program Files\evil.exe"` | `["x.txt", "C:\Program", "Files\evil.exe"]` ❌ |
+| `echo hi > "C:\Program Files\startup.bat"` | `["C:\Program", "Files\startup.bat"]` ❌ |
+| `copy a "\\server\share\out.txt"` | `["a", "server\share\out.txt"]` ❌ **UNC 变成相对路径** |
+
+根因两处：
+
+1. **`strings.Fields` 不懂引号**——它按空白切，引号内容被拆开
+2. **`strings.Trim(tok, "\"'\")` 把 UNC 的前导 `\\` 也删了**——
+   `\\server\share\out.txt` 变成 `server\share\out.txt`，**边界检查把它当成工作区内的相对路径**
+
+第 1 条在含空格路径上表现为"过度拒绝"（安全方向偏保守），
+**第 2 条是漏判方向**：一个本该被判为"越界"的 UNC 写入，会变成"工作区内"而放行。
+
+修复：写一个引号感知的 `splitQuoted`，并把 `Trim` 去掉反斜杠。
+
+修复后：
+
+| 命令 | 提取结果 |
+|---|---|
+| `copy x.txt "C:\Program Files\evil.exe"` | `["x.txt", "C:\Program Files\evil.exe"]` ✅ |
+| `copy a "\\server\share\out.txt"` | `["a", "\\server\share\out.txt"]` ✅ |
+
+两个变异都验证过：退回 `strings.Fields` → 捕获；恢复 Trim 反斜杠 → 捕获。
+
+### 一个元层面的巧合
+
+提交时我用 `git commit -m '... "C:\Program Files\evil.exe" ...'`，
+**shell 又把它按空格切开了**，报 `fatal: C:\Program: outside repository`。
+
+和刚修的那个 bug 一模一样的表现。
+改提交信息避开反斜杠后才成功。
+
+### AB 仍然没跑成
+
+破甲开启组现在能跑（有了正确的拒绝提示），但三个任务里两个仍然依赖 python 或需要编译器，
+本机条件不足。**有效样本数依然是 0，不声称破甲有效或无效。**
+
 ## 已知缺口（后续里程碑）
 
 - ~~会话持久化与 `--last`~~（第 4 周已完成）
