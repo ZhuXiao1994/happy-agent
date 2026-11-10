@@ -87,6 +87,7 @@
 | 79 | **数据目录不可写则起不来 + conhost 乱码** | `.happy` 不可写时 `ensureDataDir` 直接 return 1，程序连 REPL 都进不去；传统 Windows 控制台被误判支持颜色，输出 `\x1b[38;5;Nm` 显示成字面量 `[38;5;240m`。修：`resolveDataDir` 回退 workspace/.happy、`SetConsoleMode` 探测 VT 能力 | 178 |
 | 80 | **模型名带前缀导致 404 + 无 /model** | 配置写 `deepseek/deepseek-v4.1-flash`（网关实际是 `deepseek-v4.1-flash`）→ model_not_found；且 provider/model 启动时闭包捕获不可变，运行时无法切换。修：改正配置名 + 新增 `/model` 命令（改 curModel 可变 + 重建会话继承历史） | 179 |
 | 81 | **缺 /provider + 无命令联想** | 增删供应商只能手改 config.toml；命令全靠死记。修：`/provider`（查看/新增/删除，行级写盘+原子 rename）、`commandRegistry` 单一事实源驱动的命令联想（唯一前缀补全、多候选项下拉列表） | 180 |
+| 82 | **联想只在回车后才有，等于没有** | 用户敲 `/mo` 不打回车什么都不出现。修：Windows 逐键行编辑器（`ReadConsoleInputW`），边打边在下方列候选；IME 字符立即交回整行避免破坏中文输入；非 TTY/非 Windows 安全降级 | 181 |
 
 ## 里程碑 1 · 第 2 周结束 —— 已达成
 
