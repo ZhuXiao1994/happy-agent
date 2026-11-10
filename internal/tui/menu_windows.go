@@ -50,7 +50,13 @@ func (r *REPL) selectMenu(title string, options []string, def int) (int, bool) {
 	if sel < 0 || sel >= len(options) {
 		sel = 0
 	}
-	r.drawMenu(title, options, sel)
+	// menuLines 记录上一次画了多少行，重画前先上移把旧内容清掉，
+	// 否则每按一次键就会在下方再叠一份（用户实测的"累加"bug）。
+	menuLines := 0
+	draw := func() {
+		menuLines = r.drawMenu(title, options, sel, menuLines)
+	}
+	draw()
 	for {
 		ke, ok := readConsoleOneKey(hIn)
 		if !ok {
@@ -61,7 +67,7 @@ func (r *REPL) selectMenu(title string, options []string, def int) (int, bool) {
 		}
 		switch ke.vk {
 		case vkReturn:
-			fmt.Fprint(r.out, "\r\x1b[J")
+			r.clearMenu(menuLines)
 			fmt.Fprint(r.out, style.FG(style.User, "> ")+options[sel]+"\r\n")
 			r.out.Flush()
 			return sel, true
@@ -70,27 +76,48 @@ func (r *REPL) selectMenu(title string, options []string, def int) (int, bool) {
 			if sel < 0 {
 				sel = len(options) - 1
 			}
-			r.drawMenu(title, options, sel)
+			draw()
 		case vkDown:
 			sel++
 			if sel >= len(options) {
 				sel = 0
 			}
-			r.drawMenu(title, options, sel)
+			draw()
 		case vkEscape:
-			fmt.Fprint(r.out, "\r\x1b[J")
+			r.clearMenu(menuLines)
 			r.out.Flush()
 			return 0, false
 		}
 	}
 }
 
-// drawMenu 画标题 + 选项列表，高亮 sel。
-func (r *REPL) drawMenu(title string, options []string, sel int) {
+// clearMenu 把光标上移 n 行回到菜单起点并清到屏幕底。
+func (r *REPL) clearMenu(n int) {
 	var b strings.Builder
-	b.WriteString("\r\x1b[J")
+	b.WriteString("\r")
+	for i := 0; i < n; i++ {
+		b.WriteString("\x1b[A\r") // 上移一行、回行首
+	}
+	b.WriteString("\x1b[J") // 清到屏幕底
+	fmt.Fprint(r.out, b.String())
+	r.out.Flush()
+}
+
+// drawMenu 画标题 + 选项列表，高亮 sel；先清掉 prev 行旧内容。
+// 返回本次画出的行数（供下次清除）。
+func (r *REPL) drawMenu(title string, options []string, sel int, prev int) int {
+	var b strings.Builder
+	// 先回到菜单起点并清屏。
+	b.WriteString("\r")
+	for i := 0; i < prev; i++ {
+		b.WriteString("\x1b[A\r")
+	}
+	b.WriteString("\x1b[J")
+
+	lines := 0
 	if title != "" {
 		b.WriteString(style.FG(style.Accent, title) + "\r\n")
+		lines++
 	}
 	for i, o := range options {
 		if i == sel {
@@ -98,8 +125,11 @@ func (r *REPL) drawMenu(title string, options []string, sel int) {
 		} else {
 			b.WriteString(style.FG(style.Muted, "    "+o) + "\r\n")
 		}
+		lines++
 	}
 	b.WriteString(style.FG(style.Muted, "  ↑↓ 选择 · Enter 确认 · Esc 取消") + "\r\n")
+	lines++
 	fmt.Fprint(r.out, b.String())
 	r.out.Flush()
+	return lines
 }
