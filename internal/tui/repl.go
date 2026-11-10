@@ -646,31 +646,54 @@ func (r *REPL) handleProvider(parts []string) {
 			return
 		}
 		fmt.Fprintln(r.out, style.FG(style.Accent, "已配置的 provider:"))
+		// 选项文本（用于 ↑↓ 菜单与数字兜底共用）。
+		opts := make([]string, len(list))
+		curIdx := 0
 		for i, p := range list {
 			mark := "  "
 			if p.Current {
 				mark = "* "
+				curIdx = i
 			}
 			keyState := "无 key"
 			if p.HasKey {
 				keyState = "有 key"
 			}
-			line := fmt.Sprintf("%d) %s%-14s %s · %s · %s",
-				i+1, mark, p.Name, p.Model, p.BaseURL, keyState)
-			if p.Current {
+			opts[i] = fmt.Sprintf("%s%-14s %s · %s · %s",
+				mark, p.Name, p.Model, p.BaseURL, keyState)
+		}
+
+		// 优先走逐键 ↑↓ 菜单（像 /mode 一样上下选）。不可用则退回数字输入。
+		if idx, ok := r.selectMenu("选择要切换的 provider（当前标 *）:", opts, curIdx); ok {
+			target := list[idx].Name
+			if list[idx].Current {
+				fmt.Fprintf(r.out, "%s\n", style.FG(style.Muted,
+					fmt.Sprintf("%q 已经是当前 provider", target)))
+				return
+			}
+			if err := r.Sess.SwitchModel(target); err != nil {
+				fmt.Fprintf(r.out, "%s\n", style.FG(style.Error, "切换失败: "+err.Error()))
+				return
+			}
+			fmt.Fprintf(r.out, "%s\n", style.FG(style.Accent,
+				fmt.Sprintf("已切换到 provider %q", target)))
+			return
+		}
+
+		// 兜底：逐键菜单不可用（整行模式）→ 打印编号 + 数字选择。
+		for i, o := range opts {
+			line := fmt.Sprintf("%d) %s", i+1, o)
+			if list[i].Current {
 				fmt.Fprintln(r.out, style.FG(style.Accent, line))
 			} else {
 				fmt.Fprintln(r.out, line)
 			}
 		}
-		// 提供"按编号选择"：这就是用户要的"可选项能选"。
-		// 纯整行读取也能用（不依赖逐键），在任何终端都能操作。
 		fmt.Fprint(r.out, style.FG(style.Muted,
 			"输入编号切换 provider（回车跳过）: "))
 		r.out.Flush()
 		var ans string
 		if err := r.readAnswer(&ans); err != nil {
-			// EOF（管道/无输入）：安静跳过，只打印列表。
 			r.out.Flush()
 			return
 		}

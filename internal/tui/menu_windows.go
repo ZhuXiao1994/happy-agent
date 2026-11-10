@@ -1,0 +1,105 @@
+//go:build windows
+
+package tui
+
+import (
+	"fmt"
+	"strings"
+
+	"happy-agent/internal/tui/style"
+)
+
+// selectMenu 用 ↑↓ 在选项间移动、Enter 确认、Esc 取消，返回选中下标。
+//
+// 这是"像 /mode 一样上下选"的核心交互（里程碑 183）。
+// 仅在逐键可用时由调用方启用；不可用时调用方退回数字输入。
+//
+// 返回 (idx, ok)：ok=false 表示用户取消（Esc）或读取失败。
+func (r *REPL) selectMenu(title string, options []string, def int) (int, bool) {
+	if len(options) == 0 {
+		return 0, false
+	}
+	hIn, _, _ := procGetStdHandle.Call(stdInputHandle)
+	hOut, _, _ := procGetStdHandle.Call(stdOutputOut)
+	oldIn, okIn := getConsoleModeW(hIn)
+	if !okIn {
+		fmt.Fprintln(r.out, style.FG(style.Warn,
+			"[菜单] 取 stdin console 模式失败（stdin 非控制台句柄），退回数字选择"))
+		r.out.Flush()
+		return 0, false
+	}
+	oldOut, _ := getConsoleModeW(hOut)
+	newIn := oldIn &^ (enableLineInput | enableEchoInput | enableProcessedInput)
+	if !setConsoleModeW(hIn, newIn) {
+		fmt.Fprintln(r.out, style.FG(style.Warn,
+			"[菜单] SetConsoleMode 关闭行缓冲失败，退回数字选择"))
+		r.out.Flush()
+		return 0, false
+	}
+	defer func() {
+		setConsoleModeW(hIn, oldIn)
+		if oldOut != 0 {
+			setConsoleModeW(hOut, oldOut)
+		}
+	}()
+	if oldOut&enableVirtualTermKey == 0 {
+		setConsoleModeW(hOut, oldOut|enableVirtualTermKey)
+	}
+
+	sel := def
+	if sel < 0 || sel >= len(options) {
+		sel = 0
+	}
+	r.drawMenu(title, options, sel)
+	for {
+		ke, ok := readConsoleOneKey(hIn)
+		if !ok {
+			return 0, false
+		}
+		if !ke.down {
+			continue
+		}
+		switch ke.vk {
+		case vkReturn:
+			fmt.Fprint(r.out, "\r\x1b[J")
+			fmt.Fprint(r.out, style.FG(style.User, "> ")+options[sel]+"\r\n")
+			r.out.Flush()
+			return sel, true
+		case vkUp:
+			sel--
+			if sel < 0 {
+				sel = len(options) - 1
+			}
+			r.drawMenu(title, options, sel)
+		case vkDown:
+			sel++
+			if sel >= len(options) {
+				sel = 0
+			}
+			r.drawMenu(title, options, sel)
+		case vkEscape:
+			fmt.Fprint(r.out, "\r\x1b[J")
+			r.out.Flush()
+			return 0, false
+		}
+	}
+}
+
+// drawMenu 画标题 + 选项列表，高亮 sel。
+func (r *REPL) drawMenu(title string, options []string, sel int) {
+	var b strings.Builder
+	b.WriteString("\r\x1b[J")
+	if title != "" {
+		b.WriteString(style.FG(style.Accent, title) + "\r\n")
+	}
+	for i, o := range options {
+		if i == sel {
+			b.WriteString(style.FG(style.Accent, "  ▶ "+o) + "\r\n")
+		} else {
+			b.WriteString(style.FG(style.Muted, "    "+o) + "\r\n")
+		}
+	}
+	b.WriteString(style.FG(style.Muted, "  ↑↓ 选择 · Enter 确认 · Esc 取消") + "\r\n")
+	fmt.Fprint(r.out, b.String())
+	r.out.Flush()
+}
