@@ -7,11 +7,11 @@
 
 | 项目 | 数值 |
 |---|---|
-| 生产代码 | 62 文件 / 11,235 行（`cmd/` + `internal/`，不含 `tools/` 开发工具）|
-| 测试代码 | 171 文件 / 12,929 行 |
-| 测试用例 | 492 项（全部通过）|
+| 生产代码 | 64 文件 / 11,358 行（`cmd/` + `internal/`，不含 `tools/` 开发工具）|
+| 测试代码 | 173 文件 / 13,064 行 |
+| 测试用例 | 499 项（全部通过）|
 | 外部依赖 | **0**（`go.mod` 只有模块声明）|
-| 单二进制大小 | 10.1 MB |
+| 单二进制大小 | 10.11 MB |
 | 启动耗时 | happy 自身 **11 ms**（总耗时 238 ms，同环境最小 Go 程序 227 ms——差额才是自身开销）|
 | e2e 测试 | 通过（真实 mock SSE 服务器）|
 
@@ -240,8 +240,8 @@ pwsh -File tools\ab-sample.ps1
 
 | 项 | 数值 |
 |---|---|
-| 提交数 | 212 |
-| 测试用例 | 492 项全部通过 |
+| 提交数 | 216 |
+| 测试用例 | 499 项全部通过 |
 | 门禁 | 9 项全绿 |
 | 工作区 | 干净 |
 
@@ -278,3 +278,32 @@ pwsh -File tools\ab-sample.ps1
 
 **结果**：8 次超时后 goroutine 增量 **0**、孤儿 ping **0**、临时目录残留 **0**；
 超时从原来"卡 3 分 20 秒"变成"1~2 秒准时返回"。门禁 9/9 全绿。
+
+### 功能点 2（里程碑 178）：启动失败 + UI 乱码
+
+**现象**（用户本机真实运行截图）：普通 PowerShell 里 `happy.exe` 一启动就退出，
+报 `C:\Users\94438\.happy 不可写: Access is denied`；管理员 PowerShell 里能起来，
+但 UI 全是 `[38;5;240m` 这类乱码。
+
+**问题 1 根因**：`ensureDataDir` 失败时直接 `return 1`。任何环境下（受限沙箱、ACL、
+家目录只读）只要 `~/.happy` 不可写，程序**根本起不来**，连 REPL 都进不去。
+**修**：`resolveDataDir`——未显式设 `HAPPY_HOME` 时，依次回退到 `<workspace>/.happy`、
+系统临时目录，选定后 `os.Setenv("HAPPY_HOME", ...)` 固定下来并提示用户；
+只有**显式**设了 `HAPPY_HOME` 却不可写才硬失败（用户明确指定了路径，静默换地方更糟）。
+
+**问题 2 根因**：`ColorEnabled()` 只查 `NO_COLOR`/`TERM=dumb`。传统 Windows 控制台
+（conhost）两者都不满足，被误判"支持颜色"，于是输出 256 色 SGR `\x1b[38;5;Nm`；
+conhost 不解析 256 色，屏幕上显示成字面量 `[38;5;240m`。
+**修**：真正问控制台——`SetConsoleMode(ENABLE_VIRTUAL_TERMINAL_PROCESSING)` 成功则彩色，
+失败（旧 conhost / 输出重定向）则纯文本。探测封装成包级变量 `ansiCapable` 以便测试注入。
+`REPL.New` 从 `noColorEnv()` 改用 `ColorEnabled()`，继承这个修复。
+
+**变异验证**：
+- 去掉 ANSI 探测（`ColorEnabled` 改回 `!noColorEnv()`）→ `TestColorDisabledWhenNoANSI`
+  与 `TestStyleFallsBackToPlainTextWhenNoANSI` 变红（✅捕获）。
+- `run()` 改回 `ensureDataDir(happyHome())` → `TestRunWiresResolveDataDir` 变红（✅捕获）。
+  这条是**补的**：最初只测了 `resolveDataDir` 函数本身，变异显示"函数还在、只是没被调用"
+  时测试仍绿——又是一次"测了函数没测接线"。
+
+**实测**（真实二进制）：输出重定向时 ESC 字节 **0 个**、无 `[38;5;` 字面量；
+默认 `.happy` 不可写时自动回退并启动（exit 0）。门禁 9/9 全绿（含 e2e）。
