@@ -1,6 +1,7 @@
 package session
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
@@ -69,7 +70,15 @@ func (s *Store) CleanSessions(r SessionRetention) (int, int64, error) {
 	}
 
 	if removed > 0 {
-		_ = writeJSONAtomic(s.indexPath(), keptIndex)
+		// 索引写不回去必须上报（里程碑 169）。
+		//
+		// 原来写 `_ = writeJSONAtomic(...)`——文件已经删了，索引却还是旧的，
+		// 返回值仍然说"清理成功"。
+		// 后果：下次启动 /sessions 会列出已经不存在的会话，用户点进去报错。
+		if err := writeJSONAtomic(s.indexPath(), keptIndex); err != nil {
+			return removed, freed, fmt.Errorf("清理了 %d 个会话，但索引写回失败（%w）——"+
+				"/sessions 可能仍列出它们", removed, err)
+		}
 	}
 	return removed, freed, nil
 }
