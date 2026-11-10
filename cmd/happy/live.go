@@ -154,7 +154,7 @@ func (l *liveSession) Run(ctx context.Context, text string) core.TurnResult {
 	if l.bashChanges != nil && len(*l.bashChanges) > 0 {
 		lines := *l.bashChanges
 		*l.bashChanges = nil // 只报告一次
-		res.Final += "\n\n（Bash 直接改了这些文件，/undo 无法回滚：）"
+		res.Final += "\n\n" + core.BashChangeHeader
 		for _, it := range lines {
 			res.Final += "\n  · " + it
 		}

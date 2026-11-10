@@ -175,3 +175,14 @@ func usageEvent(turn int, in, out int) Event {
 func textDoneEvent(turn int, text string) Event {
 	return Event{Kind: EvTextDone, Turn: turn, Text: &TextDelta{Delta: text}}
 }
+
+// BashChangeHeader 是"Bash 改动无法回滚"提示的标题。
+//
+// 放在 core 是因为它被两处拼接、两处识别：
+//   - cmd/happy 的单次任务路径（拼进 res.Final）
+//   - cmd/happy 的 liveSession.Run（同上）
+//   - internal/tui 的 REPL（要从 res.Final 里找出这段单独打印）
+//
+// 里程碑 167：REPL 原来丢弃 Run 的返回值，这段提示在交互模式下根本看不到。
+// 用同一个常量，就不会出现"改了措辞但识别不到"的错位。
+const BashChangeHeader = "（下面这些是 Bash 命令改的——它不经过快照，/undo 回滚不了：）"

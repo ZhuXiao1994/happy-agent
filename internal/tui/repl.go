@@ -258,11 +258,11 @@ func (r *REPL) Loop(ctx context.Context) error {
 			fmt.Fprintf(r.out, "%s\n", style.FG(style.Goal, "已设定判据: "+text))
 			r.out.Flush()
 			// 判据通常就是任务本身，直接执行——否则用户要把同一句话打两遍。
-			r.Sess.Run(ctx, text)
+			r.showRunNotice(r.Sess.Run(ctx, text))
 			r.reportSnapshotError()
 			continue
 		}
-		r.Sess.Run(ctx, text)
+		r.showRunNotice(r.Sess.Run(ctx, text))
 		r.reportSnapshotError()
 	}
 }
@@ -625,4 +625,23 @@ func expandPrefix(arg string, choices []string) string {
 		return hit
 	}
 	return arg
+}
+
+// showRunNotice 打印 Run 返回值里"需要用户知道"的部分。
+//
+// 里程碑 167：REPL 原来写成 `r.Sess.Run(ctx, text)`——**丢弃了返回值**。
+// 而 Bash 改动的告知正是拼在 res.Final 里的，
+// 于是那条提示只在单次任务模式出现，REPL 模式下完全看不到。
+//
+// 这也是"多路径只改一条"的又一例：我上一轮已经因为
+// "单次任务不经过 liveSession"踩过一次，这次是反方向。
+func (r *REPL) showRunNotice(res core.TurnResult) {
+	idx := strings.Index(res.Final, core.BashChangeHeader)
+	if idx < 0 {
+		return
+	}
+	// 只补打追加的那段（正文已经由 sink 流式渲染过了）
+	fmt.Fprint(r.out, style.FG(style.Warn, res.Final[idx:]))
+	fmt.Fprintln(r.out)
+	r.out.Flush()
 }

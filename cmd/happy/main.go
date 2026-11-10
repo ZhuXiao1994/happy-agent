@@ -663,7 +663,7 @@ func run(args []string) int {
 		// 这又是"多路径只改一条"——第一次我把它加在 liveSession.Run，
 		// 端到端一测发现单次模式没有提示。
 		if len(bashChanges) > 0 {
-			fmt.Fprintf(w, "\n（Bash 直接改了这些文件，无法回滚：）\n")
+			fmt.Fprintf(w, "\n%s\n", core.BashChangeHeader)
 			for _, it := range bashChanges {
 				fmt.Fprintf(w, "  · %s\n", it)
 			}

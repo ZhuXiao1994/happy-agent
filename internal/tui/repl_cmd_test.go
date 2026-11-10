@@ -25,11 +25,13 @@ type fakeSession struct {
 	undoCount int
 	undoErr   error
 	resumeErr error
+	// runFinal 是 Run 返回的 Final（用来测"提示是否被打印"）。
+	runFinal string
 }
 
 func (f *fakeSession) Run(ctx context.Context, text string) core.TurnResult {
 	f.commands = append(f.commands, "RUN:"+text)
-	return core.TurnResult{Reason: "completed"}
+	return core.TurnResult{Reason: "completed", Final: f.runFinal}
 }
 func (f *fakeSession) SetMode(m string) { f.commands = append(f.commands, "SetMode:"+m); f.mode = m }
 func (f *fakeSession) Mode() string     { return f.mode }
@@ -260,4 +262,43 @@ func TestREPLResumeBranches(t *testing.T) {
 			t.Errorf("应提示已恢复，实际:\n%s", stripANSI(out.String()))
 		}
 	})
+}
+
+// Run 的返回值里如果有"Bash 改动提示"，REPL 必须打出来。
+//
+// 里程碑 167：REPL 原来写 `r.Sess.Run(ctx, text)`——丢弃返回值。
+// 而提示正是拼在 res.Final 里的，于是**交互模式下完全看不到**。
+//
+// 这是"多路径只改一条"的第 6 次（43/92/117/122/133/135/167）。
+func TestREPLShowsBashChangeNotice(t *testing.T) {
+	fs := &fakeSession{mode: "default", boundary: "workspace"}
+	fs.runFinal = "改好了。\n\n" + core.BashChangeHeader + "\n  · 删除 a.txt\n  · 新建 b.txt"
+
+	r, out := newTestREPL(fs, "做点事\n/quit\n")
+	r.Loop(context.Background())
+
+	got := stripANSI(out.String())
+	if !strings.Contains(got, "Bash 命令改的") {
+		t.Errorf("应显示 Bash 改动提示，实际输出:\n%s", got)
+	}
+	if !strings.Contains(got, "删除 a.txt") {
+		t.Errorf("应列出具体改动，实际输出:\n%s", got)
+	}
+	// 正文不应被重复打印（它已经由 sink 流式渲染过）
+	if strings.Count(got, "改好了。") > 1 {
+		t.Errorf("正文被重复打印了:\n%s", got)
+	}
+}
+
+// 没有提示时不该凭空多打东西。
+func TestREPLNoNoticeWhenAbsent(t *testing.T) {
+	fs := &fakeSession{mode: "default", boundary: "workspace"}
+	fs.runFinal = "改好了。"
+
+	r, out := newTestREPL(fs, "做点事\n/quit\n")
+	r.Loop(context.Background())
+
+	if strings.Contains(stripANSI(out.String()), "Bash 命令改的") {
+		t.Error("没有改动时不该显示提示")
+	}
 }
