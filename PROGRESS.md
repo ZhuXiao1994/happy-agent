@@ -6961,6 +6961,73 @@ EvTurnFinished / EvGoalProgress / EvPojiaInjected / EvError
 连续两轮（132 中英混杂、133 压缩静默）都是这样发现的——
 **不是靠读代码，是靠想"用户此刻会看到什么、会怎么想"**。
 
+## 里程碑 134 · 把"渲染分支完整性"做成测试
+
+上轮发现 `EvCompacted` 在两条渲染路径上都没有分支。
+这轮的问题：**还有别的事件也没被渲染吗？**
+
+### 先做清单对照
+
+11 种事件 × 2 条渲染路径：
+
+| 事件 | renderEvent | REPL sink |
+|---|---|---|
+| EvTextDelta / EvToolStart / EvToolEnd | ✓ | ✓ |
+| EvTurnFinished / EvError / EvPojiaInjected | ✓ | ✓ |
+| EvCompacted / EvGoalProgress | ✓ | ✓ |
+| EvTextDone | ✓ | — |
+| EvTurnStarted | — | — |
+| EvUsage | — | — |
+
+三个"未处理"逐个判断：
+
+- **`EvTurnStarted`**：只带 turn 编号，状态栏已经显示——不需要渲染
+- **`EvTextDone`**：单次任务用它换行；REPL 用 `streaming` 标志管理换行——两边各用各的机制
+- **`EvUsage`**：token 用量。**查下来全项目没有任何消费者**——emit 了但没人读
+
+最后这条不是缺陷（可能预留给成本统计），但值得记下来。
+
+### 做成测试：用**行为**而不是 grep
+
+第一版想法是 grep 代码里有没有 `case core.EvXxx:`。放弃了——**分支存在但输出为空同样算没渲染**。
+
+改成喂事件看输出：
+
+```go
+renderEvent(w, core.Event{Kind: core.EvCompacted, ...})
+// 断言输出里有 "上下文已压缩"
+```
+
+两条路径各一份：
+- `cmd/happy/rendercov_test.go`：8 种用户可见事件
+- `internal/tui/sinkcov_test.go`：7 种
+
+### 三个变异验证这些测试有效
+
+| 变异 | 结果 |
+|---|---|
+| `renderEvent` 去掉 goal 进度输出 | ✅ 捕获 |
+| REPL sink 把「破甲注入」改成别的字 | ✅ 捕获 |
+| REPL sink 把「错误」改成「ERR」 | ✅ 捕获 |
+
+### 过程中踩的两个小坑
+
+**1. 变异片段匹配不上**
+
+我按"读代码时的印象"写片段，实际文件里是
+`fmt.Fprintf(r.out, "  %s 破甲注入: %s\n", ...)` 而不是 `"\n  ↻ 破甲注入: %s\n"`。
+**工具正确地报了"片段不存在"**，没有假装成"未捕获"——这正是它该有的行为。
+
+**2. 断言被 ANSI 颜色码卡住**
+
+`TestREPLSinkCompactedStartsNewLine` 断言输出含 `"正在分析\n"`，实际是
+`"\x1b[38;5;252m正在分析\x1b[0m\n..."`——中间夹着复位序列，匹配不上。
+
+加了 `stripANSI()` 先剥转义再判断。
+
+**这个坑很值得记**：凡是测终端输出，断言前都应该剥 ANSI，
+否则测试会因为颜色码莫名其妙地失败或通过。
+
 ## 已知缺口（后续里程碑）
 
 - ~~会话持久化与 `--last`~~（第 4 周已完成）

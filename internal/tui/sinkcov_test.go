@@ -53,7 +53,9 @@ func TestREPLSinkCompactedStartsNewLine(t *testing.T) {
 	sink(core.Event{Kind: core.EvCompacted, Text: &core.TextDelta{Delta: "摘要"}})
 	r.out.Flush()
 
-	got := out.String()
+	// 输出含 ANSI 颜色码，"正在分析\n" 里夹着复位序列，
+	// 所以先剥掉转义再判断。
+	got := stripANSI(out.String())
 	if !strings.Contains(got, "正在分析\n") {
 		t.Errorf("压缩提示应在新的一行，实际 %q", got)
 	}
@@ -62,3 +64,22 @@ func TestREPLSinkCompactedStartsNewLine(t *testing.T) {
 type sinkErr string
 
 func (e sinkErr) Error() string { return string(e) }
+func stripANSI(s string) string {
+	var b strings.Builder
+	inEsc := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if inEsc {
+			if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') {
+				inEsc = false
+			}
+			continue
+		}
+		if c == 0x1b {
+			inEsc = true
+			continue
+		}
+		b.WriteByte(c)
+	}
+	return b.String()
+}
