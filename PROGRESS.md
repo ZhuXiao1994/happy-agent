@@ -6725,6 +6725,60 @@ if !hasResult { t.Error("会话记录里没有 tool_result") }
 第 3、4 条尤其重要：**如果没有这两条检查，我可能把"编译失败"误当成"测试捕获了"**——
 里程碑 116 就差点犯这个错。
 
+## 里程碑 130 · 批量变异扫描 —— 找到 tui 的整片空白
+
+上轮做了 `tools/mutation.ps1`。这轮写 `tools/mutate-sweep.ps1` 批量跑，
+每个包挑一个关键函数，得到整体覆盖图。
+
+### 扫描结果
+
+| 包 | 变异 | 结果 |
+|---|---|---|
+| perm | 去掉系统目录保护 | ✅ 捕获 |
+| policy | MCP 工具不再需要确认 | ✅ 捕获 |
+| repomap | 不跳过 node_modules/.git | ✅ 捕获 |
+| tools | `wasTruncated` 永远 false | ✅ 捕获（5 个测试）|
+| **tui** | **非法模式名不再被拒绝** | **❌ 未捕获** |
+| config / core | 改名类变异 | ⚠️ 跳过（会让调用方编译失败）|
+| pojia / session | 片段没匹配上 | ⚠️ 无效 |
+
+### 🔴 tui 包：REPL 命令层零覆盖
+
+`internal/tui` 有 5 个测试文件（approver/render/color/sink），
+**但没有任何一个测 REPL 的命令解析**。
+
+所以把 `/mode` 的非法名校验改成 `else if false`，所有测试照样通过。
+而里程碑 89 修的正是这处——**修了、加了校验，但没有测试守住它**。
+
+补了 4 个测试（用假 Session 实现接口，直接喂 stdin）：
+
+```
+TestREPLRejectsInvalidMode     /mode badmode → 不调用 SetMode，提示"未知模式"
+TestREPLAcceptsValidModes      4 个合法模式都生效
+TestREPLRejectsInvalidBoundary /perm bogus → 不改边界，给用法提示
+TestREPLUnknownCommand         /nosuchcommand → 提示未知命令
+```
+
+再变异：**✅ 捕获**。
+
+### 一次"未捕获"其实是我挑错了变异
+
+第一轮扫描说 tools 的 `cappedBuffer` 未捕获，我一度以为找到了缺口。
+
+查下来：把 `if remain <= 0` 改成 `if false`，
+逻辑会落到下面的 `if len(p) > remain` 分支——此时 `remain == 0`，
+`p[:0]` 是空切片，`Write` 不报错、`truncated` 照样置位。**结果完全一样**。
+
+**这个变异等价于原代码，测不到是正常的。**
+
+换成"`wasTruncated` 永远返回 false"（真正改变行为）：**5 个测试全部失败**。
+
+教训：**变异必须真的改变行为**。等价变异测不到不是测试的错。
+
+### 各方其实都有保护，除了 tui
+
+这轮把"未捕获"逐个查清后，**只有 tui 是真缺口**，其余都是我的变异选得不好。
+
 ## 已知缺口（后续里程碑）
 
 - ~~会话持久化与 `--last`~~（第 4 周已完成）
