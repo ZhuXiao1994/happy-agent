@@ -7918,6 +7918,72 @@ func (r *stubRunner) Exec(...) (ToolOutcome, bool) {
 
 `loop.go` 492 行（新代码放进 `toolnames.go`，守住了 500 行上限）。
 
+## 里程碑 150 · 测试替身和真实实现差多远
+
+上轮发现 `stubRunner` 恒返回 `ok=true`，让 `!ok` 分支 90 轮没被测过。
+**这类问题不是"测试写错了"，而是"替身的行为和真实实现不一样"。**
+
+这轮把 6 个替身挨个和真实实现对一遍。
+
+### 先确认真实语义
+
+```go
+// runnerAdapter.Exec（真实）
+t, ok := a.r.Get(name)
+if !ok { return core.ToolOutcome{}, false }   // ← 未知工具返回 false
+
+// stubRunner.Exec（旧替身）
+out, ok := r.outcomes[name]
+if !ok { return ToolOutcome{Content: "no", ...}, true }   // ← 恒 true
+```
+
+不一致。已在上轮补 `rejectingRunner`。
+
+### 扫出同一类问题的第二处：`fakeSession`
+
+```go
+func (f *fakeSession) Undo(n int) (int, error)  { return 0, nil }
+func (f *fakeSession) Resume(prefix string) error { return nil }
+```
+
+两个都**固定返回 nil error**。而 REPL 里这两条命令各有三段分支：
+
+| 命令 | 分支 |
+|---|---|
+| `/undo` | 没有可回滚 / 回滚失败 / 回滚成功 |
+| `/resume` | 缺参数 / 恢复失败 / 恢复成功 |
+
+替身永远走"成功"那条，**另外四条分支从没被执行过**。
+
+而这几条恰恰是**错误提示**——用户最需要看清楚的部分。
+
+### 修复：让替身可配置
+
+加了三个字段：`undoCount` / `undoErr` / `resumeErr`，
+然后补 6 个子测试覆盖全部分支。
+
+其中一个细节值得记：`/undo` 把"没有可回滚的改动"**特判为正常状态**而不是错误
+（否则用户会以为出问题了）。这条特判现在有测试守着。
+
+### 变异验证
+
+| 变异 | 结果 |
+|---|---|
+| 把"没有可回滚"误报成失败 | ✅ 捕获 |
+| `/resume` 不显示错误 | ✅ 捕获 |
+
+### 这一轮的收获
+
+前面几轮查的是"代码有没有 bug"，这轮查的是**"测试能不能看见 bug"**。
+
+两个层面的问题：
+
+1. 测试没覆盖某条分支（里程碑 145 的量法能发现）
+2. **替身让某条分支永远走不到**（这轮才系统查）
+
+第 2 种更隐蔽：覆盖率工具会显示"这行执行过了"，
+因为替身确实调用到了那一行，只是**永远走同一条分支**。
+
 ## 已知缺口（后续里程碑）
 
 - ~~会话持久化与 `--last`~~（第 4 周已完成）
