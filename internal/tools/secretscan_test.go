@@ -62,6 +62,14 @@ func TestScanCredentials_RealSourceNoFalsePositive(t *testing.T) {
 			if e.IsDir() || !strings.HasSuffix(e.Name(), ".go") {
 				continue
 			}
+			// 排除测试文件（里程碑 174）。
+			//
+			// 测试里**必然**出现假密钥当样本——像 `sk-abcdefghijklmnop12345`。
+			// 它们长得和真 key 一样，任何基于形态的扫描器都会报警。
+			// 真正该检查的是产品代码，不是测试夹具。
+			if strings.HasSuffix(e.Name(), "_test.go") {
+				continue
+			}
 			b, err := os.ReadFile(filepath.Join(d, e.Name()))
 			if err != nil {
 				continue

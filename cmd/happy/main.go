@@ -68,7 +68,10 @@ func writeCrashLog(r any) string {
 	fmt.Fprintf(&b, "平台: %s/%s\n", runtime.GOOS, runtime.GOARCH)
 	fmt.Fprintf(&b, "Go:   %s\n", runtime.Version())
 	fmt.Fprintf(&b, "工作目录: %s\n\n", mustGetwd())
-	fmt.Fprintf(&b, "panic: %v\n\n", r)
+	// 里程碑 174：panic 值可能是带 api key 的 error
+	// （比如 provider 的 401），而日志末尾鼓励用户"附上这个文件"。
+	// 必须脱敏，否则用户照做就把 key 发出去了。
+	fmt.Fprintf(&b, "panic: %v\n\n", core.RedactSecrets(fmt.Sprint(r)))
 	b.Write(buf[:n])
 
 	if err := os.WriteFile(name, []byte(b.String()), 0o644); err != nil {
