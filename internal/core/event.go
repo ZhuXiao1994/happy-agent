@@ -107,3 +107,71 @@ func newTurnResult(reason string, turns, inTokens, outTokens int) TurnResult {
 		OutputTokens: outTokens,
 	}
 }
+
+// 事件构造器（里程碑 138）。
+//
+// 背景：`Event` 有 6 个指针字段，每个 Kind 只该填其中一个。
+// 全项目 22 处构造，全靠手填——填错字段的话，
+// 渲染层会发现"这个事件什么数据都没有"，但不会有任何报错。
+//
+// 已有 `textEvent` 是唯一的构造器。这里把其余高频 Kind 也收进来，
+// 至少让"该带什么数据"写在函数名里。
+
+// toolStartEvent 报告一次工具调用开始。
+func toolStartEvent(turn int, callID, name, args string) Event {
+	return Event{Kind: EvToolStart, Turn: turn, ToolStart: &ToolStartInfo{
+		CallID: callID, Name: name, Args: args,
+	}}
+}
+
+// toolEndEvent 报告一次工具调用结束。
+func toolEndEvent(turn int, callID, name, summary, content string, isErr bool) Event {
+	return Event{Kind: EvToolEnd, Turn: turn, ToolEnd: &ToolEndInfo{
+		CallID: callID, Name: name, Summary: summary,
+		Content: content, IsError: isErr,
+	}}
+}
+
+// turnFinishedEvent 报告一轮结束。
+//
+// 注意：这里**不带 Turn 字段**——历史上所有 EvTurnFinished 都不带，
+// 渲染层也只用 Finished，不读 Turn。保持一致，避免有的带有的不带。
+func turnFinishedEvent(r *TurnResult) Event {
+	return Event{Kind: EvTurnFinished, Finished: r}
+}
+
+// compactedEvent 报告上下文被压缩。
+func compactedEvent(turn int, summary string) Event {
+	return Event{Kind: EvCompacted, Turn: turn, Text: &TextDelta{Delta: summary}}
+}
+
+// pojiaInjectedEvent 报告破甲注入。
+func pojiaInjectedEvent(turn int, text string) Event {
+	return Event{Kind: EvPojiaInjected, Turn: turn, Text: &TextDelta{Delta: text}}
+}
+
+// goalProgressEvent 报告 goal 每轮进度。
+func goalProgressEvent(turn int, text string) Event {
+	return Event{Kind: EvGoalProgress, Turn: turn, Text: &TextDelta{Delta: text}}
+}
+
+// turnStartedEvent 报告一轮开始。携带的是**即将开始**的轮次号。
+func turnStartedEvent(nextTurn int) Event {
+	return Event{Kind: EvTurnStarted, Turn: nextTurn}
+}
+
+// errorEvent 报告一个错误。
+func errorEvent(turn int, err error) Event {
+	return Event{Kind: EvError, Turn: turn, Err: err}
+}
+
+// usageEvent 报告一次模型调用的 token 用量。
+func usageEvent(turn int, in, out int) Event {
+	return Event{Kind: EvUsage, Turn: turn, Usage: &UsageInfo{InputTokens: in, OutputTokens: out}}
+}
+
+// textDoneEvent 报告一段流式文本结束。
+// text 是整段的完整内容（渲染层可据此做收尾处理）。
+func textDoneEvent(turn int, text string) Event {
+	return Event{Kind: EvTextDone, Turn: turn, Text: &TextDelta{Delta: text}}
+}

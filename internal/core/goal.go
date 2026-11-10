@@ -171,9 +171,8 @@ func (s *Session) RunGoal(ctx context.Context, userText string, gcfg GoalConfig)
 		// M13：每轮报告进度（docs/14 §4.3）。
 		// 原实现只在最终给「达成/未达成」，中途完全静默——
 		// 长跑时用户不知道进展，只能干等。
-		s.emit(Event{Kind: EvGoalProgress, Turn: s.turn, Text: &TextDelta{
-			Delta: fmt.Sprintf("🎯 goal 进度 [turn %d/%d] %s", outer, maxOuter, goalStatusLabel(status, evidence)),
-		}})
+		s.emit(goalProgressEvent(s.turn, fmt.Sprintf("🎯 goal 进度 [turn %d/%d] %s",
+			outer, maxOuter, goalStatusLabel(status, evidence))))
 
 		switch status {
 		case "met":

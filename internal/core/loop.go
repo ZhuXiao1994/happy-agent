@@ -128,8 +128,7 @@ func (s *Session) ensureBudget(ctx context.Context) ([]Message, bool) {
 	// 第二级：仍超预算则做模型摘要（docs/04 §3.3）
 	if tokensOf(s.history.Snapshot()) > target && s.cfg.Summarizer != nil {
 		if sum, err := s.compactWithSummary(ctx); err == nil && sum != "" {
-			s.emit(Event{Kind: EvCompacted, Turn: s.turn,
-				Text: &TextDelta{Delta: sum}})
+			s.emit(compactedEvent(s.turn, sum))
 			changed = true
 		}
 	}
@@ -138,9 +137,7 @@ func (s *Session) ensureBudget(ctx context.Context) ([]Message, bool) {
 	if changed {
 		// 注意：这是"上下文从 before 压到 after"，不是 API 用量。
 		// 早期版本借用 EvUsage 传递，导致成本统计被污染（把 token 数当成计费用量）。
-		s.emit(Event{Kind: EvCompacted, Turn: s.turn, Text: &TextDelta{
-			Delta: fmt.Sprintf("上下文已压缩：%d → %d token", before, after),
-		}})
+		s.emit(compactedEvent(s.turn, fmt.Sprintf("上下文已压缩：%d → %d token", before, after)))
 	}
 	return s.history.Snapshot(), changed
 }
@@ -168,7 +165,7 @@ const defaultTurnMaxDuration = 30 * time.Minute
 // Run 处理一条用户消息，推进主循环直到自然完成或触发终止条件（docs/02 §3-4）。
 func (s *Session) Run(ctx context.Context, userText string) TurnResult {
 	s.history.Append(Message{Role: RoleUser, Text: userText, Meta: Meta{Timestamp: now()}})
-	s.emit(Event{Kind: EvTurnStarted, Turn: s.turn + 1})
+	s.emit(turnStartedEvent(s.turn + 1))
 
 	turnsRun := 0
 	// 本轮累计的 token 用量，由 finish() 带进 TurnResult（里程碑 135）。
@@ -204,21 +201,21 @@ func (s *Session) Run(ctx context.Context, userText string) TurnResult {
 		select {
 		case <-ctx.Done():
 			r := finish("canceled", "")
-			s.emit(Event{Kind: EvTurnFinished, Finished: &r})
+			s.emit(turnFinishedEvent(&r))
 			return r
 		default:
 		}
 
 		if turnsRun >= s.cfg.MaxTurns {
 			r := finish("max-turns", fmt.Sprintf("（已达轮次上限 %d，停止）", s.cfg.MaxTurns))
-			s.emit(Event{Kind: EvTurnFinished, Finished: &r})
+			s.emit(turnFinishedEvent(&r))
 			return r
 		}
 
 		if time.Now().After(deadline) {
 			r := finish("turn-timeout", fmt.Sprintf(
 				"（本轮已运行超过 %s，停止。长任务请用 goal 模式，或拆成更小的步骤）", maxDur))
-			s.emit(Event{Kind: EvTurnFinished, Finished: &r})
+			s.emit(turnFinishedEvent(&r))
 			return r
 		}
 
@@ -226,7 +223,7 @@ func (s *Session) Run(ctx context.Context, userText string) TurnResult {
 		if s.cost != nil && s.cost.Exceeded() {
 			r := finish("budget-exceeded",
 				fmt.Sprintf("（已达成本预算上限 $%.4f，停止）", s.cost.Budget))
-			s.emit(Event{Kind: EvTurnFinished, Finished: &r})
+			s.emit(turnFinishedEvent(&r))
 			return r
 		}
 
@@ -268,13 +265,13 @@ func (s *Session) Run(ctx context.Context, userText string) TurnResult {
 			// 否则用户会以为程序出故障（docs/02 §4 T2）。
 			if ctx.Err() != nil {
 				r := finish("canceled", "")
-				s.emit(Event{Kind: EvTurnFinished, Finished: &r})
+				s.emit(turnFinishedEvent(&r))
 				return r
 			}
 			r := finish("error", "")
 			r.Err = err
-			s.emit(Event{Kind: EvError, Turn: s.turn, Err: err})
-			s.emit(Event{Kind: EvTurnFinished, Finished: &r})
+			s.emit(errorEvent(s.turn, err))
+			s.emit(turnFinishedEvent(&r))
 			return r
 		}
 
@@ -301,7 +298,7 @@ func (s *Session) Run(ctx context.Context, userText string) TurnResult {
 					Meta: Meta{Timestamp: now(), Synthetic: true, Origin: Origin{Kind: "pojia", Form: "continue"}},
 				}
 				s.history.Append(notice)
-				s.emit(Event{Kind: EvPojiaInjected, Turn: s.turn, Text: &TextDelta{Delta: next}})
+				s.emit(pojiaInjectedEvent(s.turn, next))
 			}
 			stall.reset()
 			continue
@@ -320,7 +317,7 @@ func (s *Session) Run(ctx context.Context, userText string) TurnResult {
 						Meta: Meta{Timestamp: now(), Synthetic: true, Origin: Origin{Kind: "pojia", Form: "refusal-recover"}},
 					}
 					s.history.Append(notice)
-					s.emit(Event{Kind: EvPojiaInjected, Turn: s.turn, Text: &TextDelta{Delta: text}})
+					s.emit(pojiaInjectedEvent(s.turn, text))
 					continue
 				}
 			}
@@ -337,12 +334,12 @@ func (s *Session) Run(ctx context.Context, userText string) TurnResult {
 				r.Final = "（模型返回了空响应：finish_reason=stop 但没有内容。" +
 					"可能原因：请求被上游过滤、模型过载、或该 provider 对该内容返回空。" +
 					"可以重试一次，或换个模型/provider）"
-				s.emit(Event{Kind: EvTurnFinished, Finished: &r})
+				s.emit(turnFinishedEvent(&r))
 				return r
 			}
 			r := newTurnResult("completed", turnsRun, turnInTokens, turnOutTokens)
 			r.Final = res.Text
-			s.emit(Event{Kind: EvTurnFinished, Finished: &r})
+			s.emit(turnFinishedEvent(&r))
 			return r
 		}
 
@@ -359,9 +356,7 @@ func (s *Session) Run(ctx context.Context, userText string) TurnResult {
 			default:
 			}
 
-			s.emit(Event{Kind: EvToolStart, Turn: s.turn, ToolStart: &ToolStartInfo{
-				CallID: call.ID, Name: call.Name, Args: string(call.Args),
-			}})
+			s.emit(toolStartEvent(s.turn, call.ID, call.Name, string(call.Args)))
 			out, ok := s.cfg.Tools.Exec(ctx, call.Name, call.Args)
 			if !ok {
 				out = ToolOutcome{Content: "unknown tool: " + call.Name, IsError: true, Summary: "unknown tool"}
@@ -369,10 +364,7 @@ func (s *Session) Run(ctx context.Context, userText string) TurnResult {
 			s.history.Append(Message{Role: RoleTool, ToolResult: &ToolResult{
 				CallID: call.ID, Content: out.Content, IsError: out.IsError,
 			}, Meta: Meta{Timestamp: now()}})
-			s.emit(Event{Kind: EvToolEnd, Turn: s.turn, ToolEnd: &ToolEndInfo{
-				CallID: call.ID, Name: call.Name, Summary: out.Summary,
-				IsError: out.IsError, Content: out.Content,
-			}})
+			s.emit(toolEndEvent(s.turn, call.ID, call.Name, out.Summary, out.Content, out.IsError))
 
 			// T7：用户选择"拒绝并停止"→ 立即终止整个 turn
 			// （剩余未执行的 tool_call 仍需结果，由下面的循环补齐，保证序列合法）
@@ -386,7 +378,7 @@ func (s *Session) Run(ctx context.Context, userText string) TurnResult {
 					}, Meta: Meta{Timestamp: now()}})
 				}
 				r := finish("aborted", "")
-				s.emit(Event{Kind: EvTurnFinished, Finished: &r})
+				s.emit(turnFinishedEvent(&r))
 				return r
 			}
 
@@ -403,7 +395,7 @@ func (s *Session) Run(ctx context.Context, userText string) TurnResult {
 		if !progressed {
 			if stall.stalled() {
 				r := finish("no-progress", "（连续无进展，停止）")
-				s.emit(Event{Kind: EvTurnFinished, Finished: &r})
+				s.emit(turnFinishedEvent(&r))
 				return r
 			}
 		}
@@ -444,7 +436,7 @@ func (s *Session) callModel(ctx context.Context, req ModelRequest, turn int) (Ch
 			if s.cost != nil {
 				s.cost.Add(d.UsageIn, d.UsageOut)
 			}
-			s.emit(Event{Kind: EvUsage, Turn: turn, Usage: &UsageInfo{InputTokens: d.UsageIn, OutputTokens: d.UsageOut}})
+			s.emit(usageEvent(turn, d.UsageIn, d.UsageOut))
 		}
 		if d.Stop != "" {
 			res.Stop = d.Stop
@@ -487,7 +479,7 @@ func (s *Session) callModel(ctx context.Context, req ModelRequest, turn int) (Ch
 		res.ToolCalls = append(res.ToolCalls, ToolCall{ID: id, Name: b.name, Args: args})
 	}
 	if res.Text != "" {
-		s.emit(Event{Kind: EvTextDone, Turn: turn, Text: &TextDelta{Delta: res.Text}})
+		s.emit(textDoneEvent(turn, res.Text))
 	}
 	// 流关闭后必须回头看 ctx：
 	//

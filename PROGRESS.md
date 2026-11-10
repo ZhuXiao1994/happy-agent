@@ -7203,6 +7203,72 @@ AST 检查是**事后报警**：代码写错了，跑测试才知道。
 
 **记下这个取舍，不做。**
 
+## 里程碑 138 · 同一个根因，换个类型再来一遍：Event 的 22 个构造点
+
+上轮把 `TurnResult` 从 4 个构造点收成 1 个。这轮问：
+**还有哪个类型是同样的毛病？**
+
+### 用脚本扫全项目的复合字面量
+
+写了个一次性 AST 扫描器，统计每种类型被构造了多少次：
+
+```
+Result            52 处
+Event             22 处
+Meta / Message     9 处
+TextDelta          7 处
+CommandDecision    5 处
+```
+
+`Event` 有 22 处，且结构最危险——**6 个指针字段，每个 Kind 只该填其中一个**。
+填错字段的话，渲染层会发现"这个事件什么数据都没有"，但**不会有任何报错**。
+
+### 改造：11 个构造器
+
+`textEvent` 原本就是唯一的构造器。这轮把其余 Kind 也补齐：
+
+```go
+toolStartEvent(turn, callID, name, args)
+toolEndEvent(turn, callID, name, summary, content, isErr)
+turnFinishedEvent(r *TurnResult)
+compactedEvent(turn, summary)
+pojiaInjectedEvent(turn, text)
+goalProgressEvent(turn, text)
+turnStartedEvent(nextTurn)
+errorEvent(turn, err)
+usageEvent(turn, in, out)
+textDoneEvent(turn, text)
+```
+
+22 处调用点全部改成走构造器。改完扫描：**`event.go` 之外没有任何 `Event{Kind:`**。
+
+### AST 检查守住
+
+```go
+if id.Name == "Event" && filepath.Base(path) != "event.go" {
+    t.Errorf("直接构造了 Event——请用构造器")
+}
+```
+
+实测：11 个构造点，全在 `event.go` 内。
+
+### 顺带确认了一件事
+
+改造过程中发现 `EvTurnFinished` 的 11 处构造**全都不带 `Turn` 字段**——
+一度怀疑是不一致，查了调用方（`renderEvent` / REPL sink / `liveSession`）
+发现**没有任何地方读 `event.Turn` 用在 `EvTurnFinished` 上**，
+所以这是"一致的未使用"，不是 bug。
+
+构造器的注释里把这一点写清楚了，避免以后有人"顺手补上"造成两边不一样。
+
+### 一个观察
+
+`Result` 有 52 处构造点，但它是个**工具返回值**（`Result{Content, IsError, Summary}`）：
+字段少（3 个）、语义直白、每次构造都在同一类上下文里。
+**构造点多不等于有问题**——判断标准是"字段是否多到容易填错"和"填错了会不会静默失败"。
+
+`Event` 两个条件都满足，所以值得改；`Result` 不值得。
+
 ## 已知缺口（后续里程碑）
 
 - ~~会话持久化与 `--last`~~（第 4 周已完成）
