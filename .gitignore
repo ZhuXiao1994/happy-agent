@@ -65,3 +65,7 @@ duptest-*/
 # 基准与实验的输出
 /ab-samples/
 /ab*-result.json
+# AB 实验产物（里程碑 157）——可随时重新生成，不进仓库
+/ab1-focus.json
+/ab1-result.json
+/ab*-*.json
