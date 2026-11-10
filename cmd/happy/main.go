@@ -335,6 +335,11 @@ func run(args []string) int {
 	provider := openai.New(cfg.Provider.BaseURL, cfg.Provider.APIKey, cfg.Provider.Model)
 	model := llm.AsModel(provider, cfg.Provider.Model)
 
+	// 模型切换状态（里程碑 179，/model 命令）。
+	// curModel/curProvName 可变：makeSess 每次读它们，切换后重建即生效。
+	curModel := model
+	curProvName := firstNonEmpty(cfg.Provider.Name, cfg.DefaultProvider, "(顶层)")
+
 	registry := tools.NewRegistry()
 	registry.Add(&tools.Read{Root: root})
 	registry.Add(&tools.Glob{Root: root})
@@ -718,13 +723,13 @@ func run(args []string) int {
 	var makeSess func(mode string, sink func(core.Event), carry []core.Message) *core.Session
 	makeSess = func(mode string, sink func(core.Event), carry []core.Message) *core.Session {
 		s := core.NewSession(core.LoopConfig{
-			Model:         model,
+			Model:         curModel,
 			Tools:         runner,
 			System:        system,
 			MaxTurns:      cfg.MaxTurns,
 			MaxTokens:     cfg.MaxOutput,
 			ContextBudget: budget,
-			Summarizer:    &core.Summarizer{Model: model},
+			Summarizer:    &core.Summarizer{Model: curModel},
 			Cost:          costTracker,
 			Guard:         pojiaGuard,
 			SessionID:     sid,
@@ -773,6 +778,68 @@ func run(args []string) int {
 			carry = live.sess.History().Snapshot()
 		}
 		return makeSess(mode, sink, carry)
+	}
+
+	// /model：展示与切换 provider（里程碑 179）。
+	live.modelStatus = func() tui.ModelStatusInfo {
+		names := make([]string, 0, len(cfg.Providers))
+		for n := range cfg.Providers {
+			names = append(names, n)
+		}
+		sort.Strings(names)
+		return tui.ModelStatusInfo{
+			Current:    curProvName,
+			Model:      cfg.Provider.Model,
+			BaseURL:    cfg.Provider.BaseURL,
+			Choices:    names,
+			Switchable: len(names) > 0,
+		}
+	}
+	live.switchModel = func(name string) error {
+		if name == curProvName {
+			return fmt.Errorf("已经是 %s", name)
+		}
+		pc, ok := cfg.Providers[name]
+		if !ok {
+			return fmt.Errorf("没有名为 %q 的 provider（可用: %s）",
+				name, strings.Join(providerNames(cfg), ", "))
+		}
+		// 解析该 provider 的 key：优先环境变量，回退直接填写值。
+		key := pc.APIKey
+		if pc.APIKeyEnv != "" {
+			if v := os.Getenv(pc.APIKeyEnv); v != "" {
+				key = v
+			}
+		}
+		if key == "" {
+			return fmt.Errorf("provider %q 缺少 API key（检查 %s 环境变量或配置里的 api_key）",
+				name, firstNonEmpty(pc.APIKeyEnv, "api_key"))
+		}
+		baseURL := firstNonEmpty(pc.BaseURL, cfg.Provider.BaseURL)
+		modelName := firstNonEmpty(pc.Model, cfg.Provider.Model)
+		if baseURL == "" || modelName == "" {
+			return fmt.Errorf("provider %q 的 base_url 或 model 为空", name)
+		}
+		// 重新装配 model 与会话（继承当前历史）。
+		np := openai.New(baseURL, key, modelName)
+		curModel = llm.AsModel(np, modelName)
+		curProvName = name
+		cfg.Provider.BaseURL = baseURL
+		cfg.Provider.Model = modelName
+		cfg.Provider.APIKey = key
+
+		var carry []core.Message
+		live.mu.Lock()
+		if live.sess != nil {
+			carry = live.sess.History().Snapshot()
+		}
+		mode := live.mode
+		live.mu.Unlock()
+		ns := makeSess(mode, sink, carry)
+		live.mu.Lock()
+		live.sess = ns
+		live.mu.Unlock()
+		return nil
 	}
 	// goal 模式：判据变化时重建 session 的 system prompt（docs/14 §4.2）
 	live.onGoalSet = func(obj string) {
@@ -1220,6 +1287,19 @@ func describeProvider(cfg *config.Config) string {
 		name = "默认"
 	}
 	return fmt.Sprintf("%s · %s · %s", name, cfg.Provider.Model, cfg.Provider.BaseURL)
+}
+
+// providerNames 返回所有已配置 provider 名（有序），供 /model 提示与报错。
+func providerNames(cfg *config.Config) []string {
+	names := make([]string, 0, len(cfg.Providers))
+	for n := range cfg.Providers {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	if len(names) == 0 {
+		return []string{"(无已配置 provider)"}
+	}
+	return names
 }
 
 // resolveDataDir 确保一个可用的数据目录，必要时回退。

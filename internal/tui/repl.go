@@ -44,6 +44,19 @@ type Session interface {
 	SetGoalObjective(obj string)
 	// PojiaStats 返回破甲注入计数（docs/00 验收项：破甲生效且可度量）
 	PojiaStats() PojiaStatsInfo
+	// ModelStatus 返回当前 provider / 模型，以及可切换的 provider 列表。
+	ModelStatus() ModelStatusInfo
+	// SwitchModel 切换到指定名字的已配置 provider，返回错误（名字未知 / 无 key 等）。
+	SwitchModel(providerName string) error
+}
+
+// ModelStatusInfo 是 /model 命令的展示数据。
+type ModelStatusInfo struct {
+	Current    string   // 当前 provider 名
+	Model      string   // 当前模型
+	BaseURL    string   // 当前网关地址
+	Choices    []string // 可切换的 provider 名（含当前）
+	Switchable bool     // false 表示无法切换（单 provider 场景/未接线）
 }
 
 // PendingChange 是一条待回滚的改动（/diff 展示用）。
@@ -302,6 +315,9 @@ func (r *REPL) handleCommand(cmd string) bool {
 		choices = modeChoices
 	case "/perm":
 		choices = permChoices
+	case "/model":
+		// provider 名前缀展开（/model ds → /model deepseek），数据来自会话。
+		choices = r.Sess.ModelStatus().Choices
 	}
 	if len(choices) > 0 {
 		arg = expandPrefix(arg, choices)
@@ -468,6 +484,33 @@ func (r *REPL) handleCommand(cmd string) bool {
 		}
 		r.out.Flush()
 
+	case "/model":
+		st := r.Sess.ModelStatus()
+		if arg == "" {
+			// 无参：显示当前 + 可选项。
+			fmt.Fprintf(r.out, "当前 provider: %s\n", style.FG(style.Accent, st.Current))
+			fmt.Fprintf(r.out, "模型: %s\n", style.FG(style.Accent, st.Model))
+			if st.BaseURL != "" {
+				fmt.Fprintf(r.out, "网关: %s\n", style.FG(style.Muted, st.BaseURL))
+			}
+			if st.Switchable && len(st.Choices) > 0 {
+				fmt.Fprintf(r.out, "可切换: %s\n", style.FG(style.Muted, strings.Join(st.Choices, " | ")))
+				fmt.Fprintln(r.out, style.FG(style.Muted, "用法: /model <名字> 切换到该 provider"))
+			} else {
+				fmt.Fprintln(r.out, style.FG(style.Muted, "（只配置了一个 provider，无其它可切换）"))
+			}
+		} else {
+			// 切换。arg 已在前面按 provider 名做前缀展开（见 expandPrefix）。
+			if err := r.Sess.SwitchModel(arg); err != nil {
+				fmt.Fprintf(r.out, "%s\n", style.FG(style.Error, "切换失败: "+err.Error()))
+			} else {
+				ns := r.Sess.ModelStatus()
+				fmt.Fprintf(r.out, "%s\n", style.FG(style.Accent,
+					fmt.Sprintf("已切换到 provider %s（模型 %s）", ns.Current, ns.Model)))
+			}
+		}
+		r.out.Flush()
+
 	case "/perm":
 		switch arg {
 		case "":
@@ -529,6 +572,7 @@ func (r *REPL) handleCommand(cmd string) bool {
 func helpText() string {
 	return `可用命令:
   /mode [plan|default|yolo|goal]   切换运行模式（默认 default）
+  /model [名字]                    查看 / 切换 provider（模型）
   /perm [global|workspace]         切换文件边界
   /pojia [on|off|stats]            切换破甲 / 查看注入计数
   /diff                            列出本会话未回滚的文件改动

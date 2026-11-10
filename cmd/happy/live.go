@@ -51,6 +51,11 @@ type liveSession struct {
 	goalMaxMinutes int
 	onGoalSet      func(obj string)
 	onGoalDone     func(met bool)
+
+	// 模型切换（里程碑 179）：/model 命令用。
+	// modelStatus 返回当前状态供展示；switchModel 真正切换并返回错误。
+	modelStatus func() tui.ModelStatusInfo
+	switchModel func(name string) error
 }
 
 // Run 执行一轮。goal 模式走判据循环（docs/14 §4.2）。
@@ -426,6 +431,28 @@ func (l *liveSession) PojiaStats() tui.PojiaStatsInfo {
 		ContinueTotal:   st.ContinueTotal,
 		ContinuePerTurn: st.ContinuePerTurn,
 	}
+}
+
+// ModelStatus 返回当前 provider/模型与可切换列表（/model 用）。
+func (l *liveSession) ModelStatus() tui.ModelStatusInfo {
+	l.mu.Lock()
+	fn := l.modelStatus
+	l.mu.Unlock()
+	if fn == nil {
+		return tui.ModelStatusInfo{Switchable: false}
+	}
+	return fn()
+}
+
+// SwitchModel 切换到指定 provider 并重建底层会话（/model 用）。
+func (l *liveSession) SwitchModel(name string) error {
+	l.mu.Lock()
+	fn := l.switchModel
+	l.mu.Unlock()
+	if fn == nil {
+		return fmt.Errorf("此会话不支持切换 provider")
+	}
+	return fn(name)
 }
 
 // PendingChanges 返回本会话尚未回滚的改动（/diff 用）。

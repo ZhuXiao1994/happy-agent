@@ -27,6 +27,11 @@ type fakeSession struct {
 	resumeErr error
 	// runFinal 是 Run 返回的 Final（用来测"提示是否被打印"）。
 	runFinal string
+	// 模型状态（/model 测试用）。
+	modelProv    string
+	modelName    string
+	modelChoices []string
+	switchErr    error
 }
 
 func (f *fakeSession) Run(ctx context.Context, text string) core.TurnResult {
@@ -52,6 +57,23 @@ func (f *fakeSession) Sessions() []SessionInfo         { return f.sessions }
 func (f *fakeSession) Resume(prefix string) error      { return f.resumeErr }
 func (f *fakeSession) SetGoalObjective(obj string)     { f.commands = append(f.commands, "SetGoal:"+obj) }
 func (f *fakeSession) PojiaStats() PojiaStatsInfo      { return PojiaStatsInfo{} }
+
+func (f *fakeSession) ModelStatus() ModelStatusInfo {
+	return ModelStatusInfo{
+		Current:    f.modelProv,
+		Model:      f.modelName,
+		Choices:    f.modelChoices,
+		Switchable: len(f.modelChoices) > 0,
+	}
+}
+func (f *fakeSession) SwitchModel(name string) error {
+	f.commands = append(f.commands, "SwitchModel:"+name)
+	if f.switchErr != nil {
+		return f.switchErr
+	}
+	f.modelProv = name
+	return nil
+}
 
 func newTestREPL(s Session, input string) (*REPL, *bytes.Buffer) {
 	var out bytes.Buffer
@@ -334,5 +356,81 @@ func TestREPLUndoTotalFailure(t *testing.T) {
 
 	if !strings.Contains(stripANSI(out.String()), "回滚失败") {
 		t.Errorf("0 个回滚时应报失败，实际:\n%s", stripANSI(out.String()))
+	}
+}
+
+// /model 无参：显示当前 provider/模型与可切换列表。
+func TestREPLModelShowsStatus(t *testing.T) {
+	fs := &fakeSession{mode: "default", boundary: "workspace",
+		modelProv: "opendesign", modelName: "deepseek-v4.1-flash",
+		modelChoices: []string{"deepseek", "opendesign"}}
+	r, out := newTestREPL(fs, "/model\n/quit\n")
+	r.Loop(context.Background())
+
+	got := stripANSI(out.String())
+	if !strings.Contains(got, "opendesign") {
+		t.Errorf("应显示当前 provider，实际:\n%s", got)
+	}
+	if !strings.Contains(got, "deepseek-v4.1-flash") {
+		t.Errorf("应显示当前模型，实际:\n%s", got)
+	}
+	if !strings.Contains(got, "deepseek") || !strings.Contains(got, "可切换") {
+		t.Errorf("应列出可切换的 provider，实际:\n%s", got)
+	}
+}
+
+// /model <名字>：切换成功应调用 SwitchModel 并提示。
+func TestREPLModelSwitches(t *testing.T) {
+	fs := &fakeSession{mode: "default", boundary: "workspace",
+		modelProv: "opendesign", modelName: "deepseek-v4.1-flash",
+		modelChoices: []string{"deepseek", "opendesign"}}
+	r, out := newTestREPL(fs, "/model deepseek\n/quit\n")
+	r.Loop(context.Background())
+
+	switched := false
+	for _, c := range fs.commands {
+		if c == "SwitchModel:deepseek" {
+			switched = true
+		}
+	}
+	if !switched {
+		t.Fatalf("应调用 SwitchModel:deepseek，实际命令: %v", fs.commands)
+	}
+	if !strings.Contains(stripANSI(out.String()), "已切换") {
+		t.Errorf("应提示切换成功，实际:\n%s", stripANSI(out.String()))
+	}
+}
+
+// /model 前缀展开：/model dee 应命中唯一前缀 deepseek。
+func TestREPLModelPrefixExpand(t *testing.T) {
+	fs := &fakeSession{mode: "default", boundary: "workspace",
+		modelProv: "opendesign", modelName: "m",
+		modelChoices: []string{"deepseek", "opendesign"}}
+	r, _ := newTestREPL(fs, "/model dee\n/quit\n")
+	r.Loop(context.Background())
+
+	for _, c := range fs.commands {
+		if c == "SwitchModel:deepseek" {
+			return // 前缀被正确展开
+		}
+	}
+	t.Fatalf("前缀 dee 应展开为 deepseek，实际命令: %v", fs.commands)
+}
+
+// /model 切换失败应报错，不误报成功。
+func TestREPLModelSwitchError(t *testing.T) {
+	fs := &fakeSession{mode: "default", boundary: "workspace",
+		modelProv: "opendesign", modelName: "m",
+		modelChoices: []string{"deepseek", "opendesign"},
+		switchErr:    errors.New("缺少 API key")}
+	r, out := newTestREPL(fs, "/model deepseek\n/quit\n")
+	r.Loop(context.Background())
+
+	got := stripANSI(out.String())
+	if !strings.Contains(got, "切换失败") {
+		t.Errorf("切换失败应报错，实际:\n%s", got)
+	}
+	if strings.Contains(got, "已切换") {
+		t.Errorf("失败时不应报'已切换'，实际:\n%s", got)
 	}
 }
