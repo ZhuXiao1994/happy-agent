@@ -211,8 +211,17 @@ func (c *Client) Stream(ctx context.Context, req llm.Request) (<-chan llm.Delta,
 		// （实测 DeepSeek 的 401 会写 "Your api key: sk-xxx is invalid"）。
 		// 用户截图求助或把日志贴到 issue 时，key 就泄露了。
 		// 转述前先脱敏——这是我们能做的保护。
+		body := strings.TrimSpace(string(msg))
+		hint := httpStatusHint(resp.StatusCode)
+		// 里程碑 176：400 是个筐，实际原因差别很大。
+		// 实测遇到 "You have insufficient credits"，而我们的通用提示
+		// 在说"检查模型名或上下文窗口"——完全不相关，用户会被带偏。
+		// 响应体里有真实原因，据此给针对性建议。
+		if specific := bodyHint(body); specific != "" {
+			hint = specific
+		}
 		return nil, fmt.Errorf("provider HTTP %d: %s\n%s",
-			resp.StatusCode, core.RedactSecrets(strings.TrimSpace(string(msg))), httpStatusHint(resp.StatusCode))
+			resp.StatusCode, core.RedactSecrets(body), hint)
 	}
 
 	ch := make(chan llm.Delta)
@@ -560,7 +569,8 @@ func httpStatusHint(status int) string {
 	switch status {
 	case http.StatusBadRequest:
 		return "排查：请求被拒。如果是 unsupported_model，说明该模型不在这个端点上；" +
-			"如果是 context_length，把上下文调小或换个窗口更大的模型"
+			"如果是 context_length，把上下文调小或换个窗口更大的模型；" +
+			"如果提到 credits/balance/quota，是账户额度用完了，需要充值"
 	case http.StatusUnauthorized:
 		return "排查：鉴权失败。检查 api_key 是否正确、是否过期，以及它是否属于这个 base_url 的供应商"
 	case http.StatusForbidden:
@@ -576,4 +586,39 @@ func httpStatusHint(status int) string {
 		return "排查：供应商服务端错误。通常几分钟内自愈；持续出现请检查该供应商的状态页"
 	}
 	return ""
+}
+
+// bodyHint 从响应体里识别出具体原因，给出针对性的排查建议。
+//
+// 为什么要单独做（里程碑 176）：400 覆盖的原因太多，
+// 按状态码给提示必然有一半是错的。
+//
+// 只匹配**明确的**关键词，识别不出就返回空串，回退到按状态码的通用提示。
+func bodyHint(body string) string {
+	l := strings.ToLower(body)
+	switch {
+	case containsAny(l, "insufficient credit", "insufficient_quota", "quota exceeded",
+		"balance", "billing", "payment required", "out of credits"):
+		return "排查：账户额度不足。到供应商控制台充值或换一个有额度的 key"
+	case containsAny(l, "unsupported_model", "model_not_found", "does not exist", "no such model"):
+		return "排查：模型不存在或不可用。检查 model 拼写，以及该供应商是否提供这个模型"
+	case containsAny(l, "context_length", "maximum context", "too many tokens", "context window"):
+		return "排查：超出上下文窗口。压缩上下文（/compact）或换窗口更大的模型"
+	case containsAny(l, "invalid api key", "incorrect api key", "authentication"):
+		return "排查：鉴权失败。检查 api_key 是否正确、是否过期"
+	case containsAny(l, "rate limit", "too many requests"):
+		return "排查：触发限流。稍后重试或降低频率"
+	case containsAny(l, "invalid_request_error", "invalid parameter", "malformed"):
+		return "排查：请求参数不合法。可能是该 provider 不支持某个字段，或 tool 定义格式不符"
+	}
+	return ""
+}
+
+func containsAny(s string, subs ...string) bool {
+	for _, sub := range subs {
+		if strings.Contains(s, sub) {
+			return true
+		}
+	}
+	return false
 }
