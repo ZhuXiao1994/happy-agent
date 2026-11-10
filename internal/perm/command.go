@@ -165,6 +165,17 @@ func ExtractPaths(cmd string) []string {
 			if t == "" || strings.HasPrefix(t, "-") {
 				continue
 			}
+			// 里程碑 161：先排除"含斜杠但不是路径"的 token，否则会误拒正常命令。
+			//
+			// 实测被误判成路径的：
+			//   cmd /c dir                 → "/c"        （命令行开关）
+			//   ... -notmatch "a\\|b\\"    → 正则模式    （不是文件路径）
+			//   https://example.com/x      → URL         （不是本地路径）
+			//
+			// 这些被判为"工作区外"后整条命令被拒，而用户完全不明白为什么。
+			if looksLikeSwitchOrPattern(t) {
+				continue
+			}
 			isPath := strings.ContainsAny(t, `/\`) ||
 				strings.HasPrefix(t, "..") ||
 				strings.HasPrefix(t, "~") ||
@@ -236,4 +247,60 @@ func splitQuoted(s string) []string {
 		out = append(out, cur.String())
 	}
 	return out
+}
+
+// looksLikeSwitchOrPattern 判断一个 token 是否明显不是文件路径。
+//
+// 只排除**有把握**的情况（宁可漏排，不可错排）：
+//   - 以 / 或 - 开头的单段开关（/c、/Q、--root）
+//   - URL（含 "://"）
+//   - 正则/通配模式（多个反斜杠且没有盘符或 . 开头）
+func looksLikeSwitchOrPattern(t string) bool {
+	// URL
+	if strings.Contains(t, "://") {
+		return true
+	}
+	// 带值的开关（/out:C:\x、-o:C:\x）：斜杠前是开关名，之后是路径。
+	// 这类 token **必须**继续往下当路径检查，不能排除。
+	if i := strings.Index(t, ":"); i > 0 && i <= 6 && !isDriveLetter(t) {
+		return false
+	}
+	// 单段开关：/c、/Q —— 以 / 开头、长度 >= 2 且 <= 3、且**没有值**。
+	//
+	// 长度 >= 2 是关键：`/` 本身是**根目录**，也是最危险的删除目标，
+	// 绝不能被当成开关排除。（里程碑 161 回归过：把它排除后
+	// `rm -r -f /` 从 deny 退化成 ask。）
+	//
+	// 带值的开关（/out:"C:\x"）也不算——它后面跟的是路径，必须检查。
+	if len(t) >= 2 && len(t) <= 3 && t[0] == '/' &&
+		!strings.Contains(t[1:], "/") && !strings.Contains(t, ":") {
+		return true
+	}
+	// 正则/转义模式：反斜杠数量 >= 2 且不像路径。
+	// 典型：-notmatch "\node_modules\|\.git\" 里的那段模式，
+	// 引号已被 splitQuoted 剥掉，剩下 `\\node_modules\\|\\.git\\`。
+	//
+	// 真正的 Windows 路径满足以下之一，不会命中这里：
+	//   - 有盘符（C:\...）
+	//   - 以 \ 开头（\server、\\server）
+	//   - 以 . 开头（.\x、..\x）
+	if strings.Count(t, `\`) >= 2 {
+		hasDrive := len(t) >= 2 && t[1] == ':'
+		// 正则的最强信号：含 "|" 分隔符。真实路径几乎不会含 |。
+		if !hasDrive && strings.Contains(t, "|") {
+			return true
+		}
+		// 真正的 UNC 形如 \\server\share\x —— 段与段之间是单个反斜杠。
+		// 正则的 `\\node_modules\\|\\.git\\` 则是**双反斜杠夹着段名**。
+		// 判据：出现连续的 `\\` 后紧跟普通字符（不是 . 或 \）。
+		if !hasDrive && !strings.HasPrefix(t, `\`) && !strings.HasPrefix(t, ".") {
+			return true
+		}
+	}
+	return false
+}
+
+// isDriveLetter 判断是否是盘符形式（C:\ 或 C:/）。
+func isDriveLetter(t string) bool {
+	return len(t) >= 3 && t[1] == ':' && (t[2] == '\\' || t[2] == '/')
 }

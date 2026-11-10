@@ -34,7 +34,15 @@ func RenderWelcome(w WelcomeInfo) string {
 			style.FG(style.Assistant, value)))
 	}
 	row("工作区", w.Workspace)
-	row("分支", w.Branch+"  "+w.Changes)
+	// 里程碑 161：非 git 目录下 Branch 和 Changes 都是空的，
+	// `"" + "  " + ""` 得到两个空格——row() 只判断整个 value 是否为空，
+	// 于是终端上出现一行只有"分支"两个字、后面空空的。
+	// 这种情况应该显式说明"不是 git 仓库"，而不是留白。
+	if w.Branch == "" && w.Changes == "" {
+		row("分支", "（不是 git 仓库）")
+	} else {
+		row("分支", strings.TrimSpace(w.Branch+"  "+w.Changes))
+	}
 	row("模型", w.Model)
 	row("上次", w.LastInfo)
 
