@@ -1,0 +1,30 @@
+# 行尾策略（里程碑 129）
+#
+# 背景：core.autocrlf=true 时，git checkout 会把工作区文件写成 CRLF，
+# 而 gofmt 要求 LF。于是每次做完变异验证（需要 git checkout 还原），
+# 都会有一批文件被 gofmt -l 报"未格式化"——
+# `gofmt -d` 看起来像整个文件被替换，很容易误判成代码坏了。
+# 这个副作用在里程碑 122/127/128 连续出现了三遍。
+#
+# 显式声明之后，checkout 始终写 LF，gofmt 就稳定了。
+
+* text=auto eol=lf
+
+# Go 源码与测试
+*.go text eol=lf
+
+# 脚本：PowerShell 在 Windows 上能正确处理 LF，统一成 LF 以免反复变动
+*.ps1 text eol=lf
+
+# 文档与配置
+*.md text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.toml text eol=lf
+*.json text eol=lf
+
+# 二进制产物不参与行尾转换
+*.exe binary
+*.png binary
+*.jpg binary
+*.zip binary
