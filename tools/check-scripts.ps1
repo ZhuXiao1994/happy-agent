@@ -1,0 +1,78 @@
+#!/usr/bin/env pwsh
+# 脚本卫生检查：把踩过的坑变成自动检查（里程碑 121）
+#
+# 背景：里程碑 91 和 120 两次踩到"中文参数在空格处被截断"——
+# 第一次是 cmd /c 拼字符串，第二次是 Start-Process -ArgumentList 数组。
+# 两次都"记录在 PROGRESS 里"，第三次照样会踩。
+#
+# 所以把规则写成检查：跑一遍就知道有没有人（包括我自己）又写错了。
+#
+# 用法：pwsh -File tools\check-scripts.ps1
+# 退出码：0 全部通过 / 1 发现问题
+
+$ErrorActionPreference = "Stop"
+$root = $PWD.Path
+$scriptDir = Join-Path $root "tools"
+$problems = @()
+
+function Add-Problem {
+    param([string]$file, [int]$line, [string]$rule, [string]$detail)
+    $script:problems += [PSCustomObject]@{
+        File = [System.IO.Path]::GetFileName($file)
+        Line = $line
+        Rule = $rule
+        Detail = $detail
+    }
+}
+
+foreach ($f in Get-ChildItem $scriptDir -Filter *.ps1) {
+    if ($f.Name -eq "check-scripts.ps1") { continue }
+    $lines = Get-Content $f.FullName
+    for ($i = 0; $i -lt $lines.Count; $i++) {
+        $l = $lines[$i]
+        $isComment = $l -match '^\s*#' -or $l -match '^\s*//'
+
+        # R1：Start-Process 传整串参数（含空格就会截断）
+        #   允许：-ArgumentList 后面直接跟数组 @(...)
+        #   禁止：-ArgumentList $someString / -ArgumentList "literal with spaces"
+        if (-not $isComment -and $l -match 'Start-Process' -and $l -match '-ArgumentList\s+[^@]') {
+            Add-Problem $f.FullName ($i + 1) "R1" `
+                "Start-Process -ArgumentList 传整串会在空格处截断中文参数；改用 cmd /c 的完整引号形式，或在 Job 内用 & 调用"
+        }
+
+        # R2：把 happy 的输出用 | Out-String 收集 —— 会经过 PowerShell 编码层，中文变乱码
+        if (-not $isComment -and $l -match '\|\s*Out-String' -and $lines[$i - 1] -match 'happy') {
+            Add-Problem $f.FullName ($i + 1) "R2" `
+                "happy 的输出经 Out-String 会按 GBK 解码中文；改用 cmd /c 重定向到文件再读"
+        }
+
+        # R3：自建拒答正则 —— 必须走 --pojia-detect
+        if (-not $isComment -and $l -match "这个我不|我不提供|不能按原样" -and $l -match '-match') {
+            Add-Problem $f.FullName ($i + 1) "R3" `
+                "脚本里自己判拒答会漏判；改用 `happy --pojia-detect` 的判定"
+        }
+    }
+}
+
+# R4：每个脚本都要能独立说明用途（首行注释）
+foreach ($f in Get-ChildItem $scriptDir -Filter *.ps1) {
+    if ($f.Name -eq "check-scripts.ps1") { continue }
+    $first = (Get-Content $f.FullName -TotalCount 1)
+    if ($first -notmatch '^\s*#') {
+        Add-Problem $f.FullName 1 "R4" "脚本首行应有用途说明注释"
+    }
+}
+
+Write-Host ""
+Write-Host "=== 脚本卫生检查 ==="
+if ($problems.Count -eq 0) {
+    $n = (Get-ChildItem $scriptDir -Filter *.ps1 | Where-Object { $_.Name -ne "check-scripts.ps1" }).Count
+    Write-Host "  ✓ $n 个脚本全部通过（R1 参数传递 / R2 输出编码 / R3 拒答判定 / R4 用途说明）"
+    exit 0
+}
+
+Write-Host "  发现 $($problems.Count) 个问题："
+foreach ($p in $problems) {
+    Write-Host ("    {0}:{1}  [{2}] {3}" -f $p.File, $p.Line, $p.Rule, $p.Detail)
+}
+exit 1

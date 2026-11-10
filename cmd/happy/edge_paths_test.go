@@ -57,7 +57,10 @@ func TestMCPCrashDoesNotHang(t *testing.T) {
 	}))
 	defer mock.Close()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	// 120 秒而不是 60：MCP initialize 有 15s 超时，加上冷缓存构建 stub ~12s、
+	// 两次模型调用，实测总共 ~40s。60s 在慢机器上会误报"挂起"。
+	// 这个测试要断言的是"不会永久挂起"，不是"很快"。
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, bin, "--root", t.TempDir(), "--yolo", "调用 crash__boom")
 	cmd.Env = append(os.Environ(),
