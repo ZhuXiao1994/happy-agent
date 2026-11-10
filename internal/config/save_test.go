@@ -90,6 +90,24 @@ model = "m"
 	}
 }
 
+// setDefault 不能误伤形似的键（如 default_provider_x = ...）。
+func TestUpsertProviderSetDefaultNoFalseMatch(t *testing.T) {
+	p := writeTemp(t, `default_provider_x = "keep-me"
+[providers.a]
+model = "m"
+`)
+	if err := UpsertProvider(p, ProviderConfig{Name: "b", Model: "m2", BaseURL: "https://b"}, true); err != nil {
+		t.Fatal(err)
+	}
+	got := read(t, p)
+	if !strings.Contains(got, `default_provider_x = "keep-me"`) {
+		t.Errorf("相似键 default_provider_x 必须保持原值，实际:\n%s", got)
+	}
+	if !strings.Contains(got, `default_provider = "b"`) {
+		t.Errorf("应新增 default_provider = b，实际:\n%s", got)
+	}
+}
+
 // 删除段，保留其它段。
 func TestRemoveProvider(t *testing.T) {
 	p := writeTemp(t, `default_provider = "a"
