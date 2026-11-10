@@ -83,6 +83,7 @@
 | 75 | **Bash 改动完全没有快照** | `switch name` 里没有 Bash 分支，删掉的文件 /undo 救不回来也无提示 | 165 |
 | 76 | 兜底提示在 REPL 看不到 | `r.Sess.Run(...)` 丢弃返回值，提示在交互模式下永不显示 | 167 |
 | 77 | `CleanSessions` 静默丢索引 | 文件删了但索引写回失败，返回值仍说"清理成功" | 169 |
+| 78 | **Bash 超时双重泄漏** | goroutine 2→26 不回落（io.Writer 管道拷贝 goroutine 卡 EOF）+ 孙进程变孤儿残留（30+ 个 ping）。根因：`exec.CommandContext` 超时只杀主进程、`cmd.Stdout` 用 io.Writer 起拷贝 goroutine。修：文件重定向 + 手动 `killTree`（先 taskkill /T 再 Kill）+ 重试删目录 | 177 |
 
 ## 里程碑 1 · 第 2 周结束 —— 已达成
 

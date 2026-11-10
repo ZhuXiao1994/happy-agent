@@ -7,11 +7,11 @@
 
 | 项目 | 数值 |
 |---|---|
-| 生产代码 | 62 文件 / 11,171 行（`cmd/` + `internal/`，不含 `tools/` 开发工具）|
-| 测试代码 | 170 文件 / 12,856 行 |
-| 测试用例 | 487 项（全部通过）|
+| 生产代码 | 62 文件 / 11,235 行（`cmd/` + `internal/`，不含 `tools/` 开发工具）|
+| 测试代码 | 171 文件 / 12,929 行 |
+| 测试用例 | 492 项（全部通过）|
 | 外部依赖 | **0**（`go.mod` 只有模块声明）|
-| 单二进制大小 | 10.09 MB |
+| 单二进制大小 | 10.1 MB |
 | 启动耗时 | happy 自身 **11 ms**（总耗时 238 ms，同环境最小 Go 程序 227 ms——差额才是自身开销）|
 | e2e 测试 | 通过（真实 mock SSE 服务器）|
 
@@ -240,7 +240,41 @@ pwsh -File tools\ab-sample.ps1
 
 | 项 | 数值 |
 |---|---|
-| 提交数 | 208 |
-| 测试用例 | 487 项全部通过 |
+| 提交数 | 211 |
+| 测试用例 | 492 项全部通过 |
 | 门禁 | 9 项全绿 |
 | 工作区 | 干净 |
+
+## 11. 逐功能点推进记录
+
+### 功能点 1（里程碑 177）：Bash 超时双重泄漏
+
+**起点不是绿的。** 收尾后第一次跑门禁时 `TestBashNoGoroutineLeak` 直接失败——
+8 次超时命令后 goroutine 从 2 涨到 26，25 秒后仍不回落。这是**真泄漏**，不是采样窗口问题。
+
+用 `runtime.Stack` 抓现场，定位到两条独立的失败路径：
+
+1. **goroutine 泄漏**：`cmd.Stdout/Stderr` 用 `io.Writer`（`cappedBuffer`），
+   `os/exec` 会自建管道并起 `writerDescriptor.func1 → syscall.ReadFile` goroutine
+   拷贝输出；`cmd.Wait()` 在 `awaitGoroutines` 里等它们读到 EOF。超时后 ping 孙进程
+   仍持有管道写端，`ReadFile` 等不到 EOF，`Wait` 永不返回——每次超时滞留 3 个 goroutine。
+   **修**：输出重定向到 `*os.File`，`os/exec` 直接把文件句柄交给子进程，不建管道、
+   不起拷贝 goroutine。
+
+2. **孙进程孤儿**：即便改用文件，ping 在父 shell 死后仍活着（**30+ 个孤儿进程**累积），
+   持有输出文件句柄导致临时目录删不掉，还占 CPU。而且 `exec.CommandContext` 超时时
+   自动 Kill **只杀主进程**，把孙进程再孤儿化，之后 `taskkill /T` 找不到它们（exit 128）。
+   **修**：改回普通 `exec.Command`，超时后显式 `killTree`——先 `taskkill /T /F`
+   （此时主进程还活着、父子关系完整）再 `Kill` 兜底。用绝对路径
+   `C:\Windows\System32\taskkill.exe`（`LookPath` 版在受限环境返回 128）。
+
+3. **临时目录残留**：Windows 延迟释放子进程文件句柄，紧接着的 `RemoveAll` 会撞上占用。
+   **修**：`removeAllWithRetry` 重试。
+
+**变异验证**：把 `exec.Command` 改回 `exec.CommandContext`，`TestBash_TimeoutKillsGrandchildren`
+变红（✅捕获）。这条测试是**事后补的**——因为最初的 `TestBashNoGoroutineLeak` 只查 goroutine
+增长，对"CommandContext 回归"是盲的（该变体不再泄漏 goroutine，只留孤儿进程）。
+这又是一次"修了一条路径、测了一条路径"的教训。
+
+**结果**：8 次超时后 goroutine 增量 **0**、孤儿 ping **0**、临时目录残留 **0**；
+超时从原来"卡 3 分 20 秒"变成"1~2 秒准时返回"。门禁 9/9 全绿。
