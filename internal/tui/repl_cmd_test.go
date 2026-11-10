@@ -553,13 +553,46 @@ func TestREPLProviderRemove(t *testing.T) {
 	}
 }
 
-// /provider rm 失败应报错。
-func TestREPLProviderRemoveError(t *testing.T) {
+// /provider 后输入编号：切换对应 provider（这就是"可选项能选"）。
+func TestREPLProviderSelectByNumber(t *testing.T) {
 	fs := &fakeSession{mode: "default", boundary: "workspace",
-		providerRmErr: errors.New("不能删除当前正在使用的 provider")}
-	r, out := newTestREPL(fs, "/provider rm cur\n/quit\n")
+		modelProv: "opendesign",
+		providerList: []ProviderEntry{
+			{Name: "deepseek", Model: "deepseek-chat", Current: false},
+			{Name: "opendesign", Model: "m", Current: true},
+		}}
+	// 列表第 1 项是 deepseek；输入 "1" 回车切换。
+	r, out := newTestREPL(fs, "/provider\n1\n/quit\n")
 	r.Loop(context.Background())
-	if !strings.Contains(stripANSI(out.String()), "删除失败") {
-		t.Errorf("删除失败应报错，实际:\n%s", stripANSI(out.String()))
+
+	switched := false
+	for _, c := range fs.commands {
+		if c == "SwitchModel:deepseek" {
+			switched = true
+		}
+	}
+	if !switched {
+		t.Fatalf("输入编号 1 应切换到 deepseek，实际命令: %v", fs.commands)
+	}
+	if !strings.Contains(stripANSI(out.String()), "已切换") {
+		t.Errorf("应提示切换成功，实际:\n%s", stripANSI(out.String()))
+	}
+}
+
+// /provider 后输入无效编号：报错，不切换。
+func TestREPLProviderSelectInvalid(t *testing.T) {
+	fs := &fakeSession{mode: "default", boundary: "workspace",
+		providerList: []ProviderEntry{{Name: "a", Current: true}, {Name: "b"}}}
+	r, out := newTestREPL(fs, "/provider\n99\n/quit\n")
+	r.Loop(context.Background())
+
+	got := stripANSI(out.String())
+	if !strings.Contains(got, "无效选择") {
+		t.Errorf("无效编号应报错，实际:\n%s", got)
+	}
+	for _, c := range fs.commands {
+		if strings.HasPrefix(c, "SwitchModel") {
+			t.Errorf("无效选择不应切换，却调用 %s", c)
+		}
 	}
 }

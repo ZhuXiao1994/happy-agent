@@ -108,11 +108,17 @@ func (r *REPL) readLineInteractive() (string, bool) {
 	hOut, _, _ := procGetStdHandle.Call(stdOutputOut)
 	oldIn, okIn := getConsoleModeW(hIn)
 	if !okIn {
+		fmt.Fprintln(r.out, style.FG(style.Warn,
+			"[逐键失败] 读取 stdin console 模式失败（句柄无效/非控制台），回退整行"))
+		r.out.Flush()
 		return "", false
 	}
 	oldOut, _ := getConsoleModeW(hOut)
 	newIn := oldIn &^ (enableLineInput | enableEchoInput | enableProcessedInput)
 	if !setConsoleModeW(hIn, newIn) {
+		fmt.Fprintln(r.out, style.FG(style.Warn,
+			"[逐键失败] SetConsoleMode 关闭行缓冲失败，回退整行"))
+		r.out.Flush()
 		return "", false
 	}
 	restoreOut := func() {

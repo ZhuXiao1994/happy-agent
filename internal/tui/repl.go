@@ -268,6 +268,17 @@ func (r *REPL) Loop(ctx context.Context) error {
 		fmt.Fprint(r.out, r.Banner)
 		r.out.Flush()
 	}
+	// 一次性诊断：说明本轮实际用逐键还是整行，以及原因。
+	// （里程碑 181 用户反馈"候选不能选"时，先确认走没走到逐键路径。）
+	if r.interactive {
+		if isInteractiveInput() {
+			fmt.Fprintln(r.out, style.FG(style.Muted, "[逐键模式] 输入 / 可上下选择候选"))
+		} else {
+			fmt.Fprintln(r.out, style.FG(style.Warn,
+				"[整行模式] stdin 不是交互终端 —— 逐键联想不可用（这解释了为什么候选不能上下选）"))
+		}
+		r.out.Flush()
+	}
 	for {
 		r.printStatusBar()
 
@@ -635,7 +646,7 @@ func (r *REPL) handleProvider(parts []string) {
 			return
 		}
 		fmt.Fprintln(r.out, style.FG(style.Accent, "已配置的 provider:"))
-		for _, p := range list {
+		for i, p := range list {
 			mark := "  "
 			if p.Current {
 				mark = "* "
@@ -644,15 +655,47 @@ func (r *REPL) handleProvider(parts []string) {
 			if p.HasKey {
 				keyState = "有 key"
 			}
-			line := fmt.Sprintf("%s%-14s %s · %s · %s",
-				mark, p.Name, p.Model, p.BaseURL, keyState)
+			line := fmt.Sprintf("%d) %s%-14s %s · %s · %s",
+				i+1, mark, p.Name, p.Model, p.BaseURL, keyState)
 			if p.Current {
 				fmt.Fprintln(r.out, style.FG(style.Accent, line))
 			} else {
 				fmt.Fprintln(r.out, line)
 			}
 		}
-		fmt.Fprintln(r.out, style.FG(style.Muted, "（* 为当前使用；/provider add <名字> 新增，/provider rm <名字> 删除）"))
+		// 提供"按编号选择"：这就是用户要的"可选项能选"。
+		// 纯整行读取也能用（不依赖逐键），在任何终端都能操作。
+		fmt.Fprint(r.out, style.FG(style.Muted,
+			"输入编号切换 provider（回车跳过）: "))
+		r.out.Flush()
+		var ans string
+		if err := r.readAnswer(&ans); err != nil {
+			// EOF（管道/无输入）：安静跳过，只打印列表。
+			r.out.Flush()
+			return
+		}
+		ans = strings.TrimSpace(ans)
+		if ans == "" {
+			return
+		}
+		idx, perr := strconv.Atoi(ans)
+		if perr != nil || idx < 1 || idx > len(list) {
+			fmt.Fprintf(r.out, "%s\n", style.FG(style.Error,
+				fmt.Sprintf("无效选择 %q（应为 1~%d 的编号）", ans, len(list))))
+			return
+		}
+		target := list[idx-1].Name
+		if list[idx-1].Current {
+			fmt.Fprintf(r.out, "%s\n", style.FG(style.Muted,
+				fmt.Sprintf("%q 已经是当前 provider", target)))
+			return
+		}
+		if err := r.Sess.SwitchModel(target); err != nil {
+			fmt.Fprintf(r.out, "%s\n", style.FG(style.Error, "切换失败: "+err.Error()))
+			return
+		}
+		fmt.Fprintf(r.out, "%s\n", style.FG(style.Accent,
+			fmt.Sprintf("已切换到 provider %q", target)))
 
 	case "add":
 		if len(parts) < 3 {
