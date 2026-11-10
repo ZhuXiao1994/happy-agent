@@ -85,6 +85,7 @@
 | 77 | `CleanSessions` 静默丢索引 | 文件删了但索引写回失败，返回值仍说"清理成功" | 169 |
 | 78 | **Bash 超时双重泄漏** | goroutine 2→26 不回落（io.Writer 管道拷贝 goroutine 卡 EOF）+ 孙进程变孤儿残留（30+ 个 ping）。根因：`exec.CommandContext` 超时只杀主进程、`cmd.Stdout` 用 io.Writer 起拷贝 goroutine。修：文件重定向 + 手动 `killTree`（先 taskkill /T 再 Kill）+ 重试删目录 | 177 |
 | 79 | **数据目录不可写则起不来 + conhost 乱码** | `.happy` 不可写时 `ensureDataDir` 直接 return 1，程序连 REPL 都进不去；传统 Windows 控制台被误判支持颜色，输出 `\x1b[38;5;Nm` 显示成字面量 `[38;5;240m`。修：`resolveDataDir` 回退 workspace/.happy、`SetConsoleMode` 探测 VT 能力 | 178 |
+| 80 | **模型名带前缀导致 404 + 无 /model** | 配置写 `deepseek/deepseek-v4.1-flash`（网关实际是 `deepseek-v4.1-flash`）→ model_not_found；且 provider/model 启动时闭包捕获不可变，运行时无法切换。修：改正配置名 + 新增 `/model` 命令（改 curModel 可变 + 重建会话继承历史） | 179 |
 
 ## 里程碑 1 · 第 2 周结束 —— 已达成
 

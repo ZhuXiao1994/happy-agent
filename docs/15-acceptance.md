@@ -7,11 +7,11 @@
 
 | 项目 | 数值 |
 |---|---|
-| 生产代码 | 64 文件 / 11,358 行（`cmd/` + `internal/`，不含 `tools/` 开发工具）|
-| 测试代码 | 173 文件 / 13,064 行 |
-| 测试用例 | 499 项（全部通过）|
+| 生产代码 | 64 文件 / 11,500 行（`cmd/` + `internal/`，不含 `tools/` 开发工具）|
+| 测试代码 | 174 文件 / 13,181 行 |
+| 测试用例 | 504 项（全部通过）|
 | 外部依赖 | **0**（`go.mod` 只有模块声明）|
-| 单二进制大小 | 10.11 MB |
+| 单二进制大小 | 10.13 MB |
 | 启动耗时 | happy 自身 **11 ms**（总耗时 238 ms，同环境最小 Go 程序 227 ms——差额才是自身开销）|
 | e2e 测试 | 通过（真实 mock SSE 服务器）|
 
@@ -240,8 +240,8 @@ pwsh -File tools\ab-sample.ps1
 
 | 项 | 数值 |
 |---|---|
-| 提交数 | 216 |
-| 测试用例 | 499 项全部通过 |
+| 提交数 | 219 |
+| 测试用例 | 504 项全部通过 |
 | 门禁 | 9 项全绿 |
 | 工作区 | 干净 |
 
@@ -307,3 +307,32 @@ conhost 不解析 256 色，屏幕上显示成字面量 `[38;5;240m`。
 
 **实测**（真实二进制）：输出重定向时 ESC 字节 **0 个**、无 `[38;5;` 字面量；
 默认 `.happy` 不可写时自动回退并启动（exit 0）。门禁 9/9 全绿（含 e2e）。
+
+### 功能点 3（里程碑 179）：`/model` 命令 + 配置模型名修正
+
+**现象**（用户本机真实运行）：进入 REPL 后 `1+1=?` 报
+`HTTP 404 model_not_found`，用户说"没有地方设置模型"。
+
+**问题 1（配置错）**：`config.toml` 里写的是
+`model = "deepseek/deepseek-v4.1-flash"`，但该网关 `/v1/models` 返回的是
+`deepseek-v4.1-flash`（**不带 `deepseek/` 前缀**）。前缀导致 404。改正后
+`1+1=?` 正常返回 `2`。
+
+**问题 2（无法在运行时换模型）**：provider 和 model 在启动时被闭包捕获、
+不可变，改模型只能改配置文件重启。**修**：
+- `Session` 接口加 `ModelStatus()` / `SwitchModel(name)`。
+- `liveSession` 用可变的 `curModel`/`curProvName`，`makeSess` 每次读它们；
+  切换时重建会话并**继承当前历史**（与 `/mode` 同一套模式）。
+- `/model`（无参）显示当前 provider、模型、网关、可切换列表；
+  `/model <名字>` 切换，支持前缀展开（`/model dee` → `deepseek`）；
+  错误如实报（未知 provider / 缺 key / url 为空），绝不误报"已切换"。
+- 配置里多 provider（opendesign / deepseek）现在可以在 REPL 里直接切。
+
+**变异验证**：
+- 删掉 REPL 里的 `SwitchModel(arg)` 调用 → 三个 `/model` 测试变红（✅捕获）。
+- 删掉 main 的 `live.switchModel` 接线 → `TestMainWiresModelSwitch` 变红（✅捕获）。
+  这条是补的：REPL 测试用 fakeSession，抓不到"main 层没接线"。
+
+**实测**（真实二进制）：`/model` 显示 `opendesign / deepseek-v4.1-flash / 可切换 deepseek | opendesign`；
+临时双 provider 配置下 `/model b` 切到 `deepseek-v4-pro`，随后 `1+1=?` 得到 `2`。
+门禁 9/9 全绿（含 e2e）。
