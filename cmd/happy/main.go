@@ -304,7 +304,17 @@ func run(args []string) int {
 			env = "DEEPSEEK_API_KEY"
 		}
 		fmt.Fprintf(os.Stderr, "缺少 API key（当前 provider: %s）\n", describeProvider(cfg))
-		fmt.Fprintf(os.Stderr, "  方式一：在配置里给这个 provider 加 api_key\n")
+		fmt.Fprintf(os.Stderr, "  方式一：在配置里加 api_key（完整的 config.toml 长这样）：\n")
+		// 里程碑 160：只说"加 api_key"不够。
+		// 新用户不知道要 [providers.xxx] 段，也不知道要配 default_provider——
+		// 实测：只写 [providers.deepseek] 而不写 default_provider 时，
+		// 配置根本不会生效，dump-config 仍显示"api key: (未设置)"，
+		// 用户会以为是 key 的问题，实际是没选中这个 provider。
+		fmt.Fprintf(os.Stderr, "      default_provider = %q\n", "mykey")
+		fmt.Fprintf(os.Stderr, "      [providers.mykey]\n")
+		fmt.Fprintf(os.Stderr, "      base_url = %q\n", cfg.Provider.BaseURL)
+		fmt.Fprintf(os.Stderr, "      model    = %q\n", cfg.Provider.Model)
+		fmt.Fprintf(os.Stderr, "      api_key  = %q\n", "sk-...")
 		fmt.Fprintf(os.Stderr, "  方式二：设置环境变量 %s\n", env)
 		fmt.Fprintf(os.Stderr, "    Windows:  setx %s \"your-key\"\n", env)
 		fmt.Fprintf(os.Stderr, "    Unix:     export %s=your-key\n", env)
@@ -912,6 +922,15 @@ func dump(cfg *config.Config, root, boundary string) {
 	fmt.Printf("limits.goal_max_minutes: %d\n", cfg.GoalMaxMinutes)
 	fmt.Printf("context.repo_map: %v (budget %d)\n", cfg.RepoMap, cfg.RepoMapBudget)
 	fmt.Printf("context.subagent: %v\n", cfg.Subagent)
+	// 警告：配了命名 provider 却没选默认（里程碑 160）。
+	//
+	// 实测的坑：用户写 [providers.deepseek] 但不写 default_provider，
+	// 配置**不生效**，dump-config 仍显示"api key: (未设置)"。
+	// 用户会以为是 key 写错了，其实是没有选中这个 provider。
+	if len(cfg.Providers) > 0 && strings.TrimSpace(cfg.DefaultProvider) == "" {
+		fmt.Printf("⚠️  已配置 %d 个供应商，但没有 default_provider —— 它们都不会生效\n", len(cfg.Providers))
+		fmt.Println("    在配置**最前面**加一行：default_provider = \"<名字>\"")
+	}
 	if len(cfg.Providers) > 0 {
 		fmt.Print("已配置供应商: ")
 		names := make([]string, 0, len(cfg.Providers))

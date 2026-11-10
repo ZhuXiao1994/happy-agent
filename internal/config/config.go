@@ -398,3 +398,12 @@ func parseArray(s string) []string {
 	}
 	return out
 }
+
+// ApplyFileForTest 供其他包的测试读取配置文件（里程碑 160）。
+//
+// applyFile 是包内函数，cmd/happy 的测试需要验证"配置解析后的状态"，
+// 但它无法直接调用。这里开一个最小出口，只在测试语境用。
+func ApplyFileForTest(cfg *Config, path string) error { return applyFile(cfg, path) }
+
+// Defaults 返回内置默认配置（供测试构造初始状态）。
+func Defaults() *Config { return defaults() }

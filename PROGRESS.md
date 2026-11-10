@@ -8828,6 +8828,93 @@ on 组完整样本的输出明显更短，但**截断次数是 off 的 3 倍**�
 - 手动实测记录 ✅
 - 统计意义的 AB-1：**跑通了工具链，但没有得出显著结论**，需要每组 ≥20 次
 
+## 里程碑 160 · 假装自己是新用户
+
+前面几轮一直在改代码。这轮**把 HAPPY_HOME 指向一个空目录**，从头走一遍新用户会经历的事。
+
+### 好消息：出错提示本身做得不错
+
+```
+缺少 API key（当前 provider: 默认 · deepseek-chat · https://api.deepseek.com/v1）
+  方式一：在配置里给这个 provider 加 api_key
+  方式二：设置环境变量 DEEPSEEK_API_KEY
+    Windows:  setx DEEPSEEK_API_KEY "your-key"
+  配置文件：C:\...\config.toml
+```
+
+`--doctor` 也对：8 ok / 2 warn / 1 fail，失败项标红并给命令。
+
+### 🔴 但按提示做，会撞上两道墙
+
+**第一道：用户不知道配置文件长什么样**
+
+项目里有 `config.example.toml`（4.8 KB，写得很详细），
+但它是**源码目录里的文件**——`go install` 之后用户根本没这个文件。
+
+提示说"在配置里加 api_key"，用户照着写：
+
+```toml
+api_key = "sk-xxx"        ← 顶层
+```
+
+结果：
+
+```
+配置错误: config.toml:1 未知配置项 "api_key"（检查拼写）
+```
+
+**提示和实际格式对不上。** 用户得自己去猜 `[providers.xxx]` 这层结构。
+
+**第二道：猜对了段，还是不对**
+
+用户改成：
+
+```toml
+[providers.deepseek]
+base_url = "https://api.deepseek.com/v1"
+model    = "deepseek-chat"
+api_key  = "sk-xxx"
+```
+
+不报错，但：
+
+```
+api key: (未设置)
+```
+
+**因为没写 `default_provider`，这个 provider 压根没被选中。**
+用户看到"未设置"，只会以为 key 写错了，继续在 key 上折腾。
+
+### 修两处
+
+**1. 错误提示直接给可复制的完整配置**
+
+```
+方式一：在配置里加 api_key（完整的 config.toml 长这样）：
+    default_provider = "mykey"
+    [providers.mykey]
+    base_url = "https://api.deepseek.com/v1"
+    model    = "deepseek-chat"
+    api_key  = "sk-..."
+```
+
+**2. `--dump-config` 在"有 provider 但没选默认"时警告**
+
+```
+api key: (未设置)
+⚠️  已配置 1 个供应商，但没有 default_provider —— 它们都不会生效
+    在配置**最前面**加一行：default_provider = "<名字>"
+```
+
+### 这一轮的意义
+
+前面 159 轮，我一直在用 `--root` + 复制好的 `config.toml` 跑东西。
+**配置这一步从来没被我当成"需要体验的环节"。**
+
+而它恰恰是每个新用户的第一道关卡。
+
+教训：**自己用了太久的"准备工作"，往往被默认为理所当然。**
+
 ## 已知缺口（后续里程碑）
 
 - ~~会话持久化与 `--last`~~（第 4 周已完成）
