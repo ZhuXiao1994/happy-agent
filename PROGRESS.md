@@ -6363,6 +6363,61 @@ truncate(5) = "这是一段中…"
 顺带也确认了：**同名不等于重复**。8 组里只有 1 组是真问题，
 其余都是不同包里的不同概念——不能因为名字一样就硬合并。
 
+## 里程碑 124 · 把"字符串截断"这条线走完 —— 没有新缺陷
+
+上轮发现 `benchrun.truncate` 按字节切会切坏中文。
+这轮的系统性问题是：**项目里还有没有别的地方按字节处理中文？**
+
+### 逐个核对所有截断点
+
+| 位置 | 实现 | 结论 |
+|---|---|---|
+| `tools/truncate.go` | 按**行**切，配 `... [省略 N 行]` 提示 | ✓ 安全 |
+| `mcp.truncateUTF8` | `[]rune(s)` 后切 | ✓ 安全 |
+| `core.summary` | `[]rune(s)` 后切 800 | ✓ 安全 |
+| `session.truncateRunes` | 顾名思义，按 rune | ✓ 安全 |
+| `main.maskKey` | `k[:8]` 按字节 | ✓ 安全（API key 是 ASCII）|
+| `core.goal.go` | 按 `<goal_check>` 定位切 | ✓ 安全（ASCII 分隔符）|
+| `mcp/client.go` ringBuffer | 按 `\n` 切 | ✓ 安全（ASCII 分隔符）|
+| `core.compact.go looksLikeRead` | `len(content) < 10` 快速排除 | ✓ 安全（目标是 `123456→` 格式，ASCII）|
+
+**全部正确。**
+
+### 顺带验证了 token 估算
+
+这条线容易出同类问题——中文和英文的 token 密度差 3 倍以上。
+
+```go
+func estimateText(s string) int {
+    if ascii { return len(s) / 4 }   // ASCII：4 字符 1 token
+    // 非 ASCII：逐 rune 统计
+}
+```
+
+实测：
+
+| 输入 | 估算 |
+|---|---|
+| 纯 ASCII 100 字符 | 25 token |
+| 纯中文 100 字 | 150 token |
+| 中英混合 | 87 token |
+| 空字符串 | 0 |
+
+**中文约 1.5 token/字**，和实际经验吻合。如果这里按 `len(s)/4` 一刀切，
+中文会被低估 6 倍——压缩会失效、上下文会爆。它是分开处理的。
+
+### 一个副产品
+
+补了 `TestEstimateTextChinese`，把"中英文估算差异"固定成断言，
+防止以后有人把它简化成 `len(s)/4`。
+
+### 结论
+
+这轮**没有新缺陷**，只补了一个测试。
+
+上轮那个 `truncate` 是个孤立疏漏，不是系统性问题——
+其余 8 处截断点全都用了 rune 或 ASCII 分隔符。
+
 ## 已知缺口（后续里程碑）
 
 - ~~会话持久化与 `--last`~~（第 4 周已完成）
