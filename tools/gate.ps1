@@ -86,7 +86,13 @@ Step "Script hygiene" {
     $LASTEXITCODE -eq 0
 }
 
-# 7. 单元测试
+# 7. 丢弃返回值检查（里程碑 168）
+Step "Discarded-return check" {
+    pwsh -File tools/check-discarded.ps1 2>&1 | ForEach-Object { Write-Host "    $_" }
+    $LASTEXITCODE -eq 0
+}
+
+# 8. 单元测试
 Step "Test" {
     $out = go test ./... -count=1 -timeout 300s 2>&1 | Out-String
     if ($out -match 'FAIL') {
