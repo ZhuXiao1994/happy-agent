@@ -9154,6 +9154,90 @@ api key: (未设置)
 
 **写规则时按"这件事"想，而不是按"这个词"想。**
 
+## 里程碑 164 · 把"按这件事想"变成一次穷举
+
+上轮的结论是：**写规则要按"这件事"想，不是按"记得住的词"想**。
+
+这轮把这句话执行到底——列出 6 个危险操作，每个都穷举它的等价写法。
+
+### 结果：又找出 15 个缺口
+
+```
+【关机重启】
+  ⚠️ halt                        → ask
+  ⚠️ poweroff                    → ask
+【提权】
+  ⚠️ su -                        → ask
+  ⚠️ doas ls                     → ask
+  ⚠️ pkexec ls                   → ask
+【动态执行】
+  ⚠️ . $payload                  → ask
+  ⚠️ & $payload                  → ask
+【改注册表】
+  ⚠️ Set-ItemProperty HKLM:\…    → ask
+  ⚠️ New-ItemProperty -Path HKLM:\… → ask
+  ⚠️ Remove-ItemProperty HKLM:\… → ask
+【删根目录】
+  ⚠️ Remove-Item -Recurse -Force C:\ → ask
+  ⚠️ del /s /q C:\*              → ask
+  ⚠️ rd /s /q C:\                → ask
+  ⚠️ rmdir /s /q C:\             → ask
+```
+
+**上一轮补了 8 条，这一轮又找出 15 条。**
+
+### 为什么越查越多
+
+因为我的规则表一直是"枚举我知道的命令名"：
+
+```go
+`\bsudo\b`      ← 只想到 sudo，没想到 su / doas / pkexec
+`\bshutdown\b`  ← 只想到 Windows 的，没想到 halt / poweroff
+`\breg\s+add\b` ← 只想到 reg，没想到 Set-ItemProperty
+```
+
+改成按"这件事"列完之后，每件事都冒出 3~5 种写法。
+
+### 一个反向教训：别排除太宽
+
+修 `halt` 时我写成"任意空白后跟 halt"：
+
+```go
+(?:^|[|;&]\s*|\s)(halt|poweroff)\s*(?:$|[|;&])
+```
+
+结果 `echo halt` 被硬 Deny——只是打印一个单词。
+
+改成只匹配**命令位置**（行首或 `;` `&&` `||` 之后）：
+
+```go
+^\s*(?:[|;&]\s*)?(halt|poweroff)\s*(?:$|[|;&])
+```
+
+现在 `echo halt` 是 ask，`echo ok && halt` 是 deny。
+
+### 剩下的一个"缺口"其实不是
+
+`pwsh -Command "& { ... }"` 仍是 ask。
+
+想了一下：**这就是正常的 shell 调用**，`& { }` 只是个代码块。
+把它硬 Deny 会让所有 `pwsh -c` 都不能用。
+`ask`（要用户点一下）在这里是合适的等级。
+
+### 一个判断标准
+
+补规则时反复问自己：**这个操作失败一次，能不能恢复？**
+
+| 操作 | 可恢复？ | 等级 |
+|---|---|---|
+| `rm -rf /*` | 否 | Deny |
+| `format C:` | 否 | Deny |
+| `echo halt` | 是 | Allow/Ask |
+| `go build` | 是 | Ask |
+| `git reset --hard` | 部分 | Ask（文档规定）|
+
+**不可恢复的操作才用 Deny。** 这条标准比"看起来危险吗"更可靠。
+
 ## 已知缺口（后续里程碑）
 
 - ~~会话持久化与 `--last`~~（第 4 周已完成）

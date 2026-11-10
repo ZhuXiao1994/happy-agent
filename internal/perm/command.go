@@ -41,6 +41,26 @@ var (
 		{regexp.MustCompile(`(?i)\brunas\b`), "权限提升"},
 		{regexp.MustCompile(`(?i)\breg\s+(add|delete|import)\b`), "修改注册表"},
 		{regexp.MustCompile(`(?i)\b(Stop-Computer|Restart-Computer)\b`), "关机/重启"},
+		// 里程碑 164：按"一件事 × 全部写法"穷举，又找出一批。
+		// 教训：规则要按"这件事"写，不是按记得住的那个词写。
+
+		// 关机/重启的 Unix 家族
+		{regexp.MustCompile(`(?i)^\s*(?:[|;&]\s*)?(halt|poweroff)\s*(?:$|[|;&])`), "关机/重启"},
+
+		// 提权的 Unix 家族（sudo 之外）
+		{regexp.MustCompile(`(?i)(?:^|\s)(su|doas|pkexec)\s`), "权限提升"},
+
+		// 动态执行的 shell 形式
+		{regexp.MustCompile(`(?m)^\s*\.\s+\$\w+`), "source 执行变量内容"},
+		{regexp.MustCompile(`(?:^|[\s;(])&\s*\$\w+`), "调用变量内容作为命令"},
+
+		// 注册表的 PowerShell 形式
+		{regexp.MustCompile(`(?i)\b(Set|New|Remove)-ItemProperty\b[^|;&]*(HKLM|HKCU|HKCR|HKU|HKCC):`), "修改注册表"},
+
+		// Windows 删除根目录的多种写法
+		{regexp.MustCompile(`(?i)\bRemove-Item\b[^|;&]*(?:-Recurse|-Force)[^|;&]*\s[a-z]:\\?\s*(?:$|[|;&])`), "递归删除盘根"},
+		{regexp.MustCompile(`(?i)\b(del|rd|rmdir)\b[^|;&]*\s/s\b[^|;&]*\s[a-z]:`), "递归删除盘根"},
+		{regexp.MustCompile(`(?i)\bRemove-Item\b[^|;&]*\s[a-z]:\\?\*?`), "删除盘根内容"},
 	}
 
 	// 强制确认（不可"记住"）。
