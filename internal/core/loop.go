@@ -171,6 +171,8 @@ func (s *Session) Run(ctx context.Context, userText string) TurnResult {
 	s.emit(Event{Kind: EvTurnStarted, Turn: s.turn + 1})
 
 	turnsRun := 0
+	// 本轮累计的 token 用量，由 finish() 带进 TurnResult（里程碑 135）。
+	turnInTokens, turnOutTokens := 0, 0
 	stall := newStallTracker()
 	// 墙钟上限：只有轮次上限时，慢模型下 200 轮可能跑数小时。
 	maxDur := s.cfg.MaxDuration
@@ -186,7 +188,8 @@ func (s *Session) Run(ctx context.Context, userText string) TurnResult {
 	// 教训：此前只有 completed 设置 Final，其余 8 个终止点都丢弃了产出，
 	// 用户拿到"跑了 20 分钟然后一句提示语"。
 	finish := func(reason, note string) TurnResult {
-		r := TurnResult{Reason: reason, TurnsRun: turnsRun}
+		r := TurnResult{Reason: reason, TurnsRun: turnsRun,
+			InputTokens: turnInTokens, OutputTokens: turnOutTokens}
 		body := strings.TrimSpace(progress.String())
 		switch {
 		case body != "" && note != "":
@@ -252,6 +255,8 @@ func (s *Session) Run(ctx context.Context, userText string) TurnResult {
 		}
 
 		res, err := s.callModel(ctx, req, s.turn)
+		turnInTokens += res.Usage.InputTokens
+		turnOutTokens += res.Usage.OutputTokens
 		if err != nil {
 			// 出错/取消时把**这一轮已收到的文本**并入产出。
 			// callModel 在流中途失败时会把已收内容放进 res.Text，
@@ -330,13 +335,15 @@ func (s *Session) Run(ctx context.Context, userText string) TurnResult {
 			// **"没有内容"不等于"成功"**。
 			if strings.TrimSpace(res.Text) == "" && turnsRun > 0 {
 				r := TurnResult{Reason: "empty-response", TurnsRun: turnsRun,
+					InputTokens: turnInTokens, OutputTokens: turnOutTokens,
 					Final: "（模型返回了空响应：finish_reason=stop 但没有内容。" +
 						"可能原因：请求被上游过滤、模型过载、或该 provider 对该内容返回空。" +
 						"可以重试一次，或换个模型/provider）"}
 				s.emit(Event{Kind: EvTurnFinished, Finished: &r})
 				return r
 			}
-			r := TurnResult{Reason: "completed", Final: res.Text, TurnsRun: turnsRun}
+			r := TurnResult{Reason: "completed", Final: res.Text, TurnsRun: turnsRun,
+				InputTokens: turnInTokens, OutputTokens: turnOutTokens}
 			s.emit(Event{Kind: EvTurnFinished, Finished: &r})
 			return r
 		}

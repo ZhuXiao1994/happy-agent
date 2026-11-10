@@ -70,6 +70,13 @@ type TurnResult struct {
 	Final    string
 	Err      error
 	TurnsRun int
+	// InputTokens / OutputTokens 是本轮的 token 用量汇总。
+	//
+	// 里程碑 135：这两个数一直有（CostTracker 在统计），但**从来没有展示过**——
+	// 用户只能通过 --cost-budget 间接感知"钱花超了"，
+	// 平时完全不知道自己这轮用了多少。加上之后可以在回合结束时给一行提示。
+	InputTokens  int
+	OutputTokens int
 }
 
 // TextEvent 便捷构造文本增量事件。

@@ -174,6 +174,12 @@ func (r *REPL) EventSink() func(core.Event) {
 			if streaming {
 				streaming = false
 			}
+			// 与 cmd/happy 的 renderEvent 保持一致（里程碑 135）。
+			if e.Finished != nil && (e.Finished.InputTokens > 0 || e.Finished.OutputTokens > 0) {
+				fmt.Fprintf(r.out, "%s\n", style.FG(style.Muted,
+					fmt.Sprintf("  %d in / %d out tokens",
+						e.Finished.InputTokens, e.Finished.OutputTokens)))
+			}
 			if e.Finished != nil {
 				switch e.Finished.Reason {
 				case "completed":

@@ -7028,6 +7028,64 @@ renderEvent(w, core.Event{Kind: core.EvCompacted, ...})
 **这个坑很值得记**：凡是测终端输出，断言前都应该剥 ANSI，
 否则测试会因为颜色码莫名其妙地失败或通过。
 
+## 里程碑 135 · 把"发出但没人消费"的 EvUsage 接上
+
+上轮发现 `EvUsage` 被 `emit` 出来但全项目没有消费者。
+这轮把它接上——用户应该能看到自己花了多少 token。
+
+### 先确认数据本来就有
+
+`CostTracker` 一直在统计（`s.cost.Add(d.UsageIn, d.UsageOut)`），
+但只在**超预算时**才被读一次。平时用户完全看不到。
+
+### 实现
+
+1. `TurnResult` 加两个字段：`InputTokens` / `OutputTokens`
+2. `Run` 里按轮累计，`finish()` 和各终止点带上
+3. 两条渲染路径各加一行输出
+
+实际效果：
+
+```
+你好！有什么可以帮你的吗？
+
+  1947 in / 9 out tokens
+```
+
+只在实际有数据时打印，避免 0 token 的噪声。
+
+### 🔴 过程中发现的真问题：正常完成路径绕过了 `finish()`
+
+我一开始只在 `finish()` 里加了 token 字段。实测**不显示**。
+
+查 `loop.go`：
+
+```go
+// finish() 这个统一出口——加了字段
+finish := func(reason, note string) TurnResult { ... }
+
+// 但"正常完成"这条最常走的路，是直接构造的：
+r := TurnResult{Reason: "completed", Final: res.Text, TurnsRun: turnsRun}
+```
+
+**`completed` 和 `empty-response` 两条路径都直接构造 `TurnResult`，不走 `finish()`。**
+
+这和里程碑 43 那次（9 个终止点只修了 1 个）是同一个坑：
+**"有一个统一出口"是个假设，不是事实。**
+
+补上之后两条路径都带 token 了，`TestTurnResultCarriesTokens` 分别验证
+`completed` 和 `empty-response`。
+
+### 一次自己造成的回退
+
+调试时我加了 `println` 打点，然后 `git checkout -- internal/core/loop.go` 撤销。
+**但那一次 checkout 把我之前所有未提交的 loop.go 改动一起撤了**（不只是调试代码）。
+
+结果 `turnInTokens` 的声明和 `finish()` 的字段全没了，编译报 `undefined`。
+
+教训：**`git checkout` 撤销的是整个文件，不是"最后那次编辑"。**
+要保留的改动应该先提交，再做会触发 checkout 的调试。
+
 ## 已知缺口（后续里程碑）
 
 - ~~会话持久化与 `--last`~~（第 4 周已完成）

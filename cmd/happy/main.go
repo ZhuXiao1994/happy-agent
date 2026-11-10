@@ -992,6 +992,15 @@ func renderEvent(w *bufio.Writer, e core.Event) {
 	case core.EvTextDone:
 		fmt.Fprintln(w)
 	case core.EvTurnFinished:
+		// 回合结束时给出 token 用量。
+		//
+		// 里程碑 135：这两个数一直有（CostTracker 在统计），但从来没展示过。
+		// 只在**确实有数据**时才打印，避免 0 token 的噪声
+		// （比如纯本地操作、或 provider 不返回 usage）。
+		if e.Finished != nil && (e.Finished.InputTokens > 0 || e.Finished.OutputTokens > 0) {
+			fmt.Fprintf(w, "\n  %d in / %d out tokens\n",
+				e.Finished.InputTokens, e.Finished.OutputTokens)
+		}
 		if e.Finished != nil && e.Finished.Reason != "completed" {
 			// reasonText 可能返回空串（例如 error 已由 EvError 打印过）
 			if msg := reasonText(e.Finished); msg != "" {
