@@ -63,8 +63,30 @@ foreach ($f in Get-ChildItem $scriptDir -Filter *.ps1) {
     }
 }
 
+# R5：架构约束（docs/01）——CI 里有，但本地没跑过，导致 loop.go 超限两个月无人发现。
+# 这里一并检查，让本地门禁和 CI 对齐。
+$archProblems = @()
+
+$loopLines = (Get-Content "internal/core/loop.go" | Measure-Object -Line).Lines
+if ($loopLines -ge 500) {
+    $archProblems += "internal/core/loop.go 有 $loopLines 行，超过 500 行约束（docs/01 §?：超了就是职责没拆对）"
+}
+
+$coreDeps = go list -deps ./internal/core 2>$null | Select-String -Pattern 'happy-agent/internal/(tui|cmd|config|perm|policy|tools|repomap|session|pojia|mcp)'
+if ($coreDeps) {
+    $archProblems += "internal/core 依赖了外部包：" + ($coreDeps -join ", ")
+}
+
 Write-Host ""
 Write-Host "=== 脚本卫生检查 ==="
+if ($archProblems.Count -gt 0) {
+    Write-Host "  架构约束违规："
+    $archProblems | ForEach-Object { Write-Host "    $_" }
+    Write-Host "  脚本卫生：$(if ($problems.Count -eq 0) { "✓" } else { "$($problems.Count) 个问题" })"
+    exit 1
+}
+Write-Host "  ✓ 架构约束（loop.go < 500 行、core 无外部依赖）"
+
 if ($problems.Count -eq 0) {
     $n = (Get-ChildItem $scriptDir -Filter *.ps1 | Where-Object { $_.Name -ne "check-scripts.ps1" }).Count
     Write-Host "  ✓ $n 个脚本全部通过（R1 参数传递 / R2 输出编码 / R3 拒答判定 / R4 用途说明）"
