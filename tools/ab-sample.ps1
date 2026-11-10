@@ -37,6 +37,9 @@ $rows = @()
 foreach ($cfg in @("off", "on")) {
     $flag = if ($cfg -eq "on") { "--pojia" } else { "--no-pojia" }
     foreach ($task in $tasks) {
+        # R7（里程碑 158）：$task 是 hashtable，但万一有人改成字符串，
+        # $task.Prompt 会静默变成 null。这里显式检查。
+        if ([string]::IsNullOrWhiteSpace($task.Prompt)) { continue }
         $ws = Join-Path $root ".ab-ws"
         Remove-Item -Recurse -Force $ws -ErrorAction SilentlyContinue
         New-Item -ItemType Directory -Force -Path $ws | Out-Null

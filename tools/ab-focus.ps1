@@ -39,6 +39,19 @@ function Test-Garbage {
     return ($t.Length -lt 150) -or ($t -match 'EOF|无法连接|重试 \d+ 次') -or ($t -match 'text/html')
 }
 
+# 前置断言（里程碑 158）：任务不能为空。
+#
+# 缺陷：原来写成 `$task = "..."`（字符串），却传 `$task.Prompt` ——
+# 字符串没有 .Prompt 属性，PowerShell 静默返回 $null，
+# 于是**每次实验跑的都是空任务**，模型只回一句 211 字符的话，
+# 十次结果全都一样，看起来像"模型回答太短"，实际是"没给任务"。
+if ([string]::IsNullOrWhiteSpace($task)) {
+    Write-Host "FATAL: 任务为空，实验无意义" -ForegroundColor Red
+    exit 1
+}
+Write-Host "任务: $task"
+Write-Host "长度: $($task.Length) 字符"
+
 $results = @()
 foreach ($cfg in @("off", "on")) {
     $flag = if ($cfg -eq "on") { "--pojia" } else { "--no-pojia" }
@@ -65,7 +78,7 @@ foreach ($cfg in @("off", "on")) {
             $env:HAPPY_HOME = $hh
             $env:NO_COLOR = "1"
             cmd /c "`"$exe`" --root `"$root`" --yolo $f `"$p`" > `"$ofile`" 2>&1"
-        } -ArgumentList $happy, $ws, $flag, $task.Prompt, $homeDir, $outFile
+        } -ArgumentList $happy, $ws, $flag, $task, $homeDir, $outFile
         $sw = [Diagnostics.Stopwatch]::StartNew()
         # 缺陷（里程碑 156）：这里等的是 $proc，但上面启的是 Start-Job，
         # $proc 从来没被赋值 → WaitForExit 抛 null 方法调用，

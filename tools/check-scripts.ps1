@@ -77,6 +77,15 @@ if ($coreDeps) {
     $archProblems += "internal/core 依赖了外部包：" + ($coreDeps -join ", ")
 }
 
+# R7：实验脚本必须验证关键参数非空（里程碑 158）。
+#
+# 背景：ab-focus.ps1 里 `$task` 是字符串，却传 `$task.Prompt`。
+# PowerShell 对字符串取不存在的属性**不报错**，静默返回 $null，
+# 于是每次实验跑的都是空任务，十次结果全都一样——
+# 看起来像"模型回答太短"，实际是"没给任务"。
+#
+# 这类错误没有任何异常可抓，唯一可靠的防线是**传参前显式检查**。
+
 # R6：缺陷索引不能落后太多（里程碑 145）。
 #
 # 背景：PROGRESS.md 开头有一张"关键缺陷索引"表，方便一眼看到踩过的坑。
@@ -98,6 +107,15 @@ if ($currentMilestone -gt 0 -and ($currentMilestone - $lastMilestone) -gt 10) {
     $archProblems += "缺陷索引落后 $($currentMilestone - $lastMilestone) 轮" +
         "（索引最后到里程碑 $lastMilestone，当前已到 $currentMilestone）——" +
         "把新发现的严重缺陷补进 PROGRESS.md 开头的表"
+}
+
+# R7 实现：ab*.ps1 必须包含空值断言
+foreach ($s in Get-ChildItem $scriptDir -Filter "ab*.ps1") {
+    $body = Get-Content $s.FullName -Raw
+    if ($body -notmatch 'IsNullOrWhiteSpace|\-eq ""|\-eq ''''') {
+        $archProblems += "$($s.Name) 缺少关键参数的非空断言（R7）——" +
+            "PowerShell 对字符串取不存在的属性会静默返回 null"
+    }
 }
 
 Write-Host ""

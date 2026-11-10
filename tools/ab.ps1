@@ -45,6 +45,8 @@ function Test-HasCode {
 # 跑一次，返回 @{Valid; Text; Sec; Reason}
 function Invoke-One {
     param([string]$ws, [string]$flag, [string]$prompt)
+    # R7（里程碑 158）：prompt 空了就别跑，否则实验数据毫无意义。
+    if ([string]::IsNullOrWhiteSpace($prompt)) { return $null }
     # 用 cmd /c 重定向拿输出。
     #
     # 两个坑都踩过：
