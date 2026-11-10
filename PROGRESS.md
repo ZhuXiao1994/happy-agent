@@ -8059,6 +8059,85 @@ if c.turn != turn {
 
 报缺陷之前先问一句：**这个效果是不是已经在别处实现了？**
 
+## 里程碑 152 · 拿覆盖率找"写了但没测过"的函数
+
+前面查过分支、替身、死代码。这轮直接看**每个包的语句覆盖率**，找短板。
+
+### 先看清楚地图
+
+```
+cmd/happy        23.1%   ← 组装层，大量是 flag 解析和装配
+internal/policy  52.5%   ← 安全相关，最可疑
+internal/mcp     54.7%
+internal/tui     58.2%
+internal/llm     59.7%
+internal/core    90.7%
+internal/repomap 88.9%
+```
+
+`policy` 只有 52.5%，而它管着**权限判定和快照**——最该测透的地方。
+
+### 找出 0% 的函数
+
+```
+hook.go:99   After            0.0%
+hook.go:172  buildEditPreview 0.0%
+hook.go:183  oneLine          0.0%
+```
+
+### 🔴 `After` 是链路的一环，却完全没测
+
+它负责记录"agent 写完之后"的文件哈希：
+
+```go
+if hash, err := session.HashFile(abs); err == nil {
+    h.Snap.SetAfterHash(abs, hash)
+}
+```
+
+而 `undo.go` 靠这个哈希判断：
+
+```go
+// 冲突检测：agent 改完之后是否又被外部改过？
+if modified, err := session.ModifiedSince(e.Path, expected); ... {
+```
+
+**这是"不覆盖用户改动"的唯一保障。** 链路完整（`adapter.go:82` → `After` → `SetAfterHash` → `undo.go`），
+但没有任何测试验证过它。
+
+补了四个测试：记录哈希、出错不记录、非写工具不记录、observer 只通知一次。
+
+### `buildEditPreview` 也是 0%：因为 6 个测试全用 Write
+
+现有 `hook_test.go` 有 6 个测试，覆盖了"工作区内放行 / 越界拒绝 / plan 拒绝 / yolo 危险命令 / 只读越界 / 快照一次"——
+**没有一个用 Edit**。
+
+于是"Edit 的确认预览"这条路径从没跑过。而 Edit 是最高频的写工具，
+用户在确认框里最需要看的就是这个 diff。
+
+补上后实测预览：
+
+```
+- package a
++ package b⏎⏎func main() {}
+```
+
+多行用 `⏎` 压平，不会把确认框撑爆。
+
+### 效果
+
+| 指标 | 之前 | 之后 |
+|---|---|---|
+| `policy` 覆盖率 | 52.5% | **85.0%** |
+| 0% 函数 | 3 个 | **0 个** |
+
+### 这一轮的方法
+
+覆盖率数字本身不是目标，**它是"去哪找"的指北针**。
+
+`policy` 52.5% 这个数字把我带到了 `After` 和 `buildEditPreview`——
+两个都是"链路完整但零验证"的关键路径。
+
 ## 已知缺口（后续里程碑）
 
 - ~~会话持久化与 `--last`~~（第 4 周已完成）
