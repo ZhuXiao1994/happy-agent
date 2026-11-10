@@ -85,7 +85,9 @@ type REPL struct {
 
 // New 创建 REPL。
 func New(sess Session, banner string) *REPL {
-	style.Init(noColorEnv())
+	// 用 ColorEnabled() 而不是 noColorEnv()：后者只查环境变量，漏掉了
+	// Windows 传统控制台不支持 ANSI 的情况（里程碑 178 乱码缺陷）。
+	style.Init(!ColorEnabled())
 	return &REPL{
 		Sess:   sess,
 		Banner: banner,

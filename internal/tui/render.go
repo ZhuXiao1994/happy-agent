@@ -119,8 +119,26 @@ func RenderStatus(mode, boundary, pojia, model string, turn, maxTurn int) string
 	return "  " + strings.Join(segs, style.FG(style.Muted, " │ ")) + "\n"
 }
 
+// ansiCapable 探测终端是否支持 ANSI，默认走平台实现。
+//
+// 抽成变量是为了可测：go test 时 stdout 是管道，真探测会返回 false，
+// 测试需要能替换成"支持"来验证 NO_COLOR/TERM 分支，或替换成"不支持"
+// 来验证降级分支。
+var ansiCapable = terminalSupportsANSI
+
 // ColorEnabled 报告当前终端是否启用颜色。
-func ColorEnabled() bool { return !noColorEnv() }
+//
+// 判定顺序：
+//  1. NO_COLOR 非空 / TERM=dumb → 禁用（no-color.org 标准）。
+//  2. Windows 传统控制台不支持 ANSI → 禁用（里程碑 178：否则输出原始
+//     `\x1b[38;5;Nm` 序列，屏幕上显示成 `[38;5;240m` 之类的乱码）。
+//  3. 其余 → 启用。
+func ColorEnabled() bool {
+	if noColorEnv() {
+		return false
+	}
+	return ansiCapable()
+}
 
 func noColorEnv() bool {
 	if os.Getenv("NO_COLOR") != "" {

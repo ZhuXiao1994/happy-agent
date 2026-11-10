@@ -140,10 +140,11 @@ func runDoctor(cfg *config.Config, root string) int {
 	}
 
 	// 终端
-	// NO_COLOR / TERM=dumb 是用户主动选择，属于正常状态，不该报 warn
-	//（warn 的语义是"可能有问题，建议处理"）。
+	// 颜色关闭有多种原因：NO_COLOR / TERM=dumb（用户主动选择，正常状态），
+	// 或 Windows 传统控制台不支持 ANSI / 输出被重定向（里程碑 178）。
+	// 都不是错误，不该报 warn（warn 的语义是"可能有问题，建议处理"）。
 	if noColor() {
-		line("ok", "terminal", "纯文本输出（NO_COLOR 或 TERM=dumb）")
+		line("ok", "terminal", "纯文本输出（NO_COLOR/TERM=dumb，或终端不支持 ANSI、输出被重定向）")
 	} else {
 		line("ok", "terminal", "支持颜色")
 	}

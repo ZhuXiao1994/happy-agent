@@ -407,10 +407,16 @@ func run(args []string) int {
 	// 真实缺陷（里程碑 68）：HAPPY_HOME 指向一个文件（或没有写权限）时，
 	// agent 照常改文件、工具照常显示"✓ 完成"，但快照、会话、undo 索引
 	// 全部静默丢失——用户以为一切正常，实际 /undo 和 /resume 都用不了。
-	if err := ensureDataDir(happyHome()); err != nil {
+	//
+	// 里程碑 178：原实现对不可写目录直接 return 1，导致程序根本起不来。
+	// 实测在受限环境（沙箱 / 无家目录写权限）下 `happy.exe` 一启动就失败，
+	// 用户连 REPL 都进不去。改为：
+	//   - 未显式设置 HAPPY_HOME 时，回退到 <workspace>/.happy，回退成功则继续运行；
+	//   - 显式设置了 HAPPY_HOME 却不可写，才硬失败（用户明确指定，报错纠错更合理）。
+	if err := resolveDataDir(root); err != nil {
 		fmt.Fprintf(os.Stderr, "数据目录不可用：%v\n", err)
 		fmt.Fprintf(os.Stderr, "  happy 需要在这里保存会话与快照（用于 /undo 和 /resume）\n")
-		fmt.Fprintf(os.Stderr, "  检查 HAPPY_HOME 是否指向了一个文件，或该位置是否有写权限\n")
+		fmt.Fprintf(os.Stderr, "  HAPPY_HOME 是否指向了一个文件，或该位置是否有写权限？\n")
 		return 1
 	}
 
@@ -1214,6 +1220,46 @@ func describeProvider(cfg *config.Config) string {
 		name = "默认"
 	}
 	return fmt.Sprintf("%s · %s · %s", name, cfg.Provider.Model, cfg.Provider.BaseURL)
+}
+
+// resolveDataDir 确保一个可用的数据目录，必要时回退。
+//
+// 里程碑 178：数据目录不可写时不再直接让程序起不来。
+//
+//  1. 显式设置了 HAPPY_HOME → 只认它，不可写就报错（用户明确指定了，
+//     静默换目录会让人以为会话存在原处，反而更糟）。
+//  2. 未显式设置 → 依次尝试默认的 ~/.happy、<workspace>/.happy、
+//     系统临时目录下的 happy-home-<user>。第一个可写的即选定，
+//     用 os.Setenv("HAPPY_HOME", ...) 固定下来，让后续 happyHome() 一致。
+func resolveDataDir(workspace string) error {
+	if explicit := os.Getenv("HAPPY_HOME"); explicit != "" {
+		return ensureDataDir(explicit)
+	}
+	def := happyHome() // ~/.happy
+	if err := ensureDataDir(def); err == nil {
+		return nil
+	}
+	// 回退候选：工作区下的 .happy（通常可写），再退系统临时目录。
+	cands := []string{}
+	if workspace != "" {
+		cands = append(cands, filepath.Join(workspace, ".happy"))
+	}
+	cands = append(cands, filepath.Join(os.TempDir(), "happy-home"))
+	var lastErr error
+	for _, c := range cands {
+		if err := ensureDataDir(c); err == nil {
+			_ = os.Setenv("HAPPY_HOME", c)
+			fmt.Fprintf(os.Stderr, "提示：默认数据目录 ~/.happy 不可写，已改用 %s\n", c)
+			fmt.Fprintf(os.Stderr, "      会话与快照将保存在这里（如需自定义，设置环境变量 HAPPY_HOME）\n")
+			return nil
+		} else {
+			lastErr = err
+		}
+	}
+	if lastErr == nil {
+		lastErr = fmt.Errorf("默认目录 %s 不可写，且无可用回退目录", def)
+	}
+	return lastErr
 }
 
 // ensureDataDir 确认数据目录存在、是目录、且可写。
