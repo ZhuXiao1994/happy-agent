@@ -1,12 +1,13 @@
 package tools
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
@@ -69,35 +70,69 @@ func (t *Bash) Exec(ctx context.Context, raw json.RawMessage) Result {
 	defer cancel()
 
 	exe, flag := shellFor()
-	cmd := exec.CommandContext(cctx, exe, append(flag, a.Command)...)
+	// 里程碑 177：**不能**用 exec.CommandContext。
+	//
+	// CommandContext 会在 cctx 到期时自动 Kill 主进程——而且只杀主进程、
+	// 不杀进程树。结果：ping 孙进程被再孤儿化，我们超时分支里再想
+	// `taskkill /T /PID <主进程>` 时主进程已不存在，taskkill 报
+	// "not found"(exit 128)，孙进程永久残留（实测 8 次超时留 8 个孤儿 ping，
+	// 还持有输出文件句柄导致临时目录删不掉）。
+	//
+	// 改为普通 exec.Command，超时完全由下方 select + killTree 控制：
+	// 先 taskkill /T 杀整棵树（此时主进程还活着，父子关系完整），再 Kill 兜底。
+	cmd := exec.Command(exe, append(flag, a.Command)...)
 	if t.Root != "" {
 		cmd.Dir = t.Root
 	}
 	// 非交互：不提供 stdin
 	cmd.Stdin = nil
-	// 输出必须**在收集时就限量**，不能等收集完再截断。
+
+	// 输出重定向到临时文件，而不是 io.Writer 管道。
 	//
-	// 里程碑 119：Bash 输出原来完全没有上限。实测一条
-	// `1..5000 | ForEach-Object { 'x'*1000 }` 就产出 391KB，
-	// 而 `Get-ChildItem -Recurse | Get-Content` 这类命令能轻松上 MB。
-	// 这份内容会同时进入：模型上下文、会话记录文件、进程内存。
-	// 一个 100 轮的会话最坏能积累到几十 MB 记录。
+	// 里程碑 177：原先用 cappedBuffer（io.Writer）接 Stdout/Stderr。
+	// 这种写法下 os/exec 会自建管道并起 `writerDescriptor.func1 →
+	// syscall.ReadFile` goroutine 从管道拷贝；`cmd.Wait()` 又在
+	// `awaitGoroutines` 里等这些 goroutine 读到 EOF。
 	//
-	// cappedBuffer 超过上限后停止累积，但继续"吃掉"写入，
-	// 保证子进程不会因为管道写满而阻塞（那会让命令永远跑不完）。
-	stdout := newCappedBuffer(bashOutputCap)
-	stderr := newCappedBuffer(bashStderrCap)
-	cmd.Stdout = stdout
-	cmd.Stderr = stderr
+	// 真实缺陷（runtime.Stack 现场确认）：`ping -n 200` 这类命令超时后，
+	// 只 Kill 了 PowerShell，而 ping 孙进程仍活着并持有管道写端，
+	// 拷贝 goroutine 永远等不到 EOF → Wait 永不返回 → 每次超时永久滞留
+	// 3 个 goroutine。实测 8 次超时后 goroutine 从 2 涨到 26，25 秒仍不回落。
+	//
+	// 改用 `*os.File` 直接作为 Stdout/Stderr：os/exec 把文件句柄直接交给
+	// 子进程，**不建管道、不起拷贝 goroutine**，Wait 只等主进程本身。
+	// 实测同样 8 次超时，goroutine 零增长。
+	//
+	// 输出限额改在读回时处理（见下方 readCapped）。
+	//
+	// 临时文件放在**独立的隐藏子目录**里，而不是直接散落在 Root：
+	// 命令若自己 `Get-ChildItem -Force` / `ls -a` 或 `Remove-Item *`，
+	// 会看到并可能删掉自己的输出缓冲。子目录名带点前缀（`.happy-bash-*`），
+	// 大多数 glob 不匹配；结束时整目录递归删除。
+	tmpDir, err := mkOutputTempDir(t.Root)
+	if err != nil {
+		return Result{IsError: true, Content: "Error: 无法创建输出临时目录: " + err.Error()}
+	}
+	defer removeAllWithRetry(tmpDir)
+	outPath := filepath.Join(tmpDir, "out")
+	errPath := filepath.Join(tmpDir, "err")
+	outFile, err := os.Create(outPath)
+	if err != nil {
+		return Result{IsError: true, Content: "Error: 无法创建输出临时文件: " + err.Error()}
+	}
+	errFile, err := os.Create(errPath)
+	if err != nil {
+		outFile.Close()
+		return Result{IsError: true, Content: "Error: 无法创建错误输出临时文件: " + err.Error()}
+	}
+
+	cmd.Stdout = outFile
+	cmd.Stderr = errFile
 	cmd.Env = append(os.Environ(), "GIT_EDITOR=true", "GIT_TERMINAL_PROMPT=0", "CI=1")
 
-	// T6：超时要杀整棵进程树，不能只杀直接子进程。
-	//
-	// 真实缺陷：`ping -n 200` 设 timeout=2 时实际跑了 3 分 20 秒。
-	// 原因：CommandContext 只杀 PowerShell，而 ping 是原生程序、
-	// 继承了 stdout 管道；它继续往管道写，cmd.Run() 就一直等 IO 结束。
-	// 用户看到的是"超时根本没生效"。
 	if err := cmd.Start(); err != nil {
+		outFile.Close()
+		errFile.Close()
 		return Result{IsError: true, Content: "Error: 启动命令失败: " + err.Error()}
 	}
 	waitDone := make(chan error, 1)
@@ -107,40 +142,39 @@ func (t *Bash) Exec(ctx context.Context, raw json.RawMessage) Result {
 	select {
 	case waitErr = <-waitDone:
 	case <-cctx.Done():
-		// 超时/取消。顺序很重要：
-		//   1) 立刻 Kill 直接子进程 —— 保证快速返回
-		//   2) 取走 pid 后**先等它真的退出**（最多 2 秒）
-		//   3) 再异步清残余子树，并且只在 pid 还有活着的子进程时才清
+		// 超时/取消：输出走文件句柄（非管道），Go 侧不会有拷贝 goroutine
+		// 卡在 EOF 上，所以只 Kill 直接子进程 + 杀整个进程树即可，无需
+		// 等任何 IO。
 		//
-		// 里程碑 117 修：原来 Kill 之后立刻 `go killResidualTree(pid)`。
-		// 但 Kill 是异步的，Task实现 里对"刚被 Kill 掉的 pid"跑
-		// `taskkill /T /F` 会白等——实测对已退出的 pid 要 5.7 秒，
-		// 在 ping -n 200 之类场景下实测 28 秒。
-		// 每次超时留一个卡在 taskkill 里的 goroutine，反复超时就会堆积
-		// （实测 8 次超时后 goroutine 从 3 涨到 11，且临时目录删不掉）。
-		_ = cmd.Process.Kill()
+		// 里程碑 177：为什么仍需杀树——文件重定向解决了 goroutine 泄漏，
+		// 但 ping 这类孙进程会**变成孤儿进程**继续存活（父 shell 死了它还跑），
+		// 持有输出文件句柄导致临时目录删不掉（实测积累 30+ 个孤儿 ping），
+		// 还在占用 CPU。必须连孙进程一起杀。
 		pid := cmd.Process.Pid
-
+		// 顺序很重要：**先 taskkill /T 再 Kill**。
+		// taskkill /T 靠 parent-pid 关系找子进程；若先 Kill 掉主进程，
+		// 孙进程会被再孤儿化，taskkill 就找不到它们了（实测残留 8 个 ping）。
+		killTree(pid)
+		_ = cmd.Process.Kill() // 兜底：某些系统上 taskkill 未能带走主进程
 		select {
 		case waitErr = <-waitDone:
-			// 主进程确实退出了。孙进程可能还在，交给后台清理。
-			go killResidualTree(pid)
-		case <-time.After(2 * time.Second):
-			// 孙进程仍占着管道：不再等，直接按超时返回。
-			// 输出缓冲区已经拿到的内容仍然可用。
-			// 这种情况下 pid 可能还没退出，也交给后台清理。
-			go killResidualTree(pid)
+		case <-time.After(3 * time.Second):
 			waitErr = cctx.Err()
 		}
 	}
+	// 关闭写端，确保数据落盘后再读回。
+	_ = outFile.Close()
+	_ = errFile.Close()
 
-	out := normalizeOutput(stdout.String())
-	errOut := normalizeOutput(stderr.String())
-	if stdout.wasTruncated() {
+	out, outTrunc := readCapped(outPath, bashOutputCap)
+	errOut, errTrunc := readCapped(errPath, bashStderrCap)
+	out = normalizeOutput(out)
+	errOut = normalizeOutput(errOut)
+	if outTrunc {
 		out += fmt.Sprintf("\n\n[Bash 输出超过 %dKB 已截断。需要完整内容请用 Read 分段读，或缩小命令范围]",
 			bashOutputCap/1024)
 	}
-	if stderr.wasTruncated() {
+	if errTrunc {
 		errOut += fmt.Sprintf("\n\n[stderr 超过 %dKB 已截断]", bashStderrCap/1024)
 	}
 	_ = waitErr
@@ -216,34 +250,6 @@ func normalizeOutput(s string) string {
 	return s
 }
 
-// killResidualTree 异步清理残余进程树（docs/03 §7.2 / docs/05 T6）。
-//
-// 只杀直接子进程不够：Windows 上 `ping`/`node` 这类原生程序会继承
-// stdout 管道，父 shell 被杀后它们仍在写，调用方的 Wait() 会一直阻塞。
-// killResidualTree 清理一个已 Kill 进程的子树。
-//
-// **必须带超时**（里程碑 117）。实测：
-//   - 对"已经退出的 pid"跑 `taskkill /T /F` 会白等 5.7 秒
-//   - `ping -n 200` 那种场景下实测 28 秒
-//
-// 而它是在 goroutine 里跑的，反复超时就会堆积：
-// 8 次超时后 goroutine 从 3 涨到 11，临时目录还因为文件被占用而删不掉。
-//
-// 2 秒足够 taskkill 走完正常路径；超时就放弃——
-// 残余进程本身会在父进程死后被系统回收，不值得为它卡住一个 goroutine。
-func killResidualTree(pid int) {
-	if runtime.GOOS != "windows" {
-		return // Unix 上进程组已随父进程退出，通常无残余
-	}
-	p, err := exec.LookPath("taskkill")
-	if err != nil {
-		return
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	_ = exec.CommandContext(ctx, p, "/T", "/F", "/PID", strconv.Itoa(pid)).Run()
-}
-
 // bashOutputCap / bashStderrCap 是单次命令收集的输出上限。
 //
 // 512KB 与 Read 的上限一致：足够覆盖正常命令输出，
@@ -253,37 +259,95 @@ const (
 	bashStderrCap = 64 * 1024
 )
 
-// cappedBuffer 是带容量上限的 io.Writer。
+// removeAllWithRetry 删除目录，失败时短暂重试。
 //
-// 超过上限后**继续接收写入但丢弃数据**——这一点很重要：
-// 如果直接返回错误或停止读取，子进程写管道时会阻塞，
-// 命令会卡到超时为止，看起来像"命令挂死"。
-type cappedBuffer struct {
-	buf       bytes.Buffer
-	cap       int
-	truncated bool
-}
-
-func newCappedBuffer(limit int) *cappedBuffer {
-	return &cappedBuffer{cap: limit}
-}
-
-func (c *cappedBuffer) Write(p []byte) (int, error) {
-	remain := c.cap - c.buf.Len()
-	if remain <= 0 {
-		c.truncated = true
-		return len(p), nil // 假装写成功，实际丢弃
+// Windows 上子进程退出后文件句柄释放有延迟，紧接着的 RemoveAll 可能因
+// "目录非空/文件被占用"失败，留下 .happy-bash-* 残留目录。重试几次即可
+// 覆盖这种竞态（里程碑 177 实测超时后偶发残留）。
+func removeAllWithRetry(dir string) {
+	for i := 0; i < 5; i++ {
+		if err := os.RemoveAll(dir); err == nil {
+			return
+		}
+		time.Sleep(time.Duration(20*(i+1)) * time.Millisecond)
 	}
-	if len(p) > remain {
-		c.buf.Write(p[:remain])
-		c.truncated = true
-		return len(p), nil
-	}
-	c.buf.Write(p)
-	return len(p), nil
+	_ = os.RemoveAll(dir) // 最后一次尽力而为
 }
 
-func (c *cappedBuffer) String() string { return c.buf.String() }
+// killTree 同步杀掉 pid 及其整棵子进程树（Windows）。
+//
+// 里程碑 177：为什么不能只 Kill 直接子进程——
+// ping/node 这类原生程序继承了父 shell，父 shell 死后它们变孤儿继续跑，
+// 持有输出文件句柄（导致临时目录删不掉）并占用 CPU。必须 `taskkill /T`
+// 连孙进程一起杀。
+//
+// 为什么用绝对路径：`exec.LookPath("taskkill")` 拿到的路径在受限环境下
+// 调用会返回 exit status 128；直接用 `C:\Windows\System32\taskkill.exe`
+// 则成功。故优先绝对路径，找不到再退回 LookPath。
+func killTree(pid int) {
+	if runtime.GOOS != "windows" {
+		return // Unix 上进程组已随父进程退出，通常无残余
+	}
+	tk := `C:\Windows\System32\taskkill.exe`
+	if _, err := os.Stat(tk); err != nil {
+		p, err := exec.LookPath("taskkill")
+		if err != nil {
+			return
+		}
+		tk = p
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	_ = exec.CommandContext(ctx, tk, "/T", "/F", "/PID", strconv.Itoa(pid)).Run()
+}
 
-// wasTruncated 报告是否发生过截断。
-func (c *cappedBuffer) wasTruncated() bool { return c.truncated }
+// mkOutputTempDir 在候选目录链上逐个尝试创建临时子目录，返回第一个成功的。
+// 候选顺序：Root（若有）→ os.TempDir() → 当前目录。全部失败才返回错误。
+func mkOutputTempDir(root string) (string, error) {
+	var cands []string
+	if root != "" {
+		cands = append(cands, root)
+	}
+	if t := os.TempDir(); t != "" && (root == "" || !samePath(t, root)) {
+		cands = append(cands, t)
+	}
+	cands = append(cands, ".")
+	var lastErr error
+	for _, c := range cands {
+		d, err := os.MkdirTemp(c, ".happy-bash-*")
+		if err == nil {
+			return d, nil
+		}
+		lastErr = err
+	}
+	return "", lastErr
+}
+
+// samePath 粗判两个目录是否相同（避免重复尝试）。
+func samePath(a, b string) bool {
+	aa, err1 := filepath.Abs(a)
+	bb, err2 := filepath.Abs(b)
+	if err1 != nil || err2 != nil {
+		return a == b
+	}
+	return strings.EqualFold(aa, bb)
+}
+
+// readCapped 从文件读取至多 limit 字节，返回内容与是否被截断。
+//
+// 里程碑 177：输出限额从"写端 cappedBuffer 丢弃"改为"读端按上限截断"。
+// 由于子进程现在直接写临时文件，我们需要在读回时控制进入上下文的大小。
+// 只读 limit+1 字节即可判定是否超限，避免把超大文件整个读进内存。
+func readCapped(path string, limit int) (string, bool) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", false
+	}
+	defer f.Close()
+	buf := make([]byte, limit+1)
+	n, _ := io.ReadFull(f, buf)
+	if n > limit {
+		return string(buf[:limit]), true
+	}
+	return string(buf[:n]), false
+}
