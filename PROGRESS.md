@@ -92,6 +92,7 @@
 | 84 | **终端多行重绘每次按键就累加一份** | 菜单/候选按 ↑↓ 重画时用 `\r`+`ESC[J`，但画完 N 行后光标在最后一行，`ESC[J` 只清当前行及以下，上方 N-1 行没清 → 每按键叠加一份（用户截图三层菜单）。修：记录上一帧行数，重画前先上移 N 行再 `ESC[J`；字节级测试断言上移次数==行数 | 183 |
 | 85 | **/provider 菜单里不能新增** | 只能在菜单里切换，新增要另敲 `/provider add 名字`。修：菜单末追加「+ 新增供应商」，选中进 add 流程；抽 `providerAddFlow`/`switchProviderAt` 复用；加可注入 `menuFn` 让逐键分支可测 | 184 |
 | 86 | **配 provider 要手打模型名** | 手打正是 model_not_found 的根源（前缀笔误）。修：`openai.ListModels` 拉 `/models`，add 流程改为 base_url→key→model，`chooseModel` 从列表菜单/编号选，失败回退手输 | 185 |
+| 87 | **拉模型列表 EOF** | 有些网关不实现 `/v1/models` 直接断连；且裸 http.Client 不走代理。修：多端点（/v1/models → /models）+ 每端点重试2次 + 鉴权短路 + 改用 newHTTPClient（走 ProxyFromEnvironment）；失败仍手输兜底 | 186 |
 
 ## 里程碑 1 · 第 2 周结束 —— 已达成
 
