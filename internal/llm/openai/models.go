@@ -11,18 +11,76 @@ import (
 	"time"
 )
 
-// ListModels 拉取一个 OpenAI 兼容端点的模型列表（GET {baseURL}/models）。
+// modelEndpointCandidates 返回要尝试的模型列表端点（按优先级）。
 //
-// 里程碑 185：配置 provider 时不再手打模型名（手打正是此前 model_not_found
-// 的根源——写成了 deepseek/deepseek-v4.1-flash 而网关只认 deepseek-v4.1-flash）。
-// 改为从网关拉真实模型列表让人选。
+// 里程碑 186：有些 OpenAI 兼容中转网关不实现标准 `{base}/models`，请求直接
+// 断开（EOF）；有的只在去掉 /v1 的路径上提供。所以依次尝试：
+//   - {base}/models            （标准）
+//   - {base 去掉 /v1 后缀}/models（部分网关）
+//
+// base 本身若不以 /v1 结尾，第二个候选等于第一个，去重。
+func modelEndpointCandidates(baseURL string) []string {
+	base := strings.TrimRight(baseURL, "/")
+	cands := []string{base + "/models"}
+	// 去掉末尾的 /v1（或 /v1.0 等）再拼 /models。
+	if trimmed := strings.TrimSuffix(base, "/v1"); trimmed != base {
+		cands = append(cands, trimmed+"/models")
+	}
+	// 去重，保持顺序。
+	seen := map[string]bool{}
+	var out []string
+	for _, c := range cands {
+		if !seen[c] {
+			seen[c] = true
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+// ListModels 拉取一个 OpenAI 兼容端点的模型列表。
+//
+// 里程碑 185 起用于配置 provider 时选模型，避免手打模型名（手打正是此前
+// model_not_found 的根源）。里程碑 186 增加：多端点 + 每端点重试，
+// 以覆盖"某些网关不实现 /v1/models、会直接断开"的情况。
 //
 // 这是一个独立函数而不是 Client 方法：配置阶段 provider 还没存进 cfg，
 // 调用方手里只有刚输入的 base_url + key，需要现拉。
 func ListModels(ctx context.Context, baseURL, apiKey string) ([]string, error) {
-	base := strings.TrimRight(baseURL, "/")
-	url := base + "/models"
+	var lastErr error
+	for _, url := range modelEndpointCandidates(baseURL) {
+		// 每个端点最多尝试 2 次（覆盖网络抖动 / 连接被瞬断）。
+		for attempt := 0; attempt < 2; attempt++ {
+			models, err := fetchModelsOnce(ctx, url, apiKey)
+			if err == nil {
+				return models, nil
+			}
+			lastErr = err
+			// 鉴权错误换端点也没用，直接返回。
+			if isAuthErr(err) {
+				return nil, err
+			}
+			time.Sleep(200 * time.Millisecond) // 短暂退避
+		}
+	}
+	if lastErr == nil {
+		lastErr = fmt.Errorf("无法拉取模型列表")
+	}
+	return nil, lastErr
+}
 
+// authErr 标记鉴权类错误。
+type authErr struct{ msg string }
+
+func (e *authErr) Error() string { return e.msg }
+
+func isAuthErr(err error) bool {
+	_, ok := err.(*authErr)
+	return ok
+}
+
+// fetchModelsOnce 对单个端点发一次请求并解析。
+func fetchModelsOnce(ctx context.Context, url, apiKey string) ([]string, error) {
 	reqCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, url, nil)
@@ -32,8 +90,11 @@ func ListModels(ctx context.Context, baseURL, apiKey string) ([]string, error) {
 	if apiKey != "" {
 		req.Header.Set("Authorization", "Bearer "+apiKey)
 	}
+	req.Header.Set("Accept", "application/json")
 
-	client := &http.Client{Timeout: 20 * time.Second}
+	// 与 chat 客户端共用同一套代理/超时配置（走 ProxyFromEnvironment，
+	// 否则在需要代理的环境里拉列表会静默失败）。
+	client := newHTTPClient()
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("请求 %s 失败: %w", url, err)
@@ -42,13 +103,17 @@ func ListModels(ctx context.Context, baseURL, apiKey string) ([]string, error) {
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 
 	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
-		return nil, fmt.Errorf("鉴权失败（HTTP %d）：检查 api_key 是否正确", resp.StatusCode)
+		return nil, &authErr{msg: fmt.Sprintf("鉴权失败（HTTP %d）：检查 api_key 是否正确", resp.StatusCode)}
 	}
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("HTTP %d: %s", resp.StatusCode, truncateBody(string(body), 200))
 	}
+	return parseModelList(body)
+}
 
-	// OpenAI 格式：{"data":[{"id":"..."}]}。也兼容顶层数组 ["a","b"]。
+// parseModelList 解析模型列表响应体。
+// 兼容 OpenAI 的 {"data":[{"id":...}]} 与顶层数组 ["a","b"]。
+func parseModelList(body []byte) ([]string, error) {
 	var typed struct {
 		Data []struct {
 			ID string `json:"id"`
@@ -69,7 +134,7 @@ func ListModels(ctx context.Context, baseURL, apiKey string) ([]string, error) {
 		sort.Strings(flat)
 		return flat, nil
 	}
-	return nil, fmt.Errorf("响应里没有找到模型列表（尝试 /models）：%s", truncateBody(string(body), 200))
+	return nil, fmt.Errorf("响应里没有找到模型列表：%s", truncateBody(string(body), 200))
 }
 
 // truncateBody 截断过长的响应体用于错误信息。

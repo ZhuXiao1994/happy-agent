@@ -77,3 +77,44 @@ func TestListModelsNoModels(t *testing.T) {
 		t.Fatal("没有模型列表应报错")
 	}
 }
+
+// /v1/models 断开时，应回退尝试 /models（去掉 /v1 的端点）。
+func TestListModelsFallbackEndpoint(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/models" {
+			// 模拟网关对 /v1/models 直接断连。
+			hj, ok := w.(http.Hijacker)
+			if ok {
+				conn, _, _ := hj.Hijack()
+				conn.Close()
+				return
+			}
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		if r.URL.Path == "/models" {
+			w.Write([]byte(`{"data":[{"id":"only-here"}]}`))
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv.Close()
+
+	got, err := ListModels(context.Background(), srv.URL+"/v1", "")
+	if err != nil {
+		t.Fatalf("/v1/models 失败后应回退 /models 成功，实得错误: %v", err)
+	}
+	if len(got) != 1 || got[0] != "only-here" {
+		t.Errorf("应从 /models 拿到 [only-here]，实得 %v", got)
+	}
+}
+
+// 端点候选去重：base 不以 /v1 结尾时只有 /models 一个候选。
+func TestModelEndpointCandidates(t *testing.T) {
+	if c := modelEndpointCandidates("https://x/v1"); len(c) != 2 {
+		t.Errorf("以 /v1 结尾应有 2 个候选，实得 %v", c)
+	}
+	if c := modelEndpointCandidates("https://x"); len(c) != 1 {
+		t.Errorf("不以 /v1 结尾应只有 1 个候选，实得 %v", c)
+	}
+}
