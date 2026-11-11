@@ -93,6 +93,7 @@
 | 85 | **/provider 菜单里不能新增** | 只能在菜单里切换，新增要另敲 `/provider add 名字`。修：菜单末追加「+ 新增供应商」，选中进 add 流程；抽 `providerAddFlow`/`switchProviderAt` 复用；加可注入 `menuFn` 让逐键分支可测 | 184 |
 | 86 | **配 provider 要手打模型名** | 手打正是 model_not_found 的根源（前缀笔误）。修：`openai.ListModels` 拉 `/models`，add 流程改为 base_url→key→model，`chooseModel` 从列表菜单/编号选，失败回退手输 | 185 |
 | 87 | **拉模型列表 EOF** | 有些网关不实现 `/v1/models` 直接断连；且裸 http.Client 不走代理。修：多端点（/v1/models → /models）+ 每端点重试2次 + 鉴权短路 + 改用 newHTTPClient（走 ProxyFromEnvironment）；失败仍手输兜底 | 186 |
+| 88 | **/provider 选中即切换、无法维护** | 选中 provider 只能切过去，不能编辑/禁用/删除。修：选中弹二级菜单（切换/禁用启用/编辑/删除+确认/取消）；ProviderConfig 加 Disabled；顺带修 TestBash_TimeoutKillsGrandchildren 的基线残留 flaky | 187 |
 
 ## 里程碑 1 · 第 2 周结束 —— 已达成
 
