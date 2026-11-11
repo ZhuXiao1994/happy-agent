@@ -56,6 +56,8 @@ type Session interface {
 	RemoveProvider(name string) error
 	// SetProviderDisabled 启用/禁用某个 provider（/provider 二级菜单）。
 	SetProviderDisabled(name string, disabled bool) error
+	// SetDefaultProvider 把某 provider 设为默认（写配置 default_provider 并切换）。
+	SetDefaultProvider(name string) error
 	// UpdateProvider 编辑某个 provider 的字段（base_url/model/key 等）。
 	UpdateProvider(name string, e ProviderEntry) error
 	// FetchModels 从指定网关拉取模型列表（配置 provider 时选模型用）。
@@ -770,9 +772,12 @@ func (r *REPL) providerActions(list []ProviderEntry, idx int) {
 	var labels []string
 	var actions []string // 与 labels 对应的动作标识
 	if !p.Current {
-		labels = append(labels, "切换为当前 provider")
+		labels = append(labels, "切换为当前 provider（仅本次会话）")
 		actions = append(actions, "switch")
 	}
+	// "设为默认"：写配置文件 default_provider，下次启动也用它，并立即切换。
+	labels = append(labels, "设为默认供应商（写入配置，下次启动也用它）")
+	actions = append(actions, "default")
 	// 禁用/启用
 	if p.Disabled {
 		labels = append(labels, "启用（解除禁用）")
@@ -824,6 +829,13 @@ func (r *REPL) providerActions(list []ProviderEntry, idx int) {
 	case "switch":
 		// 找原始下标（actions 可能少了 switch 项，需按名字切）。
 		r.switchProviderByName(p.Name, p.Current)
+	case "default":
+		if err := r.Sess.SetDefaultProvider(p.Name); err != nil {
+			fmt.Fprintf(r.out, "%s\n", style.FG(style.Error, "设为默认失败: "+err.Error()))
+			return
+		}
+		fmt.Fprintf(r.out, "%s\n", style.FG(style.Accent,
+			fmt.Sprintf("已把 %q 设为默认供应商（写入配置，并已切换为当前）", p.Name)))
 	case "enable":
 		if err := r.Sess.SetProviderDisabled(p.Name, false); err != nil {
 			fmt.Fprintf(r.out, "%s\n", style.FG(style.Error, "启用失败: "+err.Error()))

@@ -45,6 +45,7 @@ type fakeSession struct {
 	// /provider 二级菜单（禁用/编辑）。
 	disableErr error
 	updateErr  error
+	defaultErr error
 }
 
 func (f *fakeSession) Run(ctx context.Context, text string) core.TurnResult {
@@ -123,6 +124,13 @@ func (f *fakeSession) UpdateProvider(name string, e ProviderEntry) error {
 	f.commands = append(f.commands, "UpdateProvider:"+name)
 	if f.updateErr != nil {
 		return f.updateErr
+	}
+	return nil
+}
+func (f *fakeSession) SetDefaultProvider(name string) error {
+	f.commands = append(f.commands, "SetDefaultProvider:"+name)
+	if f.defaultErr != nil {
+		return f.defaultErr
 	}
 	return nil
 }
@@ -613,13 +621,36 @@ func TestREPLProviderSelectByNumber(t *testing.T) {
 	}
 }
 
+// 选中 provider 后菜单里选"设为默认"→ 调用 SetDefaultProvider。
+func TestREPLProviderActionSetDefault(t *testing.T) {
+	fs := &fakeSession{mode: "default", boundary: "workspace",
+		providerList: []ProviderEntry{{Name: "a", Current: true}, {Name: "b"}}}
+	// 选第 2 项 b（非当前）→ 菜单：1.切换 2.设为默认 3.禁用 4.编辑 5.删除 6.取消
+	// 选 2 设为默认。
+	r, out := newTestREPL(fs, "/provider\n2\n2\n/quit\n")
+	r.Loop(context.Background())
+
+	def := false
+	for _, c := range fs.commands {
+		if c == "SetDefaultProvider:b" {
+			def = true
+		}
+	}
+	if !def {
+		t.Fatalf("选设为默认应调用 SetDefaultProvider:b，实际命令: %v", fs.commands)
+	}
+	if !strings.Contains(stripANSI(out.String()), "已把") || !strings.Contains(stripANSI(out.String()), "默认") {
+		t.Errorf("应提示已设为默认，实际:\n%s", stripANSI(out.String()))
+	}
+}
+
 // 选中 provider 后菜单里选"删除"→ 二次确认 yes → 删除。
 func TestREPLProviderActionDelete(t *testing.T) {
 	fs := &fakeSession{mode: "default", boundary: "workspace",
 		providerList: []ProviderEntry{{Name: "a", Current: true}, {Name: "b"}}}
 	// 选第 2 项 b（非当前）→ 菜单：切换(1) 禁用(2) 编辑(3) 删除(4) 取消(5)
 	// 选 4 删除 → 确认 yes。
-	r, out := newTestREPL(fs, "/provider\n2\n4\nyes\n/quit\n")
+	r, out := newTestREPL(fs, "/provider\n2\n5\nyes\n/quit\n")
 	r.Loop(context.Background())
 
 	removed := false
@@ -642,7 +673,7 @@ func TestREPLProviderActionDisable(t *testing.T) {
 		providerList: []ProviderEntry{{Name: "a", Current: true}, {Name: "b"}}}
 	// 选第 2 项 b（非当前）→ 菜单：切换(1) 禁用(2) 编辑(3) 删除(4) 取消(5)
 	// 选 2 禁用。
-	r, out := newTestREPL(fs, "/provider\n2\n2\n/quit\n")
+	r, out := newTestREPL(fs, "/provider\n2\n3\n/quit\n")
 	r.Loop(context.Background())
 
 	disabled := false
@@ -664,7 +695,7 @@ func TestREPLProviderActionEnable(t *testing.T) {
 	fs := &fakeSession{mode: "default", boundary: "workspace",
 		providerList: []ProviderEntry{{Name: "a", Current: true}, {Name: "b", Disabled: true}}}
 	// 选第 2 项 b（已禁用、非当前）→ 菜单：切换(1) 启用(2) 编辑(3) 删除(4) 取消(5)
-	r, out := newTestREPL(fs, "/provider\n2\n2\n/quit\n")
+	r, out := newTestREPL(fs, "/provider\n2\n3\n/quit\n")
 	r.Loop(context.Background())
 
 	enabled := false
@@ -687,7 +718,7 @@ func TestREPLProviderActionEdit(t *testing.T) {
 		providerList: []ProviderEntry{{Name: "a", Current: true, Model: "old-m", BaseURL: "https://a"},
 			{Name: "b", Model: "b-m", BaseURL: "https://b"}}}
 	// 选第 2 项 b → 菜单选 3 编辑 → base_url 空回车(保持) → model 填 new-m → key 空回车(保持)
-	r, out := newTestREPL(fs, "/provider\n2\n3\n\nnew-m\n\n/quit\n")
+	r, out := newTestREPL(fs, "/provider\n2\n4\n\nnew-m\n\n/quit\n")
 	r.Loop(context.Background())
 
 	updated := false

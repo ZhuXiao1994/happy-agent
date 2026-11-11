@@ -970,6 +970,51 @@ func run(args []string) int {
 		}
 		return nil
 	}
+	live.providerDefault = func(name string) error {
+		pc, ok := cfg.Providers[name]
+		if !ok {
+			return fmt.Errorf("没有名为 %q 的 provider", name)
+		}
+		if pc.Disabled {
+			return fmt.Errorf("provider %q 已禁用，先启用再设为默认", name)
+		}
+		// 写配置：default_provider = name（保留其它内容）。
+		if err := config.UpsertProvider(cfgPath, pc, true); err != nil {
+			return err
+		}
+		cfg.DefaultProvider = name
+		// 同时切换为当前（复用 switchModel 逻辑）。
+		if name == curProvName {
+			return nil
+		}
+		key := pc.APIKey
+		if pc.APIKeyEnv != "" {
+			if v := os.Getenv(pc.APIKeyEnv); v != "" {
+				key = v
+			}
+		}
+		if key == "" {
+			return fmt.Errorf("provider %q 缺少 API key，无法切换过去（已写入默认，下次启动需补 key）", name)
+		}
+		np := openai.New(pc.BaseURL, key, pc.Model)
+		curModel = llm.AsModel(np, pc.Model)
+		curProvName = name
+		cfg.Provider.BaseURL = pc.BaseURL
+		cfg.Provider.Model = pc.Model
+		cfg.Provider.APIKey = key
+		var carry []core.Message
+		live.mu.Lock()
+		if live.sess != nil {
+			carry = live.sess.History().Snapshot()
+		}
+		mode := live.mode
+		live.mu.Unlock()
+		ns := makeSess(mode, sink, carry)
+		live.mu.Lock()
+		live.sess = ns
+		live.mu.Unlock()
+		return nil
+	}
 	// goal 模式：判据变化时重建 session 的 system prompt（docs/14 §4.2）
 	live.onGoalSet = func(obj string) {
 		if obj == "" {

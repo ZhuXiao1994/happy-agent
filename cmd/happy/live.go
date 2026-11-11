@@ -64,6 +64,7 @@ type liveSession struct {
 	providerRemove  func(name string) error
 	providerDisable func(name string, disabled bool) error
 	providerUpdate  func(name string, e tui.ProviderEntry) error
+	providerDefault func(name string) error
 	fetchModels     func(baseURL, apiKey string) ([]string, error)
 }
 
@@ -517,6 +518,17 @@ func (l *liveSession) UpdateProvider(name string, e tui.ProviderEntry) error {
 		return fmt.Errorf("此会话不支持修改 provider")
 	}
 	return fn(name, e)
+}
+
+// SetDefaultProvider 设为默认 provider（写配置 + 切换）。
+func (l *liveSession) SetDefaultProvider(name string) error {
+	l.mu.Lock()
+	fn := l.providerDefault
+	l.mu.Unlock()
+	if fn == nil {
+		return fmt.Errorf("此会话不支持修改 provider")
+	}
+	return fn(name)
 }
 
 // FetchModels 拉取网关的模型列表（配置 provider 时选模型用）。
