@@ -596,3 +596,46 @@ func TestREPLProviderSelectInvalid(t *testing.T) {
 		}
 	}
 }
+
+// /provider 列表末尾有"新增"项：列表为空时也能新增。
+// 空列表 → 只有 1 个选项（新增），输入 1 → 进入 add 流程。
+func TestREPLProviderAddViaMenuEmptyList(t *testing.T) {
+	fs := &fakeSession{mode: "default", boundary: "workspace"}
+	// 1 = 选"新增"；随后依次回答 name/base_url/model/key
+	input := "/provider\n1\nnewp\nhttps://x/v1\nm-x\nsk-123\n/quit\n"
+	r, out := newTestREPL(fs, input)
+	r.Loop(context.Background())
+
+	added := false
+	for _, c := range fs.commands {
+		if c == "AddProvider:newp" {
+			added = true
+		}
+	}
+	if !added {
+		t.Fatalf("空列表选新增应进入 add 流程并新增 newp，实际命令: %v", fs.commands)
+	}
+	if !strings.Contains(stripANSI(out.String()), "已新增") {
+		t.Errorf("应提示新增成功，实际:\n%s", stripANSI(out.String()))
+	}
+}
+
+// 有 2 个 provider 时，第 3 项是"新增"：输入 3 → add 流程。
+func TestREPLProviderAddViaMenuWithExisting(t *testing.T) {
+	fs := &fakeSession{mode: "default", boundary: "workspace",
+		providerList: []ProviderEntry{{Name: "a", Current: true}, {Name: "b"}}}
+	// 第3项=新增；回答 name/base_url/model/key
+	input := "/provider\n3\nc\nhttps://c/v1\nm-c\nsk-c\n/quit\n"
+	r, _ := newTestREPL(fs, input)
+	r.Loop(context.Background())
+
+	added := false
+	for _, c := range fs.commands {
+		if c == "AddProvider:c" {
+			added = true
+		}
+	}
+	if !added {
+		t.Fatalf("选第3项应新增 provider c，实际命令: %v", fs.commands)
+	}
+}

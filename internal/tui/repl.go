@@ -641,13 +641,9 @@ func (r *REPL) handleProvider(parts []string) {
 	switch sub {
 	case "":
 		list := r.Sess.ProviderList()
-		if len(list) == 0 {
-			fmt.Fprintln(r.out, style.FG(style.Muted, "尚未配置任何 provider。用 /provider add <名字> 新增。"))
-			return
-		}
-		fmt.Fprintln(r.out, style.FG(style.Accent, "已配置的 provider:"))
-		// 选项文本（用于 ↑↓ 菜单与数字兜底共用）。
-		opts := make([]string, len(list))
+		// 选项文本 = 已有 provider + 末尾「+ 新增供应商」。
+		// 空列表也进菜单，这样至少能选"新增"。
+		opts := make([]string, 0, len(list)+1)
 		curIdx := 0
 		for i, p := range list {
 			mark := "  "
@@ -659,38 +655,39 @@ func (r *REPL) handleProvider(parts []string) {
 			if p.HasKey {
 				keyState = "有 key"
 			}
-			opts[i] = fmt.Sprintf("%s%-14s %s · %s · %s",
-				mark, p.Name, p.Model, p.BaseURL, keyState)
+			opts = append(opts, fmt.Sprintf("%s%-14s %s · %s · %s",
+				mark, p.Name, p.Model, p.BaseURL, keyState))
+		}
+		addIdx := len(opts) // "新增"项的下标
+		opts = append(opts, "+ 新增供应商（填写 base_url / model / key）")
+
+		if len(list) == 0 {
+			fmt.Fprintln(r.out, style.FG(style.Muted, "尚未配置任何 provider。"))
+		} else {
+			fmt.Fprintln(r.out, style.FG(style.Accent, "已配置的 provider:"))
 		}
 
-		// 优先走逐键 ↑↓ 菜单（像 /mode 一样上下选）。不可用则退回数字输入。
-		if idx, ok := r.selectMenu("选择要切换的 provider（当前标 *）:", opts, curIdx); ok {
-			target := list[idx].Name
-			if list[idx].Current {
-				fmt.Fprintf(r.out, "%s\n", style.FG(style.Muted,
-					fmt.Sprintf("%q 已经是当前 provider", target)))
+		// 优先走逐键 ↑↓ 菜单。不可用则退回数字输入。
+		if idx, ok := r.selectMenu("选择要切换的 provider，或新增（当前标 *）:", opts, curIdx); ok {
+			if idx == addIdx {
+				r.providerAddFlow("") // 菜单新增：先问名字
 				return
 			}
-			if err := r.Sess.SwitchModel(target); err != nil {
-				fmt.Fprintf(r.out, "%s\n", style.FG(style.Error, "切换失败: "+err.Error()))
-				return
-			}
-			fmt.Fprintf(r.out, "%s\n", style.FG(style.Accent,
-				fmt.Sprintf("已切换到 provider %q", target)))
+			r.switchProviderAt(list, idx)
 			return
 		}
 
-		// 兜底：逐键菜单不可用（整行模式）→ 打印编号 + 数字选择。
+		// 兜底：整行模式 → 打印编号 + 数字选择（编号 0 或 N+1 = 新增）。
 		for i, o := range opts {
 			line := fmt.Sprintf("%d) %s", i+1, o)
-			if list[i].Current {
+			if i < len(list) && list[i].Current {
 				fmt.Fprintln(r.out, style.FG(style.Accent, line))
 			} else {
 				fmt.Fprintln(r.out, line)
 			}
 		}
 		fmt.Fprint(r.out, style.FG(style.Muted,
-			"输入编号切换 provider（回车跳过）: "))
+			fmt.Sprintf("输入编号切换/新增（1~%d，回车跳过）: ", len(opts))))
 		r.out.Flush()
 		var ans string
 		if err := r.readAnswer(&ans); err != nil {
@@ -701,77 +698,24 @@ func (r *REPL) handleProvider(parts []string) {
 		if ans == "" {
 			return
 		}
-		idx, perr := strconv.Atoi(ans)
-		if perr != nil || idx < 1 || idx > len(list) {
+		n, perr := strconv.Atoi(ans)
+		if perr != nil || n < 1 || n > len(opts) {
 			fmt.Fprintf(r.out, "%s\n", style.FG(style.Error,
-				fmt.Sprintf("无效选择 %q（应为 1~%d 的编号）", ans, len(list))))
+				fmt.Sprintf("无效选择 %q（应为 1~%d 的编号）", ans, len(opts))))
 			return
 		}
-		target := list[idx-1].Name
-		if list[idx-1].Current {
-			fmt.Fprintf(r.out, "%s\n", style.FG(style.Muted,
-				fmt.Sprintf("%q 已经是当前 provider", target)))
+		if n-1 == addIdx {
+			r.providerAddFlow("")
 			return
 		}
-		if err := r.Sess.SwitchModel(target); err != nil {
-			fmt.Fprintf(r.out, "%s\n", style.FG(style.Error, "切换失败: "+err.Error()))
-			return
-		}
-		fmt.Fprintf(r.out, "%s\n", style.FG(style.Accent,
-			fmt.Sprintf("已切换到 provider %q", target)))
+		r.switchProviderAt(list, n-1)
 
 	case "add":
 		if len(parts) < 3 {
 			fmt.Fprintln(r.out, "用法: /provider add <名字>")
 			return
 		}
-		name := parts[2]
-		// 若已存在，提示将覆盖。
-		for _, p := range r.Sess.ProviderList() {
-			if p.Name == name {
-				fmt.Fprintf(r.out, "%s\n", style.FG(style.Warn,
-					fmt.Sprintf("提示：provider %q 已存在，继续将覆盖其配置。", name)))
-			}
-		}
-		e := ProviderEntry{Name: name}
-		var err error
-		if e.BaseURL, err = r.askField("base_url（如 https://api.deepseek.com/v1）"); err != nil {
-			r.providerAbort(err)
-			return
-		}
-		if strings.TrimSpace(e.BaseURL) == "" {
-			fmt.Fprintln(r.out, style.FG(style.Error, "base_url 不能为空，已取消。"))
-			return
-		}
-		if e.Model, err = r.askField("model（如 deepseek-chat）"); err != nil {
-			r.providerAbort(err)
-			return
-		}
-		if strings.TrimSpace(e.Model) == "" {
-			fmt.Fprintln(r.out, style.FG(style.Error, "model 不能为空，已取消。"))
-			return
-		}
-		keyInput, err := r.askField("api_key（直接填 key；输入 @环境变量名 则用环境变量，如 @DEEPSEEK_API_KEY）")
-		if err != nil {
-			r.providerAbort(err)
-			return
-		}
-		keyInput = strings.TrimSpace(keyInput)
-		switch {
-		case keyInput == "":
-			fmt.Fprintln(r.out, style.FG(style.Error, "必须提供 api_key 或 @环境变量名，已取消。"))
-			return
-		case strings.HasPrefix(keyInput, "@"):
-			e.KeyEnv = strings.TrimPrefix(keyInput, "@")
-		default:
-			e.APIKey = keyInput
-		}
-		if err := r.Sess.AddProvider(e); err != nil {
-			fmt.Fprintf(r.out, "%s\n", style.FG(style.Error, "新增失败: "+err.Error()))
-			return
-		}
-		fmt.Fprintf(r.out, "%s\n", style.FG(style.Accent,
-			fmt.Sprintf("已新增 provider %q（模型 %s），已写入配置文件。用 /model %s 切换过去。", name, e.Model, name)))
+		r.providerAddFlow(parts[2])
 
 	case "rm", "remove", "del", "delete":
 		if len(parts) < 3 {
@@ -788,6 +732,89 @@ func (r *REPL) handleProvider(parts []string) {
 	default:
 		fmt.Fprintln(r.out, "用法: /provider [add <名字>|rm <名字>]")
 	}
+}
+
+// switchProviderAt 切换到 list[idx] 指定的 provider 并打印结果。
+func (r *REPL) switchProviderAt(list []ProviderEntry, idx int) {
+	if idx < 0 || idx >= len(list) {
+		return
+	}
+	target := list[idx].Name
+	if list[idx].Current {
+		fmt.Fprintf(r.out, "%s\n", style.FG(style.Muted,
+			fmt.Sprintf("%q 已经是当前 provider", target)))
+		return
+	}
+	if err := r.Sess.SwitchModel(target); err != nil {
+		fmt.Fprintf(r.out, "%s\n", style.FG(style.Error, "切换失败: "+err.Error()))
+		return
+	}
+	fmt.Fprintf(r.out, "%s\n", style.FG(style.Accent,
+		fmt.Sprintf("已切换到 provider %q", target)))
+}
+
+// providerAddFlow 交互式新增一个 provider（/provider add 与菜单"新增"共用）。
+// name 为空时先追问名字（菜单进入时走这条）。
+func (r *REPL) providerAddFlow(name string) {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		var err error
+		if name, err = r.askField("新 provider 名字（如 deepseek）"); err != nil {
+			r.providerAbort(err)
+			return
+		}
+		name = strings.TrimSpace(name)
+	}
+	if name == "" {
+		fmt.Fprintln(r.out, style.FG(style.Error, "名字不能为空，已取消。"))
+		return
+	}
+	// 若已存在，提示将覆盖。
+	for _, p := range r.Sess.ProviderList() {
+		if p.Name == name {
+			fmt.Fprintf(r.out, "%s\n", style.FG(style.Warn,
+				fmt.Sprintf("提示：provider %q 已存在，继续将覆盖其配置。", name)))
+		}
+	}
+	e := ProviderEntry{Name: name}
+	var err error
+	if e.BaseURL, err = r.askField("base_url（如 https://api.deepseek.com/v1）"); err != nil {
+		r.providerAbort(err)
+		return
+	}
+	if strings.TrimSpace(e.BaseURL) == "" {
+		fmt.Fprintln(r.out, style.FG(style.Error, "base_url 不能为空，已取消。"))
+		return
+	}
+	if e.Model, err = r.askField("model（如 deepseek-chat）"); err != nil {
+		r.providerAbort(err)
+		return
+	}
+	if strings.TrimSpace(e.Model) == "" {
+		fmt.Fprintln(r.out, style.FG(style.Error, "model 不能为空，已取消。"))
+		return
+	}
+	keyInput, err := r.askField("api_key（直接填 key；输入 @环境变量名 则用环境变量，如 @DEEPSEEK_API_KEY）")
+	if err != nil {
+		r.providerAbort(err)
+		return
+	}
+	keyInput = strings.TrimSpace(keyInput)
+	switch {
+	case keyInput == "":
+		fmt.Fprintln(r.out, style.FG(style.Error, "必须提供 api_key 或 @环境变量名，已取消。"))
+		return
+	case strings.HasPrefix(keyInput, "@"):
+		e.KeyEnv = strings.TrimPrefix(keyInput, "@")
+	default:
+		e.APIKey = keyInput
+	}
+	if err := r.Sess.AddProvider(e); err != nil {
+		fmt.Fprintf(r.out, "%s\n", style.FG(style.Error, "新增失败: "+err.Error()))
+		return
+	}
+	fmt.Fprintf(r.out, "%s\n", style.FG(style.Accent,
+		fmt.Sprintf("已新增 provider %q（模型 %s），已写入配置文件。用 /model %s 或 /provider 切换过去。", name, e.Model, name)))
 }
 
 // askField 打印提示并读取一行输入。
