@@ -74,3 +74,7 @@ duptest-*/
 /.perf-ws/
 /.scan-ws/
 .git-msg.tmp
+internal/tools/leak2-*/
+internal/tools/bashleak-*/
+internal/tools/.happy-bash-*/
+internal/tools/t6-*/
