@@ -7,11 +7,11 @@
 
 | 项目 | 数值 |
 |---|---|
-| 生产代码 | 72 文件 / 12,691 行（`cmd/` + `internal/`，不含 `tools/` 开发工具）|
-| 测试代码 | 178 文件 / 13,816 行 |
-| 测试用例 | 540 项（全部通过）|
+| 生产代码 | 73 文件 / 12,836 行（`cmd/` + `internal/`，不含 `tools/` 开发工具）|
+| 测试代码 | 179 文件 / 13,946 行 |
+| 测试用例 | 546 项（全部通过）|
 | 外部依赖 | **0**（`go.mod` 只有模块声明）|
-| 单二进制大小 | 10.21 MB |
+| 单二进制大小 | 10.22 MB |
 | 启动耗时 | happy 自身 **11 ms**（总耗时 238 ms，同环境最小 Go 程序 227 ms——差额才是自身开销）|
 | e2e 测试 | 通过（真实 mock SSE 服务器）|
 
@@ -263,8 +263,8 @@ pwsh -File tools\ab-sample.ps1
 
 | 项 | 数值 |
 |---|---|
-| 提交数 | 233 |
-| 测试用例 | 540 项全部通过 |
+| 提交数 | 236 |
+| 测试用例 | 546 项全部通过 |
 | 门禁 | 9 项全绿 |
 | 工作区 | 干净 |
 
@@ -459,3 +459,25 @@ deepseek。门禁 9/9 全绿（含 e2e）。
 **实测**（真实二进制，整行模式）：`/provider` → `3`（新增）→
 myprov/url/model/`@NEW_KEY` → 正确写入 `[providers.myprov]`，`api_key_env = NEW_KEY`，
 原有两个 provider 完好。门禁 9/9 全绿（含 e2e）。
+
+### 功能点 8（里程碑 185）：配置 provider 时从网关拉模型列表选
+
+**用户需求**：配置 provider 时 `model` 不该手打——要从网关拉全部模型让人选默认值。
+
+**为什么必须这样**：手打模型名正是此前 `model_not_found` 的根源（写成
+`deepseek/deepseek-v4.1-flash`，网关只认 `deepseek-v4.1-flash`）。从网关拉真实列表，
+这个错根本无从发生。
+
+**修**：
+- `openai.ListModels(ctx, baseURL, key)`：GET `{baseURL}/models`，兼容 OpenAI
+  `{"data":[{"id":...}]}` 与顶层数组两种格式，排序，20s 超时，401/403 明确报鉴权
+  错误，拿不到列表就报错（绝不静默返回空）。
+- add 流程顺序改为 **base_url → api_key → model**（拉列表需要先有 key 去鉴权）。
+  `chooseModel`：拉列表 → ↑↓ 菜单选 → 数字选 → 拉取失败**退回手输**（带明确警告）；
+  数字提示处直接回车也退回手输。
+
+**变异验证**：把 `return models[n-1]` 改成 `models[0]` → 
+`TestREPLProviderAddPicksModelFromList` 变红（✅捕获）。
+
+**实测**（真实网关 amr-link.open-design）：新增 provider 时**拉到 14 个模型**，
+选 `2` 写入 `model=deepseek-v4-flash`。门禁 9/9 全绿。
