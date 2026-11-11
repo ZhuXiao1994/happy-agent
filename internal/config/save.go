@@ -178,6 +178,9 @@ func renderProviderBlock(p ProviderConfig) []string {
 	if p.APIKey != "" {
 		b = append(b, `api_key = "`+p.APIKey+`"`)
 	}
+	if p.Disabled {
+		b = append(b, `disabled = true`)
+	}
 	return b
 }
 

@@ -59,6 +59,9 @@ type ProviderConfig struct {
 	APIKey      string // 直接填写（优先级低于 env）；合并后填充
 	ContextSize int
 	MaxOutput   int
+	// Disabled 为 true 时该 provider 被禁用（/provider 里可切换）。
+	// 用"禁用"而非"启用"，这样零值(未写该键)=启用，符合直觉。
+	Disabled bool
 }
 
 // Env 注入环境变量读取，便于测试。
@@ -297,6 +300,8 @@ func setKey(cfg *Config, section, key, val, path string, ln int) error {
 			p.ContextSize = atoiOr(p.ContextSize, val)
 		case "max_output":
 			p.MaxOutput = atoiOr(p.MaxOutput, val)
+		case "disabled":
+			p.Disabled = val == "true" || val == "1"
 		default:
 			return fmt.Errorf("%s:%d 未知配置项 %q（检查拼写）", path, ln, section+"."+key)
 		}

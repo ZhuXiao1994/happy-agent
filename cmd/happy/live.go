@@ -59,10 +59,12 @@ type liveSession struct {
 
 	// 供应商管理（里程碑 180）：/provider 命令用。
 	// 由 main 注入，读写 config.toml。
-	providerList   func() []tui.ProviderEntry
-	providerAdd    func(tui.ProviderEntry) error
-	providerRemove func(name string) error
-	fetchModels    func(baseURL, apiKey string) ([]string, error)
+	providerList    func() []tui.ProviderEntry
+	providerAdd     func(tui.ProviderEntry) error
+	providerRemove  func(name string) error
+	providerDisable func(name string, disabled bool) error
+	providerUpdate  func(name string, e tui.ProviderEntry) error
+	fetchModels     func(baseURL, apiKey string) ([]string, error)
 }
 
 // Run 执行一轮。goal 模式走判据循环（docs/14 §4.2）。
@@ -493,6 +495,28 @@ func (l *liveSession) RemoveProvider(name string) error {
 		return fmt.Errorf("此会话不支持配置 provider")
 	}
 	return fn(name)
+}
+
+// SetProviderDisabled 启用/禁用 provider（/provider 二级菜单）。
+func (l *liveSession) SetProviderDisabled(name string, disabled bool) error {
+	l.mu.Lock()
+	fn := l.providerDisable
+	l.mu.Unlock()
+	if fn == nil {
+		return fmt.Errorf("此会话不支持修改 provider")
+	}
+	return fn(name, disabled)
+}
+
+// UpdateProvider 编辑 provider 字段（/provider 二级菜单）。
+func (l *liveSession) UpdateProvider(name string, e tui.ProviderEntry) error {
+	l.mu.Lock()
+	fn := l.providerUpdate
+	l.mu.Unlock()
+	if fn == nil {
+		return fmt.Errorf("此会话不支持修改 provider")
+	}
+	return fn(name, e)
 }
 
 // FetchModels 拉取网关的模型列表（配置 provider 时选模型用）。

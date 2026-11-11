@@ -54,19 +54,24 @@ type Session interface {
 	AddProvider(e ProviderEntry) error
 	// RemoveProvider 删除一个 provider 配置（/provider rm）。
 	RemoveProvider(name string) error
+	// SetProviderDisabled 启用/禁用某个 provider（/provider 二级菜单）。
+	SetProviderDisabled(name string, disabled bool) error
+	// UpdateProvider 编辑某个 provider 的字段（base_url/model/key 等）。
+	UpdateProvider(name string, e ProviderEntry) error
 	// FetchModels 从指定网关拉取模型列表（配置 provider 时选模型用）。
 	FetchModels(baseURL, apiKey string) ([]string, error)
 }
 
 // ProviderEntry 是一个 provider 的概要，用于 /provider 展示与增删。
 type ProviderEntry struct {
-	Name    string
-	Model   string
-	BaseURL string
-	KeyEnv  string
-	APIKey  string // 仅新增时从交互输入携带；列表展示时为空
-	HasKey  bool   // 是否已配置 key（明文或环境变量可解析到）
-	Current bool   // 是否为当前使用的 provider
+	Name     string
+	Model    string
+	BaseURL  string
+	KeyEnv   string
+	APIKey   string // 仅新增时从交互输入携带；列表展示时为空
+	HasKey   bool   // 是否已配置 key（明文或环境变量可解析到）
+	Current  bool   // 是否为当前使用的 provider
+	Disabled bool   // 是否已禁用
 }
 
 // ModelStatusInfo 是 /model 命令的展示数据。
@@ -669,6 +674,9 @@ func (r *REPL) handleProvider(parts []string) {
 			if p.HasKey {
 				keyState = "有 key"
 			}
+			if p.Disabled {
+				keyState = "已禁用"
+			}
 			opts = append(opts, fmt.Sprintf("%s%-14s %s · %s · %s",
 				mark, p.Name, p.Model, p.BaseURL, keyState))
 		}
@@ -687,7 +695,7 @@ func (r *REPL) handleProvider(parts []string) {
 				r.providerAddFlow("") // 菜单新增：先问名字
 				return
 			}
-			r.switchProviderAt(list, idx)
+			r.providerActions(list, idx)
 			return
 		}
 
@@ -722,7 +730,7 @@ func (r *REPL) handleProvider(parts []string) {
 			r.providerAddFlow("")
 			return
 		}
-		r.switchProviderAt(list, n-1)
+		r.providerActions(list, n-1)
 
 	case "add":
 		if len(parts) < 3 {
@@ -746,6 +754,181 @@ func (r *REPL) handleProvider(parts []string) {
 	default:
 		fmt.Fprintln(r.out, "用法: /provider [add <名字>|rm <名字>]")
 	}
+}
+
+// providerActions 对一个选中的 provider 弹出二级操作菜单（里程碑 187）。
+//
+//  1. 启用/禁用   2. 编辑   3. 删除   4. 切换为当前（若尚非当前）
+//
+// 这就是"选中一个 provider → 回车 → 弹操作菜单"的维护闭环。
+func (r *REPL) providerActions(list []ProviderEntry, idx int) {
+	if idx < 0 || idx >= len(list) {
+		return
+	}
+	p := list[idx]
+	// 构造动作项（随状态变化）。
+	var labels []string
+	var actions []string // 与 labels 对应的动作标识
+	if !p.Current {
+		labels = append(labels, "切换为当前 provider")
+		actions = append(actions, "switch")
+	}
+	// 禁用/启用
+	if p.Disabled {
+		labels = append(labels, "启用（解除禁用）")
+		actions = append(actions, "enable")
+	} else {
+		labels = append(labels, "禁用")
+		actions = append(actions, "disable")
+	}
+	labels = append(labels, "编辑（base_url / model / key）")
+	actions = append(actions, "edit")
+	labels = append(labels, "删除")
+	actions = append(actions, "delete")
+	labels = append(labels, "取消")
+	actions = append(actions, "cancel")
+
+	title := fmt.Sprintf("provider %q：选择操作", p.Name)
+
+	// 优先 ↑↓ 菜单；否则数字。
+	chosen := -1
+	if i, ok := r.menu(title, labels, 0); ok {
+		chosen = i
+	} else {
+		for i, l := range labels {
+			fmt.Fprintf(r.out, "%d) %s\n", i+1, l)
+		}
+		fmt.Fprint(r.out, style.FG(style.Muted, "输入编号选择操作（回车跳过）: "))
+		r.out.Flush()
+		var ans string
+		if err := r.readAnswer(&ans); err != nil {
+			return
+		}
+		ans = strings.TrimSpace(ans)
+		if ans == "" {
+			return
+		}
+		n, perr := strconv.Atoi(ans)
+		if perr != nil || n < 1 || n > len(labels) {
+			fmt.Fprintf(r.out, "%s\n", style.FG(style.Error,
+				fmt.Sprintf("无效选择 %q（应为 1~%d）", ans, len(labels))))
+			return
+		}
+		chosen = n - 1
+	}
+	if chosen < 0 || chosen >= len(actions) {
+		return
+	}
+
+	switch actions[chosen] {
+	case "switch":
+		// 找原始下标（actions 可能少了 switch 项，需按名字切）。
+		r.switchProviderByName(p.Name, p.Current)
+	case "enable":
+		if err := r.Sess.SetProviderDisabled(p.Name, false); err != nil {
+			fmt.Fprintf(r.out, "%s\n", style.FG(style.Error, "启用失败: "+err.Error()))
+			return
+		}
+		fmt.Fprintf(r.out, "%s\n", style.FG(style.Accent,
+			fmt.Sprintf("已启用 provider %q", p.Name)))
+	case "disable":
+		if err := r.Sess.SetProviderDisabled(p.Name, true); err != nil {
+			fmt.Fprintf(r.out, "%s\n", style.FG(style.Error, "禁用失败: "+err.Error()))
+			return
+		}
+		fmt.Fprintf(r.out, "%s\n", style.FG(style.Accent,
+			fmt.Sprintf("已禁用 provider %q（可用 /provider 再启用）", p.Name)))
+	case "edit":
+		r.providerEditFlow(p)
+	case "delete":
+		// 删除需二次确认。
+		fmt.Fprintf(r.out, "%s", style.FG(style.Warn,
+			fmt.Sprintf("确认删除 provider %q ？输入 yes 确认：", p.Name)))
+		r.out.Flush()
+		var ans string
+		if err := r.readAnswer(&ans); err != nil || strings.TrimSpace(strings.ToLower(ans)) != "yes" {
+			fmt.Fprintln(r.out, style.FG(style.Muted, "已取消"))
+			r.out.Flush()
+			return
+		}
+		if err := r.Sess.RemoveProvider(p.Name); err != nil {
+			fmt.Fprintf(r.out, "%s\n", style.FG(style.Error, "删除失败: "+err.Error()))
+			return
+		}
+		fmt.Fprintf(r.out, "%s\n", style.FG(style.Accent,
+			fmt.Sprintf("已删除 provider %q", p.Name)))
+	}
+}
+
+// switchProviderByName 按名字切换（供二级菜单用）。
+func (r *REPL) switchProviderByName(name string, isCurrent bool) {
+	if isCurrent {
+		fmt.Fprintf(r.out, "%s\n", style.FG(style.Muted,
+			fmt.Sprintf("%q 已经是当前 provider", name)))
+		return
+	}
+	if err := r.Sess.SwitchModel(name); err != nil {
+		fmt.Fprintf(r.out, "%s\n", style.FG(style.Error, "切换失败: "+err.Error()))
+		return
+	}
+	fmt.Fprintf(r.out, "%s\n", style.FG(style.Accent,
+		fmt.Sprintf("已切换到 provider %q", name)))
+}
+
+// providerEditFlow 编辑一个已有 provider：逐项问，空回车保持原值。
+func (r *REPL) providerEditFlow(p ProviderEntry) {
+	fmt.Fprintln(r.out, style.FG(style.Muted, "（每项直接回车则保持原值）"))
+	e := ProviderEntry{}
+	if v, err := r.askFieldDefault("base_url", p.BaseURL); err != nil {
+		r.providerAbort(err)
+		return
+	} else {
+		e.BaseURL = v
+	}
+	if v, err := r.askFieldDefault("model", p.Model); err != nil {
+		r.providerAbort(err)
+		return
+	} else {
+		e.Model = v
+	}
+	// key：允许改明文 / 改环境变量 / 保持。
+	curKeyHint := "未设置"
+	if p.HasKey {
+		curKeyHint = "已设置"
+	}
+	kv, err := r.askField(fmt.Sprintf("api_key（当前%s；直接填空回车保持，填新值覆盖，@ENV 用环境变量）", curKeyHint))
+	if err != nil {
+		r.providerAbort(err)
+		return
+	}
+	if kv != "" {
+		if strings.HasPrefix(kv, "@") {
+			e.KeyEnv = strings.TrimPrefix(kv, "@")
+		} else {
+			e.APIKey = kv
+		}
+	}
+	if e.BaseURL == "" && e.Model == "" && e.APIKey == "" && e.KeyEnv == "" {
+		fmt.Fprintln(r.out, style.FG(style.Muted, "未做任何修改。"))
+		return
+	}
+	if err := r.Sess.UpdateProvider(p.Name, e); err != nil {
+		fmt.Fprintf(r.out, "%s\n", style.FG(style.Error, "保存失败: "+err.Error()))
+		return
+	}
+	fmt.Fprintf(r.out, "%s\n", style.FG(style.Accent,
+		fmt.Sprintf("已更新 provider %q", p.Name)))
+}
+
+// askFieldDefault 提示输入，空值返回空串（表示保持原值）。
+func (r *REPL) askFieldDefault(label, cur string) (string, error) {
+	fmt.Fprintf(r.out, "%s [%s]: ", style.FG(style.Muted, label), cur)
+	r.out.Flush()
+	var s string
+	if err := r.readAnswer(&s); err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(s), nil
 }
 
 // switchProviderAt 切换到 list[idx] 指定的 provider 并打印结果。

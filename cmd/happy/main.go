@@ -904,6 +904,72 @@ func run(args []string) int {
 	live.fetchModels = func(baseURL, apiKey string) ([]string, error) {
 		return openai.ListModels(context.Background(), baseURL, apiKey)
 	}
+	live.providerDisable = func(name string, disabled bool) error {
+		pc, ok := cfg.Providers[name]
+		if !ok {
+			return fmt.Errorf("没有名为 %q 的 provider", name)
+		}
+		if disabled && name == curProvName {
+			return fmt.Errorf("不能禁用当前正在使用的 provider %q（先用 /model 切走）", name)
+		}
+		pc.Disabled = disabled
+		if err := config.UpsertProvider(cfgPath, pc, false); err != nil {
+			return err
+		}
+		cfg.Providers[name] = pc
+		return nil
+	}
+	live.providerUpdate = func(name string, e tui.ProviderEntry) error {
+		pc, ok := cfg.Providers[name]
+		if !ok {
+			return fmt.Errorf("没有名为 %q 的 provider", name)
+		}
+		// 只覆盖用户改了的部分（空值保持原样）。
+		if e.BaseURL != "" {
+			pc.BaseURL = e.BaseURL
+		}
+		if e.Model != "" {
+			pc.Model = e.Model
+		}
+		if e.APIKey != "" {
+			pc.APIKey = e.APIKey
+			pc.APIKeyEnv = "" // 改成明文 key 时清掉旧的 env 引用
+		}
+		if e.KeyEnv != "" {
+			pc.APIKeyEnv = e.KeyEnv
+			pc.APIKey = "" // 改成 env 时清掉明文
+		}
+		if err := config.UpsertProvider(cfgPath, pc, false); err != nil {
+			return err
+		}
+		cfg.Providers[name] = pc
+		// 若改的正是当前 provider，重建 model/会话让改动立即生效。
+		if name == curProvName {
+			key := pc.APIKey
+			if pc.APIKeyEnv != "" {
+				if v := os.Getenv(pc.APIKeyEnv); v != "" {
+					key = v
+				}
+			}
+			np := openai.New(pc.BaseURL, key, pc.Model)
+			curModel = llm.AsModel(np, pc.Model)
+			cfg.Provider.BaseURL = pc.BaseURL
+			cfg.Provider.Model = pc.Model
+			cfg.Provider.APIKey = key
+			var carry []core.Message
+			live.mu.Lock()
+			if live.sess != nil {
+				carry = live.sess.History().Snapshot()
+			}
+			mode := live.mode
+			live.mu.Unlock()
+			ns := makeSess(mode, sink, carry)
+			live.mu.Lock()
+			live.sess = ns
+			live.mu.Unlock()
+		}
+		return nil
+	}
 	// goal 模式：判据变化时重建 session 的 system prompt（docs/14 §4.2）
 	live.onGoalSet = func(obj string) {
 		if obj == "" {

@@ -43,9 +43,15 @@ func TestBash_TimeoutKillsGrandchildren(t *testing.T) {
 	if runtime.GOOS != "windows" {
 		t.Skip("仅 Windows 有 PING.EXE 进程名语义")
 	}
-	// 先清掉可能已有的 PING.EXE（其它测试遗留），保证基线干净。
+	// 先清掉可能已有的 PING.EXE（其它测试/上一轮遗留），保证基线干净。
+	//
+	// 里程碑 187 修：原实现只对残留打警告、却仍用"绝对是否 >0"断言，导致
+	// 别的测试留下 ping 时本测试误判为"孙进程未清理"（flaky）。这里改为
+	// 测前真清理 + 确认基线为 0；清不掉就 skip（环境不允许，不是代码问题）。
+	exec.Command("cmd.exe", "/c", "taskkill /F /IM PING.EXE").Run()
+	time.Sleep(500 * time.Millisecond)
 	if base := countPing(t); base > 0 {
-		t.Logf("警告：测试前已有 %d 个 PING.EXE，孤儿计数可能不准", base)
+		t.Skipf("测前清理后仍有 %d 个 PING.EXE，无法建立干净基线，跳过", base)
 	}
 
 	dir := t.TempDir()

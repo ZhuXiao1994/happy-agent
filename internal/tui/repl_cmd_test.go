@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -41,6 +42,9 @@ type fakeSession struct {
 	fetchModelsErr    error
 	lastFetchURL      string
 	lastFetchKey      string
+	// /provider 二级菜单（禁用/编辑）。
+	disableErr error
+	updateErr  error
 }
 
 func (f *fakeSession) Run(ctx context.Context, text string) core.TurnResult {
@@ -107,6 +111,20 @@ func (f *fakeSession) FetchModels(baseURL, apiKey string) ([]string, error) {
 		return nil, f.fetchModelsErr
 	}
 	return f.fetchModelsResult, nil
+}
+func (f *fakeSession) SetProviderDisabled(name string, disabled bool) error {
+	f.commands = append(f.commands, fmt.Sprintf("SetDisabled:%s=%v", name, disabled))
+	if f.disableErr != nil {
+		return f.disableErr
+	}
+	return nil
+}
+func (f *fakeSession) UpdateProvider(name string, e ProviderEntry) error {
+	f.commands = append(f.commands, "UpdateProvider:"+name)
+	if f.updateErr != nil {
+		return f.updateErr
+	}
+	return nil
 }
 
 func newTestREPL(s Session, input string) (*REPL, *bytes.Buffer) {
@@ -576,8 +594,9 @@ func TestREPLProviderSelectByNumber(t *testing.T) {
 			{Name: "deepseek", Model: "deepseek-chat", Current: false},
 			{Name: "opendesign", Model: "m", Current: true},
 		}}
-	// 列表第 1 项是 deepseek；输入 "1" 回车切换。
-	r, out := newTestREPL(fs, "/provider\n1\n/quit\n")
+	// 列表第 1 项是 deepseek → 回车后弹操作菜单；
+	// deepseek 非当前，菜单第 1 项是"切换为当前" → 输入 1 切换。
+	r, out := newTestREPL(fs, "/provider\n1\n1\n/quit\n")
 	r.Loop(context.Background())
 
 	switched := false
@@ -587,10 +606,101 @@ func TestREPLProviderSelectByNumber(t *testing.T) {
 		}
 	}
 	if !switched {
-		t.Fatalf("输入编号 1 应切换到 deepseek，实际命令: %v", fs.commands)
+		t.Fatalf("选中 deepseek 再选切换应切换到 deepseek，实际命令: %v", fs.commands)
 	}
 	if !strings.Contains(stripANSI(out.String()), "已切换") {
 		t.Errorf("应提示切换成功，实际:\n%s", stripANSI(out.String()))
+	}
+}
+
+// 选中 provider 后菜单里选"删除"→ 二次确认 yes → 删除。
+func TestREPLProviderActionDelete(t *testing.T) {
+	fs := &fakeSession{mode: "default", boundary: "workspace",
+		providerList: []ProviderEntry{{Name: "a", Current: true}, {Name: "b"}}}
+	// 选第 2 项 b（非当前）→ 菜单：切换(1) 禁用(2) 编辑(3) 删除(4) 取消(5)
+	// 选 4 删除 → 确认 yes。
+	r, out := newTestREPL(fs, "/provider\n2\n4\nyes\n/quit\n")
+	r.Loop(context.Background())
+
+	removed := false
+	for _, c := range fs.commands {
+		if c == "RemoveProvider:b" {
+			removed = true
+		}
+	}
+	if !removed {
+		t.Fatalf("选删除应调用 RemoveProvider:b，实际命令: %v", fs.commands)
+	}
+	if !strings.Contains(stripANSI(out.String()), "已删除") {
+		t.Errorf("应提示删除成功，实际:\n%s", stripANSI(out.String()))
+	}
+}
+
+// 选中 provider 后菜单里选"禁用"→ 调用 SetProviderDisabled(true)。
+func TestREPLProviderActionDisable(t *testing.T) {
+	fs := &fakeSession{mode: "default", boundary: "workspace",
+		providerList: []ProviderEntry{{Name: "a", Current: true}, {Name: "b"}}}
+	// 选第 2 项 b（非当前）→ 菜单：切换(1) 禁用(2) 编辑(3) 删除(4) 取消(5)
+	// 选 2 禁用。
+	r, out := newTestREPL(fs, "/provider\n2\n2\n/quit\n")
+	r.Loop(context.Background())
+
+	disabled := false
+	for _, c := range fs.commands {
+		if c == "SetDisabled:b=true" {
+			disabled = true
+		}
+	}
+	if !disabled {
+		t.Fatalf("选禁用应调用 SetProviderDisabled(b,true)，实际命令: %v", fs.commands)
+	}
+	if !strings.Contains(stripANSI(out.String()), "已禁用") {
+		t.Errorf("应提示已禁用，实际:\n%s", stripANSI(out.String()))
+	}
+}
+
+// 已禁用的 provider 在菜单里显示"启用"而不是"禁用"。
+func TestREPLProviderActionEnable(t *testing.T) {
+	fs := &fakeSession{mode: "default", boundary: "workspace",
+		providerList: []ProviderEntry{{Name: "a", Current: true}, {Name: "b", Disabled: true}}}
+	// 选第 2 项 b（已禁用、非当前）→ 菜单：切换(1) 启用(2) 编辑(3) 删除(4) 取消(5)
+	r, out := newTestREPL(fs, "/provider\n2\n2\n/quit\n")
+	r.Loop(context.Background())
+
+	enabled := false
+	for _, c := range fs.commands {
+		if c == "SetDisabled:b=false" {
+			enabled = true
+		}
+	}
+	if !enabled {
+		t.Fatalf("已禁用的项菜单应是启用并调用 SetProviderDisabled(b,false)，实际命令: %v", fs.commands)
+	}
+	if !strings.Contains(stripANSI(out.String()), "已启用") {
+		t.Errorf("应提示已启用，实际:\n%s", stripANSI(out.String()))
+	}
+}
+
+// 选中 provider 后选"编辑"，改 model，空回车保持其它项。
+func TestREPLProviderActionEdit(t *testing.T) {
+	fs := &fakeSession{mode: "default", boundary: "workspace",
+		providerList: []ProviderEntry{{Name: "a", Current: true, Model: "old-m", BaseURL: "https://a"},
+			{Name: "b", Model: "b-m", BaseURL: "https://b"}}}
+	// 选第 2 项 b → 菜单选 3 编辑 → base_url 空回车(保持) → model 填 new-m → key 空回车(保持)
+	r, out := newTestREPL(fs, "/provider\n2\n3\n\nnew-m\n\n/quit\n")
+	r.Loop(context.Background())
+
+	updated := false
+	for _, c := range fs.commands {
+		if c == "UpdateProvider:b" {
+			updated = true
+		}
+	}
+	if !updated {
+		t.Fatalf("编辑应调用 UpdateProvider:b，实际命令: %v", fs.commands)
+	}
+	if !strings.Contains(stripANSI(out.String()), "已更新") {
+		t.Errorf("应提示已更新，实际:\n%s", stripANSI(out.String()))
 	}
 }
 
@@ -684,13 +794,19 @@ func TestREPLProviderAddViaMenuFn(t *testing.T) {
 	}
 }
 
-// 逐键菜单路径：注入 menuFn 选中某个 provider，验证切换。
+// 逐键菜单路径：注入 menuFn 选中某个 provider，再在操作菜单选"切换"。
 func TestREPLProviderSwitchViaMenuFn(t *testing.T) {
 	fs := &fakeSession{mode: "default", boundary: "workspace",
 		providerList: []ProviderEntry{{Name: "a", Current: true}, {Name: "b"}}}
 	r, _ := newTestREPL(fs, "/provider\n/quit\n")
+	call := 0
 	r.menuFn = func(title string, options []string, def int) (int, bool) {
-		return 1, true // 选中第 2 项 b（非当前）
+		call++
+		if call == 1 {
+			return 1, true // 列表里选第 2 项 b
+		}
+		// 第二次是 b 的操作菜单；b 非当前 → 第 0 项是"切换为当前"。
+		return 0, true
 	}
 	r.Loop(context.Background())
 
@@ -701,7 +817,7 @@ func TestREPLProviderSwitchViaMenuFn(t *testing.T) {
 		}
 	}
 	if !switched {
-		t.Fatalf("菜单选中 b 应切换到 b，实际命令: %v", fs.commands)
+		t.Fatalf("菜单选中 b 再选切换应切换到 b，实际命令: %v", fs.commands)
 	}
 }
 
