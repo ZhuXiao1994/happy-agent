@@ -94,6 +94,7 @@
 | 86 | **配 provider 要手打模型名** | 手打正是 model_not_found 的根源（前缀笔误）。修：`openai.ListModels` 拉 `/models`，add 流程改为 base_url→key→model，`chooseModel` 从列表菜单/编号选，失败回退手输 | 185 |
 | 87 | **拉模型列表 EOF** | 有些网关不实现 `/v1/models` 直接断连；且裸 http.Client 不走代理。修：多端点（/v1/models → /models）+ 每端点重试2次 + 鉴权短路 + 改用 newHTTPClient（走 ProxyFromEnvironment）；失败仍手输兜底 | 186 |
 | 88 | **/provider 选中即切换、无法维护** | 选中 provider 只能切过去，不能编辑/禁用/删除。修：选中弹二级菜单（切换/禁用启用/编辑/删除+确认/取消）；ProviderConfig 加 Disabled；顺带修 TestBash_TimeoutKillsGrandchildren 的基线残留 flaky | 187 |
+| 89 | **"没有弹窗"其实是旧二进制 + 加设为默认** | 用户跑 23:19 的 happy.exe，操作菜单 23:41 才提交；且进程锁着文件无法重建。修：happy-new.exe 绕过；操作菜单加"设为默认供应商"（写 default_provider + 切换）。教训：交付前核对二进制时间戳 vs 最新提交 | 188 |
 
 ## 里程碑 1 · 第 2 周结束 —— 已达成
 
