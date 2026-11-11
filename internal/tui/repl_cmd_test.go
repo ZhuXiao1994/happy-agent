@@ -639,3 +639,53 @@ func TestREPLProviderAddViaMenuWithExisting(t *testing.T) {
 		t.Fatalf("选第3项应新增 provider c，实际命令: %v", fs.commands)
 	}
 }
+
+// 逐键菜单路径：注入 menuFn 选中"新增"项，验证会进入 add 流程。
+// （真实 selectMenu 依赖 console，测试环境跑不到，所以用注入覆盖这条分支。）
+func TestREPLProviderAddViaMenuFn(t *testing.T) {
+	fs := &fakeSession{mode: "default", boundary: "workspace",
+		providerList: []ProviderEntry{{Name: "a", Current: true}, {Name: "b"}}}
+	// 2 个 provider → opts=[a,b,+新增]，addIdx=2。注入菜单直接返回新增项。
+	// 随后 add 流程从 input 读 name/url/model/key。
+	input := "/provider\nz\nhttps://z/v1\nm-z\nsk-z\n/quit\n"
+	r, _ := newTestREPL(fs, input)
+	r.menuFn = func(title string, options []string, def int) (int, bool) {
+		// 断言最后一项确实是"新增"。
+		if len(options) != 3 || !strings.Contains(options[2], "新增") {
+			t.Fatalf("菜单应有 3 项且末项为新增，实得 %v", options)
+		}
+		return 2, true // 选中"新增"
+	}
+	r.Loop(context.Background())
+
+	added := false
+	for _, c := range fs.commands {
+		if c == "AddProvider:z" {
+			added = true
+		}
+	}
+	if !added {
+		t.Fatalf("菜单选中新增应进入 add 并新增 z，实际命令: %v", fs.commands)
+	}
+}
+
+// 逐键菜单路径：注入 menuFn 选中某个 provider，验证切换。
+func TestREPLProviderSwitchViaMenuFn(t *testing.T) {
+	fs := &fakeSession{mode: "default", boundary: "workspace",
+		providerList: []ProviderEntry{{Name: "a", Current: true}, {Name: "b"}}}
+	r, _ := newTestREPL(fs, "/provider\n/quit\n")
+	r.menuFn = func(title string, options []string, def int) (int, bool) {
+		return 1, true // 选中第 2 项 b（非当前）
+	}
+	r.Loop(context.Background())
+
+	switched := false
+	for _, c := range fs.commands {
+		if c == "SwitchModel:b" {
+			switched = true
+		}
+	}
+	if !switched {
+		t.Fatalf("菜单选中 b 应切换到 b，实际命令: %v", fs.commands)
+	}
+}

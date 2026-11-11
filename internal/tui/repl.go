@@ -113,8 +113,20 @@ type REPL struct {
 	// 测试构造的 REPL 默认 false，走整行读取（可用管道喂输入）。
 	interactive bool
 
+	// menuFn 可替换"↑↓ 菜单"的实现，供测试注入（逐键菜单无法在测试环境跑）。
+	// 为 nil 时用平台默认 selectMenu。
+	menuFn func(title string, options []string, def int) (int, bool)
+
 	out *bufio.Writer
 	in  *bufio.Reader
+}
+
+// menu 调用可注入的菜单实现；未注入则用平台 selectMenu。
+func (r *REPL) menu(title string, options []string, def int) (int, bool) {
+	if r.menuFn != nil {
+		return r.menuFn(title, options, def)
+	}
+	return r.selectMenu(title, options, def)
 }
 
 // New 创建 REPL。
@@ -668,7 +680,7 @@ func (r *REPL) handleProvider(parts []string) {
 		}
 
 		// 优先走逐键 ↑↓ 菜单。不可用则退回数字输入。
-		if idx, ok := r.selectMenu("选择要切换的 provider，或新增（当前标 *）:", opts, curIdx); ok {
+		if idx, ok := r.menu("选择要切换的 provider，或新增（当前标 *）:", opts, curIdx); ok {
 			if idx == addIdx {
 				r.providerAddFlow("") // 菜单新增：先问名字
 				return
