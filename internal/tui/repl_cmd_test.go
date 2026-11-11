@@ -36,6 +36,11 @@ type fakeSession struct {
 	providerList   []ProviderEntry
 	providerAddErr error
 	providerRmErr  error
+	// 模型列表拉取（配置 provider 时选模型用）。
+	fetchModelsResult []string
+	fetchModelsErr    error
+	lastFetchURL      string
+	lastFetchKey      string
 }
 
 func (f *fakeSession) Run(ctx context.Context, text string) core.TurnResult {
@@ -94,6 +99,14 @@ func (f *fakeSession) RemoveProvider(name string) error {
 		return f.providerRmErr
 	}
 	return nil
+}
+func (f *fakeSession) FetchModels(baseURL, apiKey string) ([]string, error) {
+	f.lastFetchURL = baseURL
+	f.lastFetchKey = apiKey
+	if f.fetchModelsErr != nil {
+		return nil, f.fetchModelsErr
+	}
+	return f.fetchModelsResult, nil
 }
 
 func newTestREPL(s Session, input string) (*REPL, *bytes.Buffer) {
@@ -479,11 +492,12 @@ func TestREPLProviderList(t *testing.T) {
 	}
 }
 
-// /provider add <名字>：交互问 base_url/model/key，成功写入。
+// /provider add <名字>：交互问 base_url/key，然后拉模型列表（这里 fake 无列表
+// → 回退手输 model）。
 func TestREPLProviderAdd(t *testing.T) {
 	fs := &fakeSession{mode: "default", boundary: "workspace"}
-	// 三行依次回答 base_url、model、api_key
-	input := "/provider add myprov\nhttps://x/v1\nmodel-x\nsk-abc123\n/quit\n"
+	// 顺序：base_url → api_key →（无模型列表→手输 model）
+	input := "/provider add myprov\nhttps://x/v1\nsk-abc123\nmodel-x\n/quit\n"
 	r, out := newTestREPL(fs, input)
 	r.Loop(context.Background())
 
@@ -505,7 +519,8 @@ func TestREPLProviderAdd(t *testing.T) {
 // /provider add 用 @环境变量 时走 KeyEnv 而非明文。
 func TestREPLProviderAddKeyEnv(t *testing.T) {
 	fs := &fakeSession{mode: "default", boundary: "workspace"}
-	input := "/provider add p2\nhttps://x/v1\nm\n@MY_KEY\n/quit\n"
+	// 顺序：base_url → @KEY →（无模型列表→手输 model）
+	input := "/provider add p2\nhttps://x/v1\n@MY_KEY\nm\n/quit\n"
 	r, _ := newTestREPL(fs, input)
 	r.Loop(context.Background())
 
@@ -601,8 +616,8 @@ func TestREPLProviderSelectInvalid(t *testing.T) {
 // 空列表 → 只有 1 个选项（新增），输入 1 → 进入 add 流程。
 func TestREPLProviderAddViaMenuEmptyList(t *testing.T) {
 	fs := &fakeSession{mode: "default", boundary: "workspace"}
-	// 1 = 选"新增"；随后依次回答 name/base_url/model/key
-	input := "/provider\n1\nnewp\nhttps://x/v1\nm-x\nsk-123\n/quit\n"
+	// 1 = 选"新增"；随后依次回答 name/base_url/key，再手输 model（fake 无列表）
+	input := "/provider\n1\nnewp\nhttps://x/v1\nsk-123\nm-x\n/quit\n"
 	r, out := newTestREPL(fs, input)
 	r.Loop(context.Background())
 
@@ -624,8 +639,8 @@ func TestREPLProviderAddViaMenuEmptyList(t *testing.T) {
 func TestREPLProviderAddViaMenuWithExisting(t *testing.T) {
 	fs := &fakeSession{mode: "default", boundary: "workspace",
 		providerList: []ProviderEntry{{Name: "a", Current: true}, {Name: "b"}}}
-	// 第3项=新增；回答 name/base_url/model/key
-	input := "/provider\n3\nc\nhttps://c/v1\nm-c\nsk-c\n/quit\n"
+	// 第3项=新增；回答 name/base_url/key，再手输 model
+	input := "/provider\n3\nc\nhttps://c/v1\nsk-c\nm-c\n/quit\n"
 	r, _ := newTestREPL(fs, input)
 	r.Loop(context.Background())
 
@@ -646,8 +661,8 @@ func TestREPLProviderAddViaMenuFn(t *testing.T) {
 	fs := &fakeSession{mode: "default", boundary: "workspace",
 		providerList: []ProviderEntry{{Name: "a", Current: true}, {Name: "b"}}}
 	// 2 个 provider → opts=[a,b,+新增]，addIdx=2。注入菜单直接返回新增项。
-	// 随后 add 流程从 input 读 name/url/model/key。
-	input := "/provider\nz\nhttps://z/v1\nm-z\nsk-z\n/quit\n"
+	// 随后 add 流程从 input 读 name/url/key，再手输 model。
+	input := "/provider\nz\nhttps://z/v1\nsk-z\nm-z\n/quit\n"
 	r, _ := newTestREPL(fs, input)
 	r.menuFn = func(title string, options []string, def int) (int, bool) {
 		// 断言最后一项确实是"新增"。
@@ -689,3 +704,53 @@ func TestREPLProviderSwitchViaMenuFn(t *testing.T) {
 		t.Fatalf("菜单选中 b 应切换到 b，实际命令: %v", fs.commands)
 	}
 }
+
+// 配置 provider 时从拉取的模型列表里选，而不是手打模型名。
+func TestREPLProviderAddPicksModelFromList(t *testing.T) {
+	fs := &fakeSession{mode: "default", boundary: "workspace",
+		fetchModelsResult: []string{"deepseek-chat", "deepseek-reasoner", "deepseek-v4.1-flash"}}
+	// 顺序：name → base_url → key → 输入编号 3 选 deepseek-v4.1-flash
+	input := "/provider add p\nhttps://x/v1\nsk-k\n3\n/quit\n"
+	r, out := newTestREPL(fs, input)
+	r.Loop(context.Background())
+
+	// 应把选中的模型写进 provider。
+	if len(fs.providerList) == 0 {
+		t.Fatalf("应新增 provider，实际:\n%s", stripANSI(out.String()))
+	}
+	last := fs.providerList[len(fs.providerList)-1]
+	if last.Model != "deepseek-v4.1-flash" {
+		t.Errorf("应选中第3项 deepseek-v4.1-flash，实得 %q", last.Model)
+	}
+	// 应把用户输入的 base_url 传给拉取。
+	if fs.lastFetchURL != "https://x/v1" {
+		t.Errorf("拉取应使用 base_url=https://x/v1，实得 %q", fs.lastFetchURL)
+	}
+	if fs.lastFetchKey != "sk-k" {
+		t.Errorf("拉取应使用输入的 key，实得 %q", fs.lastFetchKey)
+	}
+}
+
+// 模型列表拉取失败时回退手输。
+func TestREPLProviderAddModelFetchFailsFallback(t *testing.T) {
+	fs := &fakeSession{mode: "default", boundary: "workspace",
+		fetchModelsErr: errFake}
+	// name → url → key → 手输 model
+	input := "/provider add p\nhttps://x/v1\nsk-k\nmanual-model\n/quit\n"
+	r, out := newTestREPL(fs, input)
+	r.Loop(context.Background())
+
+	if len(fs.providerList) == 0 {
+		t.Fatalf("拉取失败应回退手输并成功新增，实际:\n%s", stripANSI(out.String()))
+	}
+	last := fs.providerList[len(fs.providerList)-1]
+	if last.Model != "manual-model" {
+		t.Errorf("应使用手输 model=manual-model，实得 %q", last.Model)
+	}
+	got := stripANSI(out.String())
+	if !strings.Contains(got, "拉取模型列表失败") {
+		t.Errorf("应提示拉取失败，实际:\n%s", got)
+	}
+}
+
+var errFake = errors.New("network unreachable")

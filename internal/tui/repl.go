@@ -54,6 +54,8 @@ type Session interface {
 	AddProvider(e ProviderEntry) error
 	// RemoveProvider 删除一个 provider 配置（/provider rm）。
 	RemoveProvider(name string) error
+	// FetchModels 从指定网关拉取模型列表（配置 provider 时选模型用）。
+	FetchModels(baseURL, apiKey string) ([]string, error)
 }
 
 // ProviderEntry 是一个 provider 的概要，用于 /provider 展示与增删。
@@ -790,20 +792,14 @@ func (r *REPL) providerAddFlow(name string) {
 	}
 	e := ProviderEntry{Name: name}
 	var err error
+	// 顺序：base_url → key → 拉模型列表选 → 保存。
+	// key 放在 model 之前，因为拉模型列表需要先有 key 去鉴权。
 	if e.BaseURL, err = r.askField("base_url（如 https://api.deepseek.com/v1）"); err != nil {
 		r.providerAbort(err)
 		return
 	}
 	if strings.TrimSpace(e.BaseURL) == "" {
 		fmt.Fprintln(r.out, style.FG(style.Error, "base_url 不能为空，已取消。"))
-		return
-	}
-	if e.Model, err = r.askField("model（如 deepseek-chat）"); err != nil {
-		r.providerAbort(err)
-		return
-	}
-	if strings.TrimSpace(e.Model) == "" {
-		fmt.Fprintln(r.out, style.FG(style.Error, "model 不能为空，已取消。"))
 		return
 	}
 	keyInput, err := r.askField("api_key（直接填 key；输入 @环境变量名 则用环境变量，如 @DEEPSEEK_API_KEY）")
@@ -821,12 +817,74 @@ func (r *REPL) providerAddFlow(name string) {
 	default:
 		e.APIKey = keyInput
 	}
+	// 拉模型列表让人选（不再手打模型名）。
+	e.Model = r.chooseModel(e.BaseURL, e.APIKey, e.KeyEnv)
+	if strings.TrimSpace(e.Model) == "" {
+		fmt.Fprintln(r.out, style.FG(style.Error, "未选择模型，已取消。"))
+		return
+	}
 	if err := r.Sess.AddProvider(e); err != nil {
 		fmt.Fprintf(r.out, "%s\n", style.FG(style.Error, "新增失败: "+err.Error()))
 		return
 	}
 	fmt.Fprintf(r.out, "%s\n", style.FG(style.Accent,
 		fmt.Sprintf("已新增 provider %q（模型 %s），已写入配置文件。用 /model %s 或 /provider 切换过去。", name, e.Model, name)))
+}
+
+// chooseModel 拉取网关模型列表让人选；拉取失败则退回手输。
+// apiKey 可能为空（用环境变量），此时拉列表可能鉴权失败，也回退手输。
+func (r *REPL) chooseModel(baseURL, apiKey, keyEnv string) string {
+	// 若 key 来自环境变量，取出实际值用于拉列表。
+	if apiKey == "" && keyEnv != "" {
+		apiKey = os.Getenv(keyEnv)
+	}
+	fmt.Fprint(r.out, style.FG(style.Muted, "正在拉取模型列表… "))
+	r.out.Flush()
+	models, err := r.Sess.FetchModels(baseURL, apiKey)
+	if err != nil || len(models) == 0 {
+		if err != nil {
+			fmt.Fprintf(r.out, "\n%s\n", style.FG(style.Warn,
+				"拉取模型列表失败: "+err.Error()))
+		} else {
+			fmt.Fprintln(r.out)
+		}
+		fmt.Fprintln(r.out, style.FG(style.Muted, "改为手动输入模型名（可用 /provider 之后调整）。"))
+		m, ferr := r.askField("model（如 deepseek-chat）")
+		if ferr != nil {
+			return ""
+		}
+		return strings.TrimSpace(m)
+	}
+	fmt.Fprintln(r.out, style.FG(style.Muted, fmt.Sprintf("拉到 %d 个模型，请选择：", len(models))))
+
+	// 优先 ↑↓ 菜单；不可用则数字选择；再不行手输。
+	if idx, ok := r.menu("选择模型:", models, 0); ok {
+		return models[idx]
+	}
+	for i, m := range models {
+		fmt.Fprintf(r.out, "%d) %s\n", i+1, m)
+	}
+	fmt.Fprint(r.out, style.FG(style.Muted, fmt.Sprintf("输入编号选择模型（1~%d，直接回车则手输）: ", len(models))))
+	r.out.Flush()
+	var ans string
+	if err := r.readAnswer(&ans); err != nil {
+		return ""
+	}
+	ans = strings.TrimSpace(ans)
+	if ans == "" {
+		m, ferr := r.askField("model（如 deepseek-chat）")
+		if ferr != nil {
+			return ""
+		}
+		return strings.TrimSpace(m)
+	}
+	n, perr := strconv.Atoi(ans)
+	if perr != nil || n < 1 || n > len(models) {
+		fmt.Fprintf(r.out, "%s\n", style.FG(style.Error,
+			fmt.Sprintf("无效选择 %q（应为 1~%d）", ans, len(models))))
+		return ""
+	}
+	return models[n-1]
 }
 
 // askField 打印提示并读取一行输入。

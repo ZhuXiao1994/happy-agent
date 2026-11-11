@@ -62,6 +62,7 @@ type liveSession struct {
 	providerList   func() []tui.ProviderEntry
 	providerAdd    func(tui.ProviderEntry) error
 	providerRemove func(name string) error
+	fetchModels    func(baseURL, apiKey string) ([]string, error)
 }
 
 // Run 执行一轮。goal 模式走判据循环（docs/14 §4.2）。
@@ -492,6 +493,17 @@ func (l *liveSession) RemoveProvider(name string) error {
 		return fmt.Errorf("此会话不支持配置 provider")
 	}
 	return fn(name)
+}
+
+// FetchModels 拉取网关的模型列表（配置 provider 时选模型用）。
+func (l *liveSession) FetchModels(baseURL, apiKey string) ([]string, error) {
+	l.mu.Lock()
+	fn := l.fetchModels
+	l.mu.Unlock()
+	if fn == nil {
+		return nil, fmt.Errorf("此会话不支持拉取模型列表")
+	}
+	return fn(baseURL, apiKey)
 }
 
 // PendingChanges 返回本会话尚未回滚的改动（/diff 用）。

@@ -1,0 +1,19 @@
+feat(tui): pick model from the gateway's model list when configuring a provider
+
+User: configuring a provider should not require typing the model name by hand -
+it should pull all models from the gateway and let you choose. Hand-typing is
+exactly what caused the earlier model_not_found (deepseek/ prefix typo).
+
+- openai.ListModels(ctx, baseURL, key): GET {baseURL}/models, parses the
+  OpenAI data[].id shape and a flat array, sorts, 20s timeout, explicit 401/403
+  message, and errors (never silently empty) when no list is found.
+- add-flow order changed to base_url -> api_key -> model, because fetching the
+  list needs the key first. New chooseModel(): fetch list, prefer the up/down
+  menu, fall back to numbered selection, and if the fetch fails fall back to
+  manual entry (with a clear warning). Blank Enter at the number prompt also
+  falls back to manual entry.
+- Session gains FetchModels(baseURL, apiKey); wired in main to openai.ListModels.
+
+Verified against the real gateway: adding a provider pulled all 14 models and
+picking #2 wrote model=deepseek-v4-flash. Tests cover the OpenAI and flat-array
+formats, 401, empty-list error, choosing by number, and fetch-failure fallback.

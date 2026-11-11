@@ -901,6 +901,9 @@ func run(args []string) int {
 		delete(cfg.Providers, name)
 		return nil
 	}
+	live.fetchModels = func(baseURL, apiKey string) ([]string, error) {
+		return openai.ListModels(context.Background(), baseURL, apiKey)
+	}
 	// goal 模式：判据变化时重建 session 的 system prompt（docs/14 §4.2）
 	live.onGoalSet = func(obj string) {
 		if obj == "" {
