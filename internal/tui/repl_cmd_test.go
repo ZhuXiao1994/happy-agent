@@ -17,6 +17,7 @@ type fakeSession struct {
 	mode     string
 	boundary string
 	pojia    bool
+	thinking string // 思考深度（/think 测试用）
 	commands []string
 	// sessions 非空时 /sessions 会列出它们——
 	// 里程碑 144 的提示行只在**有会话时**才打印，
@@ -54,6 +55,11 @@ func (f *fakeSession) Run(ctx context.Context, text string) core.TurnResult {
 }
 func (f *fakeSession) SetMode(m string) { f.commands = append(f.commands, "SetMode:"+m); f.mode = m }
 func (f *fakeSession) Mode() string     { return f.mode }
+func (f *fakeSession) SetThinking(level string) {
+	f.thinking = level
+	f.commands = append(f.commands, "SetThinking:"+level)
+}
+func (f *fakeSession) Thinking() string { return f.thinking }
 func (f *fakeSession) SetBoundary(b string) {
 	f.commands = append(f.commands, "SetBoundary:"+b)
 	f.boundary = b
@@ -68,6 +74,14 @@ func (f *fakeSession) CleanSnapshots() (int, int64)    { return 0, 0 }
 func (f *fakeSession) SnapshotError() error            { return nil }
 func (f *fakeSession) RecordError() error              { return nil }
 func (f *fakeSession) Sessions() []SessionInfo         { return f.sessions }
+func (f *fakeSession) NewSession() error {
+	f.commands = append(f.commands, "NewSession")
+	return nil
+}
+func (f *fakeSession) DeleteSessions(prefixes []string) ([]string, error) {
+	f.commands = append(f.commands, "DeleteSessions:"+strings.Join(prefixes, ","))
+	return prefixes, nil
+}
 func (f *fakeSession) Resume(prefix string) error      { return f.resumeErr }
 func (f *fakeSession) SetGoalObjective(obj string)     { f.commands = append(f.commands, "SetGoal:"+obj) }
 func (f *fakeSession) PojiaStats() PojiaStatsInfo      { return PojiaStatsInfo{} }
@@ -901,3 +915,202 @@ func TestREPLProviderAddModelFetchFailsFallback(t *testing.T) {
 }
 
 var errFake = errors.New("network unreachable")
+
+// 无参 /mode 走逐键菜单：注入 menuFn 选中某项应切换模式。
+// 里程碑 188：/mode 无参改成和 /provider 一致的交互菜单。
+func TestREPLModeMenuSelects(t *testing.T) {
+	fs := &fakeSession{mode: "default", boundary: "workspace"}
+	r, out := newTestREPL(fs, "/mode\n/quit\n")
+	var seenTitle string
+	r.menuFn = func(title string, options []string, def int) (int, bool) {
+		seenTitle = title
+		// modeChoices = plan,default,yolo,goal → 选 2 (yolo)
+		return 2, true
+	}
+	r.Loop(context.Background())
+
+	if !strings.Contains(seenTitle, "选择模式") {
+		t.Errorf("菜单标题应包含“选择模式”，实际: %q", seenTitle)
+	}
+	if fs.mode != "yolo" {
+		t.Errorf("应切换到 yolo，实际 %q", fs.mode)
+	}
+	if !strings.Contains(out.String(), "模式已切换为 yolo") {
+		t.Errorf("应提示已切换，实际输出:\n%s", out.String())
+	}
+}
+
+// 无参 /mode 菜单不可用（menuFn 返回 ok=false）→ 退回数字选择。
+func TestREPLModeMenuFallsBackToNumber(t *testing.T) {
+	fs := &fakeSession{mode: "default", boundary: "workspace"}
+	// 菜单不可用，随后输入 “1”(plan) 切换。
+	r, out := newTestREPL(fs, "/mode\n1\n/quit\n")
+	r.menuFn = func(title string, options []string, def int) (int, bool) {
+		return 0, false // 菜单不可用，走数字兜底
+	}
+	r.Loop(context.Background())
+
+	if fs.mode != "plan" {
+		t.Errorf("数字 1 应切到 plan，实际 %q", fs.mode)
+	}
+	if !strings.Contains(out.String(), "模式已切换为 plan") {
+		t.Errorf("应提示已切换，实际输出:\n%s", out.String())
+	}
+}
+
+// 无参 /mode 菜单路径选 goal：应切换并设置 awaitGoalCriteria（追问判据），
+// 随后下一条消息被当作判据。这里只验证切到 goal 且提示追问。
+func TestREPLModeMenuGoalAsksCriteria(t *testing.T) {
+	fs := &fakeSession{mode: "default", boundary: "workspace"}
+	r, out := newTestREPL(fs, "/mode\n/quit\n")
+	r.menuFn = func(title string, options []string, def int) (int, bool) {
+		return 3, true // goal
+	}
+	r.Loop(context.Background())
+
+	if fs.mode != "goal" {
+		t.Errorf("应切到 goal，实际 %q", fs.mode)
+	}
+	if !r.awaitGoalCriteria {
+		t.Error("切到 goal 后应置 awaitGoalCriteria 等待判据")
+	}
+	if !strings.Contains(out.String(), "判据") {
+		t.Errorf("应提示输入判据，实际输出:\n%s", out.String())
+	}
+}
+
+// /think 带参：合法值应调用 SetThinking。
+func TestREPLThinkSetsLevel(t *testing.T) {
+	fs := &fakeSession{mode: "default", boundary: "workspace"}
+	r, out := newTestREPL(fs, "/think high\n/quit\n")
+	r.Loop(context.Background())
+	if fs.thinking != "high" {
+		t.Errorf("thinking 应为 high，实际 %q", fs.thinking)
+	}
+	if !strings.Contains(out.String(), "思考深度已设为 high") {
+		t.Errorf("应提示已设置，实际:\n%s", out.String())
+	}
+}
+
+// /think 非法值必须拒绝，不调用 SetThinking。
+func TestREPLThinkRejectsInvalid(t *testing.T) {
+	fs := &fakeSession{mode: "default", boundary: "workspace"}
+	r, out := newTestREPL(fs, "/think ultra\n/quit\n")
+	r.Loop(context.Background())
+	for _, c := range fs.commands {
+		if strings.HasPrefix(c, "SetThinking:") {
+			t.Fatal("非法值不应调用 SetThinking")
+		}
+	}
+	if !strings.Contains(out.String(), "未知思考深度") {
+		t.Errorf("应提示未知思考深度，实际:\n%s", out.String())
+	}
+}
+
+// /think 无参走菜单：注入 menuFn 选 medium。
+func TestREPLThinkMenuSelects(t *testing.T) {
+	fs := &fakeSession{mode: "default", boundary: "workspace"}
+	r, out := newTestREPL(fs, "/think\n/quit\n")
+	var title string
+	r.menuFn = func(t string, options []string, def int) (int, bool) {
+		title = t
+		return 2, true // off,low,medium,high → index2 = medium
+	}
+	r.Loop(context.Background())
+	if !strings.Contains(title, "思考深度") {
+		t.Errorf("菜单标题应含思考深度，实际 %q", title)
+	}
+	if fs.thinking != "medium" {
+		t.Errorf("应设为 medium，实际 %q", fs.thinking)
+	}
+	if !strings.Contains(out.String(), "思考深度已设为 medium") {
+		t.Errorf("应提示已设置，实际:\n%s", out.String())
+	}
+}
+
+// /think 无参菜单不可用 → 数字兜底（输入 1 = off）。
+func TestREPLThinkMenuFallbackNumber(t *testing.T) {
+	fs := &fakeSession{mode: "default", boundary: "workspace"}
+	r, out := newTestREPL(fs, "/think\n1\n/quit\n")
+	r.menuFn = func(t string, options []string, def int) (int, bool) { return 0, false }
+	r.Loop(context.Background())
+	if fs.thinking != "off" {
+		t.Errorf("数字 1 应设为 off，实际 %q", fs.thinking)
+	}
+	_ = out
+}
+
+// /new 应调用 NewSession 并提示已开始新对话。
+func TestREPLNewStartsNewSession(t *testing.T) {
+	fs := &fakeSession{mode: "default", boundary: "workspace"}
+	r, out := newTestREPL(fs, "/new\n/quit\n")
+	r.Loop(context.Background())
+	found := false
+	for _, c := range fs.commands {
+		if c == "NewSession" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("/new 应调用 NewSession")
+	}
+	if !strings.Contains(out.String(), "已开始新对话") {
+		t.Errorf("应提示已开始新对话，实际:\n%s", out.String())
+	}
+}
+
+// /new 后上下文用量应归零（底栏 ctx 清零）。
+func TestREPLNewResetsContextUsed(t *testing.T) {
+	fs := &fakeSession{mode: "default", boundary: "workspace"}
+	r, _ := newTestREPL(fs, "/new\n/quit\n")
+	r.bar.ContextUsed = 9999
+	r.bar.TokPerSec = 100
+	r.Loop(context.Background())
+	if r.bar.ContextUsed != 0 {
+		t.Errorf("/new 后 ContextUsed 应为 0，实际 %d", r.bar.ContextUsed)
+	}
+}
+
+// /sessions rm <前缀> 应调用 DeleteSessions 并报告删除。
+func TestREPLSessionsRm(t *testing.T) {
+	fs := &fakeSession{mode: "default", boundary: "workspace"}
+	r, out := newTestREPL(fs, "/sessions rm abc def\n/quit\n")
+	r.Loop(context.Background())
+	var got string
+	for _, c := range fs.commands {
+		if strings.HasPrefix(c, "DeleteSessions:") {
+			got = c
+		}
+	}
+	if got != "DeleteSessions:abc,def" {
+		t.Fatalf("应删除 abc,def，实际调用 %q", got)
+	}
+	if !strings.Contains(out.String(), "已删除 2 个会话") {
+		t.Errorf("应提示已删除，实际:\n%s", out.String())
+	}
+}
+
+// /sessions rm 无参数应报用法，不调用 DeleteSessions。
+func TestREPLSessionsRmNoArgs(t *testing.T) {
+	fs := &fakeSession{mode: "default", boundary: "workspace"}
+	r, out := newTestREPL(fs, "/sessions rm\n/quit\n")
+	r.Loop(context.Background())
+	for _, c := range fs.commands {
+		if strings.HasPrefix(c, "DeleteSessions:") {
+			t.Fatal("无参数不应调用 DeleteSessions")
+		}
+	}
+	if !strings.Contains(out.String(), "用法") {
+		t.Errorf("应提示用法，实际:\n%s", out.String())
+	}
+}
+
+// /sessions 无历史会话时提示为空。
+func TestREPLSessionsEmpty(t *testing.T) {
+	fs := &fakeSession{mode: "default", boundary: "workspace"}
+	r, out := newTestREPL(fs, "/sessions\n/quit\n")
+	r.Loop(context.Background())
+	if !strings.Contains(out.String(), "没有历史会话") {
+		t.Errorf("空列表应提示没有历史会话，实际:\n%s", out.String())
+	}
+}

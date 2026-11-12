@@ -39,9 +39,18 @@ func (a *ConsoleApprover) Approve(ctx context.Context, req perm.ApprovalRequest)
 	}
 	fmt.Printf("└─ [y] 允许  [a] 本目录允许  [n] 拒绝  [x] 拒绝并停止: ")
 
-	line, err := a.In.ReadString('\n')
-	if err != nil {
-		return perm.ChoiceNo
+	// 里程碑 197：优先用逐键读取（和 REPL 主输入同一通道），避免中文输入法组合态
+	// 下回车被 IME 吃掉、bufio 永远等不到 '\n' 而卡死且 Ctrl+C 无效。
+	// 逐键不可用（非 Windows / 非真控制台）时回退 bufio。
+	var line string
+	if l, ok := readLineKeys(os.Stdout); ok {
+		line = l + "\n"
+	} else {
+		l, err := a.In.ReadString('\n')
+		if err != nil && l == "" {
+			return perm.ChoiceNo
+		}
+		line = l
 	}
 	switch strings.ToLower(strings.TrimSpace(line)) {
 	case "y", "yes":

@@ -2,6 +2,7 @@ package session
 
 import (
 	"os"
+	"path/filepath"
 	"testing"
 )
 
@@ -114,4 +115,75 @@ func TestStoreCorruptLineSkipped(t *testing.T) {
 		}
 	}
 	t.Fatal("损坏行应被跳过，正常行应保留")
+}
+
+// DeleteSessions 按前缀删除：命中多条、未命中的保留、文件被删、LastSession 被清。
+func TestDeleteSessionsByPrefix(t *testing.T) {
+	home := t.TempDir()
+	st := NewStore(home, "/proj")
+	var ids []string
+	for i := 0; i < 3; i++ {
+		w, err := st.NewSession("/proj", "m")
+		if err != nil {
+			t.Fatal(err)
+		}
+		w.Append(Record{T: "user", Text: "hi"})
+		w.Close()
+		ids = append(ids, w.ID())
+	}
+	// 把最后一个设为 last。
+	_ = st.SetLast(ids[2])
+
+	// 删除前两个（各用完整 id 作前缀）。
+	deleted, err := st.DeleteSessions([]string{ids[0], ids[1]})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(deleted) != 2 {
+		t.Fatalf("应删 2 个，实际 %d: %v", len(deleted), deleted)
+	}
+	entries, _ := st.List()
+	if len(entries) != 1 {
+		t.Fatalf("索引应剩 1 条，实际 %d", len(entries))
+	}
+	if entries[0].ID != ids[2] {
+		t.Fatalf("剩下的应是末条 %s，实际 %s", ids[2], entries[0].ID)
+	}
+	// 文件应已删除。
+	if _, err := os.Stat(filepath.Join(st.sessionsDir(), entries[0].File)); err != nil {
+		t.Fatalf("保留的会话文件应存在: %v", err)
+	}
+}
+
+// 删除 LastSession 后 meta.LastSession 应清空。
+func TestDeleteSessionsClearsLast(t *testing.T) {
+	home := t.TempDir()
+	st := NewStore(home, "/p")
+	w, _ := st.NewSession("/p", "m")
+	w.Close()
+	_ = st.SetLast(w.ID())
+	if _, err := st.DeleteSessions([]string{w.ID()}); err != nil {
+		t.Fatal(err)
+	}
+	if m := st.ReadMeta(); m.LastSession != "" {
+		t.Fatalf("LastSession 应清空，实际 %q", m.LastSession)
+	}
+}
+
+// 无匹配前缀返回空、不报错。
+func TestDeleteSessionsNoMatch(t *testing.T) {
+	home := t.TempDir()
+	st := NewStore(home, "/p")
+	w, _ := st.NewSession("/p", "m")
+	w.Close()
+	deleted, err := st.DeleteSessions([]string{"nonexistent"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(deleted) != 0 {
+		t.Fatalf("不应删任何，实际 %v", deleted)
+	}
+	if e, _ := st.List(); len(e) != 1 {
+		t.Fatalf("原会话应保留，实际 %d", len(e))
+	}
 }

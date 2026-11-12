@@ -210,6 +210,76 @@ func (s *Store) List() ([]IndexEntry, error) {
 // indexMu 串行化同进程内的索引写入。
 var indexMu sync.Mutex
 
+// DeleteSessions 删除若干会话（按 id 前缀匹配）：从索引移除条目 + 删除对应 .jsonl 文件。
+// 返回实际删除的会话 id 列表。id 用前缀匹配（与 /resume 一致），空列表/无匹配返回空。
+// 若删除的会话正好是 meta.LastSession，会把它清空，避免 /last 指向已删文件。
+func (s *Store) DeleteSessions(prefixes []string) ([]string, error) {
+	if len(prefixes) == 0 {
+		return nil, nil
+	}
+	indexMu.Lock()
+	entries, err := s.List()
+	indexMu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+
+	// 前缀 → 命中的条目（可能一个前缀命中多条，全删）。
+	matched := map[string]bool{}
+	var victims []IndexEntry
+	for _, e := range entries {
+		for _, p := range prefixes {
+			if p != "" && (e.ID == p || strings.HasPrefix(e.ID, p)) {
+				if !matched[e.ID] {
+					matched[e.ID] = true
+					victims = append(victims, e)
+				}
+				break
+			}
+		}
+	}
+	if len(victims) == 0 {
+		return nil, nil
+	}
+
+	// 1) 重写索引，剔除被删条目（复用 upsert 的原子写 + 回读校验思路）。
+	indexMu.Lock()
+	var remaining []IndexEntry
+	for _, e := range entries {
+		if !matched[e.ID] {
+			remaining = append(remaining, e)
+		}
+	}
+	werr := writeJSONAtomic(s.indexPath(), remaining)
+	indexMu.Unlock()
+	if werr != nil {
+		return nil, werr
+	}
+
+	// 2) 删文件（单个失败不阻断其余，返回首个错误）。
+	var deleted []string
+	var firstErr error
+	for _, e := range victims {
+		if err := os.Remove(filepath.Join(s.sessionsDir(), e.File)); err != nil && !os.IsNotExist(err) {
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		deleted = append(deleted, e.ID)
+	}
+
+	// 3) 若 LastSession 被删，清空它。
+	if m := s.ReadMeta(); m.LastSession != "" && matched[m.LastSession] {
+		m.LastSession = ""
+		_ = s.writeMeta(m)
+	}
+	return deleted, firstErr
+}
+
+// employeesOrAll 只是为了在返回切片时保留原始顺序；语义等于原样返回。
+func employeesOrAll(in []IndexEntry) []IndexEntry { return in }
+
 // upsertIndex 插入或更新一条索引，并发安全。
 //
 // 原实现是朴素的"读-改-写"：两个并发方同时读到 N 条、各加一条写回，

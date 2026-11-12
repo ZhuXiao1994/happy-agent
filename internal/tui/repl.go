@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"happy-agent/internal/core"
 	"happy-agent/internal/tui/style"
@@ -20,6 +21,10 @@ type Session interface {
 	Run(ctx context.Context, text string) core.TurnResult
 	SetMode(mode string)
 	Mode() string
+	// SetThinking 设置思考深度（""/"off"/"low"/"medium"/"high"），下一轮生效。
+	SetThinking(level string)
+	// Thinking 返回当前思考深度。
+	Thinking() string
 	SetBoundary(b string)
 	Boundary() string
 	SetPojia(on bool) bool
@@ -38,6 +43,10 @@ type Session interface {
 	RecordError() error
 	// Sessions 列出可恢复的会话（docs/08 §1.5）
 	Sessions() []SessionInfo
+	// NewSession 清空当前对话、就地开新对话（/new）。
+	NewSession() error
+	// DeleteSessions 按 id 前缀删除历史会话，返回实际删除的 id 列表。
+	DeleteSessions(prefixes []string) ([]string, error)
 	// Resume 按 id 前缀恢复会话
 	Resume(prefix string) error
 	// SetGoalObjective 设定 goal 判据（docs/14 §4.2）
@@ -83,6 +92,7 @@ type ModelStatusInfo struct {
 	BaseURL    string   // 当前网关地址
 	Choices    []string // 可切换的 provider 名（含当前）
 	Switchable bool     // false 表示无法切换（单 provider 场景/未接线）
+	ContextSize int     // 上下文窗口大小（0 表示未配置，底栏占比显示为 n/a）
 }
 
 // PendingChange 是一条待回滚的改动（/diff 展示用）。
@@ -126,6 +136,24 @@ type REPL struct {
 	// 为 nil 时用平台默认 selectMenu。
 	menuFn func(title string, options []string, def int) (int, bool)
 
+	// loadingStop 非 nil 时表示当前有一轮正在等模型首个事件，
+	// 事件 sink 收到第一个可见事件就调用它把 loading 行擦掉。
+	loadingStop func()
+
+	// bar 是底部固定状态栏的数据；turnStart 记录本轮开始时间用于算 tok/s。
+	bar       statusData
+	turnStart time.Time
+
+	// termHeight 是终端可见行数；>1 且交互时启用滚动区，把最底行锁给状态栏。
+	// 0 表示不可用（非 Windows / 拿不到高度），drawBar 回退不锁行。
+	termHeight int
+	// termWidth 是终端可见列数，用于截断超宽底栏避免折行重叠。0 表示未知（不截断）。
+	termWidth int
+
+	// scr 是备用屏全屏渲染引擎（里程碑 199）。interactive 时用它整屏重绘；
+	// 非交互（测试/管道）为 nil，走旧的直写 out 路径。
+	scr *screen
+
 	out *bufio.Writer
 	in  *bufio.Reader
 }
@@ -152,12 +180,49 @@ func New(sess Session, banner string) *REPL {
 	}
 }
 
+// emit 是输出门面（里程碑 199）：
+//   - 备用屏模式（scr 非 nil）：写进 screen 的行缓冲，由 screen.Render 统一整屏刷新；
+//   - 非交互（测试/管道，scr 为 nil）：直接写 out，行为与旧代码一致。
+//
+// 这样 EventSink 等大量输出点只需把 fmt.Fprint(r.out, x) 换成 r.emit(x)，
+// 渲染细节交给 screen，不必逐处判断模式。
+func (r *REPL) emit(s string) {
+	if r.scr != nil {
+		r.scr.write(s)
+		return
+	}
+	fmt.Fprint(r.out, s)
+}
+
+// render 触发一次整屏重绘（仅备用屏模式）。
+func (r *REPL) render() {
+	if r.scr != nil {
+		r.scr.Render()
+	}
+}
+
 // EventSink 返回事件处理器。
 func (r *REPL) EventSink() func(core.Event) {
 	streaming := false
 	lastTool := ""
 
 	return func(e core.Event) {
+		// 只在"真正会往屏幕写字"的事件到达时才擦掉 loading 行。
+		// EvTurnStarted / EvTextDone / EvUsage 这类空事件不能触发停止——
+		// 否则 spinner 早早消失，用户盯着空白等首字，体验反而更差。
+		// （EvTurnStarted 甚至从未被 emit，这里主要防 Ev* 里无可见内容的事件。）
+		visible := false
+		switch e.Kind {
+		case core.EvTextDelta:
+			visible = e.Text != nil && e.Text.Delta != ""
+		case core.EvToolStart, core.EvToolEnd, core.EvCompacted,
+			core.EvGoalProgress, core.EvPojiaInjected, core.EvError,
+			core.EvTurnFinished:
+			visible = true
+		}
+		if visible && r.loadingStop != nil {
+			r.loadingStop() // 幂等；擦掉 loading 行，让后续输出从行首干净开始
+		}
 		switch e.Kind {
 		case core.EvTextDelta:
 			if e.Text != nil && e.Text.Delta != "" {
@@ -232,6 +297,12 @@ func (r *REPL) EventSink() func(core.Event) {
 			if streaming {
 				streaming = false
 			}
+			// 用本轮结果更新底栏（contextUsed / tok/s / 缓存命中）。
+			if e.Finished != nil {
+				dur := time.Since(r.turnStart)
+				cacheHit := r.bar.CacheHitPct == 100 // 由 EvUsage 预置
+				r.bar.updateFromResult(e.Finished.InputTokens, e.Finished.OutputTokens, cacheHit, dur)
+			}
 			// 与 cmd/happy 的 renderEvent 保持一致（里程碑 135）。
 			if e.Finished != nil && (e.Finished.InputTokens > 0 || e.Finished.OutputTokens > 0) {
 				fmt.Fprintf(r.out, "%s\n", style.FG(style.Muted,
@@ -279,6 +350,12 @@ func (r *REPL) EventSink() func(core.Event) {
 				fmt.Fprintf(r.out, "\n%s\n", style.FG(style.Error, fmt.Sprintf("[错误: %v]", e.Err)))
 				r.out.Flush()
 			}
+
+		case core.EvUsage:
+			// 累积 cache 命中信息，供底栏展示（不写屏，故不计入 visible）。
+			if e.Usage != nil && e.Usage.CacheHit {
+				r.bar.CacheHitPct = 100
+			}
 		}
 	}
 }
@@ -300,6 +377,11 @@ func (r *REPL) Loop(ctx context.Context) error {
 		}
 		r.out.Flush()
 	}
+	// 锁底行并首次绘制底部固定状态栏（供应商/模型/上下文等）。
+	r.enterBottomBar()
+	defer r.exitBottomBar()
+	r.syncBarStatic()
+	r.drawBar()
 	for {
 		r.printStatusBar()
 
@@ -349,11 +431,23 @@ func (r *REPL) Loop(ctx context.Context) error {
 			fmt.Fprintf(r.out, "%s\n", style.FG(style.Goal, "已设定判据: "+text))
 			r.out.Flush()
 			// 判据通常就是任务本身，直接执行——否则用户要把同一句话打两遍。
-			r.showRunNotice(r.Sess.Run(ctx, text))
+			r.syncBarStatic()
+			r.turnStart = time.Now()
+			stop := r.startSpinner()
+			res := r.Sess.Run(ctx, text)
+			stop() // 兜底：若一条事件都没来（如直接报错），这里也要擦掉 loading
+			r.showRunNotice(res)
+			r.drawBar()
 			r.reportSnapshotError()
 			continue
 		}
-		r.showRunNotice(r.Sess.Run(ctx, text))
+		r.syncBarStatic()
+		r.turnStart = time.Now()
+		stop := r.startSpinner()
+		res := r.Sess.Run(ctx, text)
+		stop() // 兜底收尾，避免 loading 残留
+		r.showRunNotice(res)
+		r.drawBar()
 		r.reportSnapshotError()
 	}
 }
@@ -367,6 +461,131 @@ func (r *REPL) printStatusBar() {
 	if s != "" {
 		fmt.Fprint(r.out, s)
 	}
+}
+
+// syncBarStatic 把"每轮才变一次"的静态字段（供应商/模型/思考深度/上下文上限）
+// 从会话状态同步进 r.bar。动态字段（用量/吞吐/缓存）由 sink 更新。
+func (r *REPL) syncBarStatic() {
+	if r.Sess == nil {
+		return
+	}
+	st := r.Sess.ModelStatus()
+	r.bar.Provider = st.Current
+	r.bar.Model = st.Model
+	r.bar.ContextMax = st.ContextSize
+	// 思考深度：优先用户用 /think 设置的真实值；未设置时从模型名派生一个合理默认。
+	if lv := r.Sess.Thinking(); lv != "" {
+		r.bar.Thinking = lv
+	} else {
+		r.bar.Thinking = deriveThinking(st.Model)
+	}
+}
+
+// deriveThinking 从模型名粗略推断思考深度档位（配置无专门字段时的兜底）。
+func deriveThinking(model string) string {
+	m := strings.ToLower(model)
+	switch {
+	case strings.Contains(m, "flash"), strings.Contains(m, "lite"),
+		strings.Contains(m, "mini"), strings.Contains(m, "turbo"):
+		return "off"
+	case strings.Contains(m, "reason"), strings.Contains(m, "think"),
+		strings.Contains(m, "r1"), strings.Contains(m, "o1"),
+		strings.Contains(m, "o3"), strings.Contains(m, "deep"):
+		return "high"
+	default:
+		return ""
+	}
+}
+
+// enterBottomBar 用滚动区（DECSTBM）把最底行独占给状态栏。
+//
+// 里程碑 192：这是真正解决"内容满屏时与底栏重叠"的方式。
+//
+// 之前里程碑 190 放弃滚动区改用"保存/恢复光标"是错的判断：那时底栏不被主输出
+// 推动，内容一旦排到最底行就直接把状态栏盖住、混排。根因是**没有滚动区**——
+// 主输出的换行能一直走到物理最后一行 H。
+//
+// 正确做法：设滚动区为 [1..H-1]，并把光标移到滚动区底部（H-1）。此后：
+//   - 主输出换行只在 1..H-1 内滚动，H 行永远不被内容占用；
+//   - drawBar 用绝对坐标 \x1b[H;1H 定位到 H 行（DECSTBM 只限制"滚动"，不限制
+//     绝对光标定位），画完 \x1b8 恢复回滚动区内。
+//
+// 拿不到高度（非 Windows / 管道 / 沙箱）时 termHeight=0，不设滚动区，
+// drawBar 退化为跳 999 行的软定位。
+func (r *REPL) enterBottomBar() {
+	if !r.interactive {
+		return
+	}
+	r.termHeight = consoleWindowHeight()
+	r.termWidth = consoleWindowWidth()
+	if r.termHeight < 3 {
+		// 太矮或拿不到：不设滚动区，避免把输出区压成 0 行。
+		r.termHeight = 0
+		return
+	}
+	// 设滚动区 [1..H-1]，并把光标移到滚动区底部，后续输出就在此处滚动。
+	fmt.Fprintf(r.out, "\x1b[1;%dr", r.termHeight-1)
+	fmt.Fprintf(r.out, "\x1b[%d;1H", r.termHeight-1)
+	r.out.Flush()
+}
+
+// exitBottomBar 复位滚动区为全屏并清掉底栏（退出 REPL 前）。
+func (r *REPL) exitBottomBar() {
+	if !r.interactive {
+		return
+	}
+	if r.termHeight > 0 {
+		// 先擦底栏行，再复位滚动区。
+		var b strings.Builder
+		b.WriteString("\x1b7")
+		fmt.Fprintf(&b, "\x1b[%d;1H", r.termHeight)
+		b.WriteString("\x1b[2K")
+		b.WriteString("\x1b8")
+		b.WriteString("\x1b[r") // DECSTBM 复位为全屏
+		fmt.Fprint(r.out, b.String())
+		r.out.Flush()
+	}
+}
+
+// drawBar 在终端最底行固定绘制状态栏。
+//
+// 里程碑 198：不用 DECSC/DECRC（\x1b7/\x1b8）。设了滚动区（DECSTBM）后，
+// Windows Terminal 的 DECSC/DECRC 保存的是"相对滚动区"的逻辑位置，恢复时会
+// 错位——底栏虽然画了却看不见/被后续输出冲掉（用户实测 43 行高度正确、滚动区
+// 设置正确，但底栏就是不显示）。改为**纯绝对定位**：
+//   - \x1b[H;1H 定位到底行 H 画底栏；
+//   - 画完显式回到滚动区底部 H-1 行首（主输出就在那里继续），不依赖保存恢复。
+func (r *REPL) drawBar() {
+	if !r.interactive {
+		return
+	}
+	line := renderBottomBar(r.bar)
+	if line == "" {
+		return
+	}
+	// 按终端宽度截断（"▍"占 1 列，留 1 列余量），避免超宽折行把底栏挤到上一行。
+	if r.termWidth > 0 {
+		line = truncateANSI(line, r.termWidth-2)
+	}
+
+	var b strings.Builder
+	if r.termHeight > 0 {
+		// 到底行 H：清行 + 画底栏。
+		fmt.Fprintf(&b, "\x1b[%d;1H", r.termHeight)
+		b.WriteString("\x1b[2K")
+		b.WriteString(style.FG(style.Muted, "▍"))
+		b.WriteString(line)
+		// 回到滚动区底部 H-1 行首，让主输出继续在这里流。
+		fmt.Fprintf(&b, "\x1b[%d;1H", r.termHeight-1)
+	} else {
+		// 降级：跳物理最底行画，画完回行首上方。
+		b.WriteString("\x1b[999;1H\x1b[2K")
+		b.WriteString(style.FG(style.Muted, "▍"))
+		b.WriteString(line)
+		b.WriteString("\r")
+	}
+	fmt.Fprint(r.out, b.String())
+	r.out.Flush()
 }
 
 // handleCommand 处理 / 命令。返回 true 表示退出。
@@ -391,6 +610,8 @@ func (r *REPL) handleCommand(cmd string) bool {
 		choices = modeChoices
 	case "/perm":
 		choices = permChoices
+	case "/think":
+		choices = thinkChoices
 	case "/model":
 		// provider 名前缀展开（/model ds → /model deepseek），数据来自会话。
 		choices = r.Sess.ModelStatus().Choices
@@ -504,18 +725,13 @@ func (r *REPL) handleCommand(cmd string) bool {
 		r.out.Flush()
 
 	case "/sessions":
-		list := r.Sess.Sessions()
-		if len(list) == 0 {
-			fmt.Fprintln(r.out, "本工作区没有历史会话")
-		} else {
-			fmt.Fprintln(r.out, style.FG(style.Muted, "  历史会话（最近优先）:"))
-			for _, s := range list {
-				fmt.Fprintf(r.out, "    %s  %s  %d 轮  %s\n",
-					style.FG(style.Accent, s.ID), style.FG(style.Muted, s.Updated),
-					s.Turns, style.FG(style.Assistant, s.Title))
-			}
-			fmt.Fprintln(r.out, style.FG(style.Muted, "  用 /resume <id前缀> 恢复"))
+		// 带 rm 子命令：/sessions rm <id前缀...> 批量删除。
+		if len(parts) > 1 && (parts[1] == "rm" || parts[1] == "del" || parts[1] == "delete") {
+			r.sessionsDeleteFlow(parts[2:])
+			r.out.Flush()
+			break
 		}
+		r.sessionsSelectFlow()
 		r.out.Flush()
 
 	case "/resume":
@@ -528,10 +744,23 @@ func (r *REPL) handleCommand(cmd string) bool {
 		}
 		r.out.Flush()
 
+	case "/new":
+		if err := r.Sess.NewSession(); err != nil {
+			fmt.Fprintf(r.out, "%s\n", style.FG(style.Error, "新建对话失败: "+err.Error()))
+		} else {
+			fmt.Fprintln(r.out, style.FG(style.Accent, "已开始新对话（上下文已清空）"))
+			// 底栏上下文用量归零。
+			r.bar.ContextUsed = 0
+			r.bar.TokPerSec = 0
+			r.drawBar()
+		}
+		r.out.Flush()
+
 	case "/mode":
 		if arg == "" {
-			fmt.Fprintf(r.out, "当前模式: %s\n可用: plan | default | yolo | goal\n",
-				style.FG(style.Accent, r.Sess.Mode()))
+			// 里程碑 188：无参 /mode 改成和 /provider 一样的交互菜单——
+			// 弹 ↑↓ 选择当前模式（真终端），不可用时退回数字选择。
+			r.modeSelectFlow()
 		} else if arg != "plan" && arg != "default" && arg != "yolo" && arg != "goal" {
 			// 非法模式名必须拒绝。
 			//
@@ -542,21 +771,19 @@ func (r *REPL) handleCommand(cmd string) bool {
 			fmt.Fprintf(r.out, "%s\n", style.FG(style.Error,
 				"未知模式 "+arg+"，未切换。可用: plan | default | yolo | goal（可只写首字母）"))
 		} else {
-			r.Sess.SetMode(arg)
-			msg := "模式已切换为 " + arg
-			// /mode goal <判据>：带参直接设定
-			if arg == "goal" {
-				if len(parts) > 2 {
-					obj := strings.Join(parts[2:], " ")
-					r.Sess.SetGoalObjective(obj)
-					msg += "，判据: " + obj
-				} else {
-					// 文档 14 §4.2：不带判据时追问一句
-					msg += "\n" + style.FG(style.Goal, "这个 goal 的完成判据是什么？下一条消息将作为判据。")
-					r.awaitGoalCriteria = true
-				}
-			}
-			fmt.Fprintf(r.out, "%s\n", style.FG(style.Accent, msg))
+			r.applyMode(arg, parts[2:])
+		}
+		r.out.Flush()
+
+	case "/think":
+		if arg == "" {
+			// 里程碑 191：无参 /think 弹交互菜单，与 /mode、/provider 一致。
+			r.thinkSelectFlow()
+		} else if !isThinkLevel(arg) {
+			fmt.Fprintf(r.out, "%s\n", style.FG(style.Error,
+				"未知思考深度 "+arg+"，未设置。可用: off | low | medium | high"))
+		} else {
+			r.applyThink(arg)
 		}
 		r.out.Flush()
 
@@ -654,6 +881,352 @@ func (r *REPL) handleCommand(cmd string) bool {
 //	/provider                 列出全部 provider
 //	/provider add <名字>      交互式新增（base_url / model / key 或 key_env）
 //	/provider rm <名字>       删除（不能删当前在用的）
+// applyMode 是切换模式的统一入口（带参 /mode 与菜单选择都走这里）。
+// extra 是 /mode goal 后面跟着的判据词（可为空）。
+func (r *REPL) applyMode(mode string, extra []string) {
+	r.Sess.SetMode(mode)
+	msg := "模式已切换为 " + mode
+	if mode == "goal" {
+		if len(extra) > 0 {
+			obj := strings.Join(extra, " ")
+			r.Sess.SetGoalObjective(obj)
+			msg += "，判据: " + obj
+		} else {
+			// 文档 14 §4.2：不带判据时追问一句
+			msg += "\n" + style.FG(style.Goal, "这个 goal 的完成判据是什么？下一条消息将作为判据。")
+			r.awaitGoalCriteria = true
+		}
+	}
+	fmt.Fprintf(r.out, "%s\n", style.FG(style.Accent, msg))
+	r.out.Flush()
+}
+
+// modeSelectFlow 是无参 /mode 的交互菜单：列出四个模式，当前模式标 *，
+// 用 ↑↓ 选择（真终端），不可用时退回数字选择。选中后调用 applyMode 切换。
+// 与 /provider 的交互方式保持一致（里程碑 188）。
+func (r *REPL) modeSelectFlow() {
+	cur := r.Sess.Mode()
+	opts := make([]string, 0, len(modeChoices))
+	curIdx := 0
+	for i, m := range modeChoices {
+		desc := modeDesc(m)
+		if m == cur {
+			curIdx = i
+			opts = append(opts, fmt.Sprintf("* %-8s %s", m, desc))
+		} else {
+			opts = append(opts, fmt.Sprintf("  %-8s %s", m, desc))
+		}
+	}
+
+	// 优先逐键 ↑↓ 菜单。
+	if idx, ok := r.menu("选择模式（当前标 *，↑↓ 选择，Enter 确认）:", opts, curIdx); ok {
+		if idx < 0 || idx >= len(modeChoices) {
+			return
+		}
+		r.applyMode(modeChoices[idx], nil)
+		return
+	}
+
+	// 兜底：整行模式 → 打印编号 + 数字选择。
+	fmt.Fprintf(r.out, "当前模式: %s\n", style.FG(style.Accent, cur))
+	for i, m := range modeChoices {
+		line := fmt.Sprintf("%d) %s  %s", i+1, m, modeDesc(m))
+		if m == cur {
+			fmt.Fprintln(r.out, style.FG(style.Accent, "* "+line))
+		} else {
+			fmt.Fprintln(r.out, "  "+line)
+		}
+	}
+	fmt.Fprint(r.out, style.FG(style.Muted,
+		fmt.Sprintf("输入编号切换（1~%d，回车跳过）: ", len(modeChoices))))
+	r.out.Flush()
+	var ans string
+	if err := r.readAnswer(&ans); err != nil {
+		r.out.Flush()
+		return
+	}
+	ans = strings.TrimSpace(ans)
+	if ans == "" {
+		return
+	}
+	n, perr := strconv.Atoi(ans)
+	if perr != nil || n < 1 || n > len(modeChoices) {
+		fmt.Fprintf(r.out, "%s\n", style.FG(style.Error,
+			fmt.Sprintf("无效选择 %q（应为 1~%d 的编号）", ans, len(modeChoices))))
+		r.out.Flush()
+		return
+	}
+	r.applyMode(modeChoices[n-1], nil)
+}
+
+// modeDesc 返回模式的一行说明（菜单/帮助共用）。
+func modeDesc(m string) string {
+	switch m {
+	case "plan":
+		return "只读规划，不落盘"
+	case "default":
+		return "标准模式，写操作需确认"
+	case "yolo":
+		return "全自动，写操作不确认"
+	case "goal":
+		return "目标驱动，连续执行到达成"
+	default:
+		return ""
+	}
+}
+
+// thinkChoices 是 /think 的合法值（顺序即菜单展示顺序）。
+var thinkChoices = []string{"off", "low", "medium", "high", "max"}
+
+// isThinkLevel 判断是否为合法思考深度。
+func isThinkLevel(s string) bool {
+	return s == "off" || s == "low" || s == "medium" || s == "high" || s == "max"
+}
+
+// thinkDesc 返回思考深度的一行说明。
+func thinkDesc(t string) string {
+	switch t {
+	case "off":
+		return "不思考，最快最省（默认）"
+	case "low":
+		return "浅思考，快，适合简单任务"
+	case "medium":
+		return "中等思考，平衡质量与速度"
+	case "high":
+		return "深度思考，慢但推理更强"
+	case "max":
+		return "最强思考，最慢，难题/复杂推理用"
+	default:
+		return ""
+	}
+}
+
+// applyThink 设置思考深度并回显。
+func (r *REPL) applyThink(level string) {
+	r.Sess.SetThinking(level)
+	// 同步底栏显示。
+	r.bar.Thinking = level
+	fmt.Fprintf(r.out, "%s\n", style.FG(style.Accent,
+		fmt.Sprintf("思考深度已设为 %s（%s）", level, thinkDesc(level))))
+	r.drawBar()
+	r.out.Flush()
+}
+
+// thinkSelectFlow 是无参 /think 的交互菜单：列出 off/low/medium/high，
+// 当前值标 *，↑↓ 选择（真终端），不可用时退回数字选择。
+func (r *REPL) thinkSelectFlow() {
+	cur := r.Sess.Thinking()
+	opts := make([]string, 0, len(thinkChoices))
+	curIdx := 0
+	for i, t := range thinkChoices {
+		desc := thinkDesc(t)
+		if t == cur {
+			curIdx = i
+			opts = append(opts, fmt.Sprintf("* %-7s %s", t, desc))
+		} else {
+			opts = append(opts, fmt.Sprintf("  %-7s %s", t, desc))
+		}
+	}
+
+	if idx, ok := r.menu("选择思考深度（当前标 *，↑↓ 选择，Enter 确认）:", opts, curIdx); ok {
+		if idx < 0 || idx >= len(thinkChoices) {
+			return
+		}
+		r.applyThink(thinkChoices[idx])
+		return
+	}
+
+	// 兜底：整行模式 → 打印编号 + 数字选择。
+	fmt.Fprintf(r.out, "当前思考深度: %s\n", style.FG(style.Accent, curDisplayThinking(cur)))
+	for i, t := range thinkChoices {
+		line := fmt.Sprintf("%d) %s  %s", i+1, t, thinkDesc(t))
+		if t == cur {
+			fmt.Fprintln(r.out, style.FG(style.Accent, "* "+line))
+		} else {
+			fmt.Fprintln(r.out, "  "+line)
+		}
+	}
+	fmt.Fprint(r.out, style.FG(style.Muted,
+		fmt.Sprintf("输入编号设置（1~%d，回车跳过）: ", len(thinkChoices))))
+	r.out.Flush()
+	var ans string
+	if err := r.readAnswer(&ans); err != nil {
+		r.out.Flush()
+		return
+	}
+	ans = strings.TrimSpace(ans)
+	if ans == "" {
+		return
+	}
+	n, perr := strconv.Atoi(ans)
+	if perr != nil || n < 1 || n > len(thinkChoices) {
+		fmt.Fprintf(r.out, "%s\n", style.FG(style.Error,
+			fmt.Sprintf("无效选择 %q（应为 1~%d 的编号）", ans, len(thinkChoices))))
+		r.out.Flush()
+		return
+	}
+	r.applyThink(thinkChoices[n-1])
+}
+
+// curDisplayThinking 把空值显示成 "off"（未设置等同关闭）。
+func curDisplayThinking(s string) string {
+	if s == "" {
+		return "off"
+	}
+	return s
+}
+
+// sessionsSelectFlow 是 /sessions 的交互菜单：列出历史会话，选中后弹
+// "恢复 / 删除 / 取消" 操作菜单（与 /provider 一致）。
+func (r *REPL) sessionsSelectFlow() {
+	list := r.Sess.Sessions()
+	if len(list) == 0 {
+		fmt.Fprintln(r.out, style.FG(style.Muted, "本工作区没有历史会话"))
+		return
+	}
+
+	opts := make([]string, 0, len(list))
+	for _, s := range list {
+		title := s.Title
+		if title == "" {
+			title = "(无标题)"
+		}
+		opts = append(opts, fmt.Sprintf("%-20s %s  %d轮  %s", s.ID, s.Updated, s.Turns, title))
+	}
+
+	fmt.Fprintln(r.out, style.FG(style.Muted, "历史会话（最近优先），选中后可恢复/删除:"))
+	if idx, ok := r.menu("选择会话（↑↓ 选择，Enter 确认）:", opts, 0); ok {
+		if idx < 0 || idx >= len(list) {
+			return
+		}
+		r.sessionActions(list, idx)
+		return
+	}
+
+	// 兜底：整行模式 → 打印编号 + 数字选择。
+	for i, s := range list {
+		fmt.Fprintf(r.out, "  %d) %s  %s  %d 轮  %s\n", i+1,
+			style.FG(style.Accent, s.ID), style.FG(style.Muted, s.Updated),
+			s.Turns, style.FG(style.Assistant, s.Title))
+	}
+	fmt.Fprint(r.out, style.FG(style.Muted,
+		fmt.Sprintf("输入编号操作（1~%d，回车跳过）: ", len(list))))
+	r.out.Flush()
+	var ans string
+	if err := r.readAnswer(&ans); err != nil {
+		r.out.Flush()
+		return
+	}
+	ans = strings.TrimSpace(ans)
+	if ans == "" {
+		return
+	}
+	n, perr := strconv.Atoi(ans)
+	if perr != nil || n < 1 || n > len(list) {
+		fmt.Fprintf(r.out, "%s\n", style.FG(style.Error,
+			fmt.Sprintf("无效选择 %q（应为 1~%d 的编号）", ans, len(list))))
+		r.out.Flush()
+		return
+	}
+	r.sessionActions(list, n-1)
+}
+
+// sessionActions 对选中的会话弹二级操作菜单：恢复 / 删除 / 取消。
+func (r *REPL) sessionActions(list []SessionInfo, idx int) {
+	if idx < 0 || idx >= len(list) {
+		return
+	}
+	s := list[idx]
+	opts := []string{
+		"恢复该会话（接着聊）",
+		"删除该会话",
+		"取消",
+	}
+	choice := -1
+	if ci, ok := r.menu(fmt.Sprintf("会话 %s：", s.ID), opts, 0); ok {
+		choice = ci
+	} else {
+		for i, o := range opts {
+			fmt.Fprintf(r.out, "  %d) %s\n", i+1, o)
+		}
+		fmt.Fprint(r.out, style.FG(style.Muted, "输入编号（1~3，回车跳过）: "))
+		r.out.Flush()
+		var ans string
+		if err := r.readAnswer(&ans); err != nil {
+			r.out.Flush()
+			return
+		}
+		ans = strings.TrimSpace(ans)
+		if ans == "" {
+			return
+		}
+		n, perr := strconv.Atoi(ans)
+		if perr != nil || n < 1 || n > len(opts) {
+			fmt.Fprintf(r.out, "%s\n", style.FG(style.Error,
+				fmt.Sprintf("无效选择 %q", ans)))
+			r.out.Flush()
+			return
+		}
+		choice = n - 1
+	}
+
+	switch choice {
+	case 0: // 恢复
+		if err := r.Sess.Resume(s.ID); err != nil {
+			fmt.Fprintf(r.out, "%s\n", style.FG(style.Error, "恢复失败: "+err.Error()))
+		} else {
+			fmt.Fprintf(r.out, "%s\n", style.FG(style.Accent, "已恢复会话 "+s.ID))
+		}
+	case 1: // 删除（二次确认）
+		// 提示与输入同一行：readLineRaw 逐字符回显、不擦行，提示会自然保留。
+		fmt.Fprintf(r.out, "确认删除会话 %s「%s」？删除后不可恢复。输入 yes 确认：",
+			style.FG(style.Accent, s.ID), s.Title)
+		r.out.Flush()
+		var ans string
+		if err := r.readAnswer(&ans); err != nil || strings.TrimSpace(ans) != "yes" {
+			fmt.Fprintln(r.out, style.FG(style.Muted, "已取消"))
+			r.out.Flush()
+			return
+		}
+		deleted, err := r.Sess.DeleteSessions([]string{s.ID})
+		if err != nil && len(deleted) == 0 {
+			fmt.Fprintf(r.out, "%s\n", style.FG(style.Error, "删除失败: "+err.Error()))
+		} else if len(deleted) == 0 {
+			fmt.Fprintln(r.out, style.FG(style.Muted, "没有匹配的会话可删"))
+		} else {
+			fmt.Fprintf(r.out, "%s\n", style.FG(style.Accent,
+				fmt.Sprintf("已删除会话 %s", strings.Join(deleted, ", "))))
+		}
+	default:
+		fmt.Fprintln(r.out, style.FG(style.Muted, "已取消"))
+	}
+	r.out.Flush()
+}
+
+// sessionsDeleteFlow 处理 /sessions rm <id前缀...>：批量删除。
+func (r *REPL) sessionsDeleteFlow(prefixes []string) {
+	if len(prefixes) == 0 {
+		fmt.Fprintln(r.out, style.FG(style.Error,
+			"用法: /sessions rm <id前缀> [<id前缀>...]（可先用 /sessions 看 id）"))
+		return
+	}
+	deleted, err := r.Sess.DeleteSessions(prefixes)
+	if err != nil && len(deleted) == 0 {
+		fmt.Fprintf(r.out, "%s\n", style.FG(style.Error, "删除失败: "+err.Error()))
+		return
+	}
+	if len(deleted) == 0 {
+		fmt.Fprintf(r.out, "%s\n", style.FG(style.Muted,
+			"没有匹配的会话（前缀: "+strings.Join(prefixes, ", ")+"）"))
+		return
+	}
+	fmt.Fprintf(r.out, "%s\n", style.FG(style.Accent,
+		fmt.Sprintf("已删除 %d 个会话: %s", len(deleted), strings.Join(deleted, ", "))))
+	if err != nil {
+		fmt.Fprintf(r.out, "%s\n", style.FG(style.Warn, "（部分文件删除失败: "+err.Error()+"）"))
+	}
+}
+
 func (r *REPL) handleProvider(parts []string) {
 	sub := ""
 	if len(parts) > 1 {
@@ -1152,11 +1725,13 @@ func helpText() string {
   /model [名字]                    查看 / 切换 provider（模型）
   /provider [add|rm 名字]          查看 / 新增 / 删除供应商配置
   /perm [global|workspace]         切换文件边界
+  /think [off|low|medium|high|max] 设置思考深度
   /pojia [on|off|stats]            切换破甲 / 查看注入计数
   /diff                            列出本会话未回滚的文件改动
   /clean                           清理过期快照备份（需确认）
   /undo [n]                        回滚最近 n 轮文件改动（默认 1）
-  /sessions                        列出历史会话
+  /sessions [rm 前缀...]           列出 / 删除历史会话（选中可恢复或删除）
+  /new                             开一个新对话（清空当前上下文）
   /resume <id前缀>                 恢复指定会话
   /help                            本帮助
   /quit                            退出
@@ -1187,6 +1762,16 @@ func clipRunes(s string, n int) string {
 
 // readAnswer 读取一行确认输入。
 func (r *REPL) readAnswer(out *string) error {
+	// 里程碑 195：真终端下走逐键读取，避免 bufio 行读在中文输入法组合态下
+	// 卡死（回车被 IME 吃掉、Ctrl+C 无效）。管道/测试环境仍用 bufio（可自动化测试）。
+	if r.interactive && isInteractiveInput() {
+		line, ok := r.readLineRaw()
+		if !ok {
+			return fmt.Errorf("已取消")
+		}
+		*out = strings.TrimSpace(line)
+		return nil
+	}
 	line, err := r.in.ReadString('\n')
 	if err != nil && line == "" {
 		return err

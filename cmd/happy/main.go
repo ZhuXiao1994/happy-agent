@@ -723,18 +723,19 @@ func run(args []string) int {
 	var makeSess func(mode string, sink func(core.Event), carry []core.Message) *core.Session
 	makeSess = func(mode string, sink func(core.Event), carry []core.Message) *core.Session {
 		s := core.NewSession(core.LoopConfig{
-			Model:         curModel,
-			Tools:         runner,
-			System:        system,
-			MaxTurns:      cfg.MaxTurns,
-			MaxTokens:     cfg.MaxOutput,
-			ContextBudget: budget,
-			Summarizer:    &core.Summarizer{Model: curModel},
-			Cost:          costTracker,
-			Guard:         pojiaGuard,
-			SessionID:     sid,
-			PlanMode:      mode == "plan",
-			OnEvent:       sink,
+			Model:           curModel,
+			Tools:           runner,
+			System:          system,
+			MaxTurns:        cfg.MaxTurns,
+			MaxTokens:       cfg.MaxOutput,
+			ContextBudget:   budget,
+			Summarizer:      &core.Summarizer{Model: curModel},
+			Cost:            costTracker,
+			Guard:           pojiaGuard,
+			SessionID:       sid,
+			PlanMode:        mode == "plan",
+			OnEvent:         sink,
+			ReasoningEffort: live.thinking,
 		})
 		// carry 为空时回落到启动时恢复的历史（--last 场景）
 		if len(carry) > 0 {
@@ -788,11 +789,12 @@ func run(args []string) int {
 		}
 		sort.Strings(names)
 		return tui.ModelStatusInfo{
-			Current:    curProvName,
-			Model:      cfg.Provider.Model,
-			BaseURL:    cfg.Provider.BaseURL,
-			Choices:    names,
-			Switchable: len(names) > 0,
+			Current:     curProvName,
+			Model:       cfg.Provider.Model,
+			BaseURL:     cfg.Provider.BaseURL,
+			Choices:     names,
+			Switchable:  len(names) > 0,
+			ContextSize: cfg.Provider.ContextSize,
 		}
 	}
 	live.switchModel = func(name string) error {
@@ -1060,6 +1062,7 @@ func run(args []string) int {
 		writer = nil
 	} else {
 		live.SetWriter(writer)
+		live.SetWorkspace(root)
 		defer writer.Close()
 	}
 	if err := repl.Loop(ctx); err != nil {

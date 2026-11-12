@@ -223,6 +223,10 @@ pwsh -File tools\ab-sample.ps1
 - **性能数字必须带同环境基线**，单说"238ms"会让人以为是回归。
 - **看到 `t.Skipf` 要问一句**："这个前提在当前环境成立吗"——静默跳过和通过看起来一样。
 - **验"部分成功"时别只报失败**：用户会以为一个都没成。
+- **二次确认/输入不要用 `bufio.ReadString`**：真终端主输入是 `ReadConsoleInputW` 逐键，
+  再用 bufio 读同一 stdin 会抢缓冲；中文输入法组合态下回车被 IME 吃掉，bufio 永远等不到
+  `\n` → 卡死且 Ctrl+C 无效。**统一走 `readAnswer()`（REPL 内）或 `readLineKeys()`（如权限
+  确认这类独立输入源，见「交互输入铁律」）。**
 
 ### TUI 终端重绘的铁律（里程碑 183 血泪）
 
@@ -246,6 +250,43 @@ pwsh -File tools\ab-sample.ps1
    **可字节级断言的纯字符串拼接**，把"画什么"和"往哪画"分开测试。
 6. **手边没有真终端时**，宁可先用整行降级方案（如 `/provider` 的编号选择）保证可用，
    再逐步做逐键 UI。**先能用，再好看**。
+
+### TUI 交互输入的铁律（里程碑 195/196/197，中文输入法血泪）
+
+这一类问题复发过两次（`/sessions` 删除确认输入 yes 卡死、提示被擦；`/provider` 与权限
+确认排查）。**后续凡是"向用户要一行文字输入"（yes 确认、编号、路径、名字、key、权限
+[y/n] 等），一律按这套写，不许再用 `bufio.ReadString`。**
+
+**病根**：真终端里主输入循环用 `ReadConsoleInputW` 逐键读；若某个二次交互改用
+`bufio.Reader.ReadString('\n')` 读同一个 stdin，两者抢底层缓冲。更致命的是——**中文
+输入法组合态下，敲的字母被锁进 IME 候选窗、回车被 IME 消费去上屏，bufio 永远等不到
+换行符**，于是整个程序卡死，Ctrl+C 也无效（逐键模式下 Ctrl+C 是 console 事件不是 SIGINT）。
+
+**统一写法**：
+
+1. **一行文字输入统一走包级函数 `readLineKeys(w io.Writer)`**
+   （`interactive_reader_windows.go`）。它和主输入用同一套 `ReadConsoleInputW` 逐键通道，
+   并且 **保留 `ENABLE_PROCESSED_INPUT`**——这一位必须保留，否则 IME 上屏后的完整字符
+   根本不进事件队列（"中文敲进去看不见"的另一半根因，见里程碑 194）。真终端返回
+   `ok=true`；非 Windows / 非真控制台返回 `ok=false`，调用方必须回退 `bufio`。
+2. **两条调用路径，都别自己造新读取**：
+   - REPL 内的输入 → 调 `readAnswer()`（它已封装：真终端 `readLineRaw()`→`readLineKeys`，
+     管道/测试 `bufio`，保自动化测试）。
+   - **REPL 之外的输入也要用 `readLineKeys` 直接调**——例如权限确认 `ConsoleApprover.Approve`
+     （`approver.go`）就是一类独立输入源，曾漏网用 bufio，中文输入法下同样卡死。
+     它现在调 `readLineKeys(os.Stdout)`，不可用时回退自己的 `a.In`。
+   **凡是要碰 stdin 读一行，先问："这是不是又一条没走逐键的路径？"**
+3. **`readLineKeys` 回显不许用 `\r\x1b[K` 清行**：提示语是调用方在**同一行**打印的，
+   清行会把提示一起擦掉（用户反馈"按删除不提示请输入 yes"就是这个）。改为**逐字符回显 +
+   `\b \b` 退格消字**（宽字符退两列 `\b\b  \b\b`），提示自然保留在输入左侧。
+4. **必须能取消**：Esc 和 Ctrl+C 都要能中止输入（检测 `vk='C'` 且 ctrl 位、或 ETX=3），
+   返回 `ok=false` 让调用方当作"已取消"，绝不能留一个无法退出的阻塞读。
+5. **终端相关的输入/回显无法在沙箱自测**（stdin 是管道），必须靠用户在真终端、且**用中文
+   输入法**实测；所以这类逻辑要尽量写成纯函数（如 `readAnswer` 的两种分支）便于单测，
+   真机行为靠截图反馈。
+6. **新增任何"确认/输入"类 UI 后，全仓 grep 一遍 `ReadString`**：确认没有新的裸 bufio
+   读取绕过 `readLineKeys`。目前仅允许 3 处合理降级（主循环管道入口 ×2、`readAnswer`
+   管道分支 ×1）。
 
 ### 三件事还没闭环（都不是纯代码能解决的）
 
@@ -553,3 +594,62 @@ PING.EXE 只打警告、却仍用"绝对 >0"断言，别的测试留下 ping 时
 **教训（已加入验收流程）**：这类"改了但用户没看到效果"的问题，第一件事是
 **核对用户手上的二进制时间戳 vs 最新提交时间**——之前多轮"只看管道测试"确实
 是盲区，但这次直接原因是旧二进制 + 文件被占用。以后交付前必须确认二进制是新的。
+
+### 功能点 12（里程碑 191/192）：`/think` 思考深度 + 底栏参数透传
+
+**用户需求**：底栏有 `think:off`，加 `/think` 指令设置思考深度。
+
+**修**：
+- 全链路打通 `ReasoningEffort`：`llm.Request` / `core.ModelRequest` / `core.LoopConfig`
+  → `openai.wireRequest`。标准模型发 `reasoning_effort`；deepseek 系额外发 `thinking:{type}`。
+- `/think` 菜单（off/low/medium/high/**max**），与 `/mode`、`/provider` 同款交互。
+- 底栏 `think:` 显示真实设置值（未设置才回退模型名派生）。
+
+**验证**：`TestReasoningEffortInRequest`（5 子用例）+ `TestReasoningMaxLevel` 断言请求体里
+真的有 `reasoning_effort` / `thinking` 字段；tui 层 4 个 `/think` 测试。全绿。
+
+### 功能点 13（里程碑 193）：底栏锁底行的终端尺寸偏移修复
+
+**用户需求**：窗口底部要固定状态栏，内容满屏时不能与内容混排。
+
+**根因（血泪）**：`CONSOLE_SCREEN_BUFFER_INFO.srWindow` 各字段偏移写错 2 字节
+（写成 Left+12/Top+14/Right+18/Bottom+16，正确是 **Left+10/Top+12/Right+14/Bottom+16**），
+导致 `--doctor` 报 `终端尺寸 -81 行 x 121 列`（负数高度）→ `consoleWindowHeight()` 走降级
+`\x1b[999;1H` 定位 → 底栏压在内容上混排。
+
+**修**：
+- 修正三处偏移（height/width/diag）。
+- 恢复 DECSTBM 滚动区方案：设 `[1..H-1]` 并把光标移到滚动区底部，主输出永不到 H 行；
+  底栏用绝对坐标 `\x1b[H;1H` 画在 H 行（滚动区只限滚动、不限绝对定位）。
+- 按终端宽度用 `truncateANSI` 截断底栏，避免超宽折行。
+
+**教训**：**Win32 结构体偏移必须逐字段核对**，`--doctor` 要把关键探测值（终端尺寸）打出来，
+否则负数这种荒谬值会静默走降级路径、表现为"功能没生效"。
+
+### 功能点 14（里程碑 194）：`/new` 新对话 + `/sessions` 删除
+
+**用户需求**：`/new` 开新对话；`/sessions` 能删一个/多个历史会话。
+
+**修**：
+- `/new`：清空底层 `History`、另开会话记录文件、重置 goal，旧对话仍在历史可 resume。
+- `Store.DeleteSessions(prefixes)`：按 id 前缀匹配 → 重写索引剔除 + 删 .jsonl + 清 LastSession。
+- `/sessions`：无参弹会话菜单（选中 → 恢复/删除/取消）；`/sessions rm <前缀...>` 批量删。
+- 验证：store 3 测试 + tui 3 测试，全绿。
+
+### 功能点 15（里程碑 195/196）：交互输入的中文输入法死锁 + 提示被擦
+
+**用户需求**：删会话输入 yes 时中文输入法卡死、Ctrl+C 也退不出；且"按删除不提示请输入 yes"。
+
+**根因**：
+1. `readAnswer` 用 `bufio.ReadString`，与主输入 `ReadConsoleInputW` 抢 stdin；中文输入法
+   组合态下回车被 IME 吃掉 → 永久阻塞、Ctrl+C 无效。
+2. 改为逐键 `readLineRaw` 后，其重绘用 `\r\x1b[K` 清整行，把同行的提示擦掉了 → 用户看不到提示。
+
+**修**：
+- 新增 `readLineRaw()`：逐键通道、保留 `ENABLE_PROCESSED_INPUT`（IME 上屏字符能收）、
+  支持退格/Esc/Ctrl+C 取消。
+- `readAnswer` 真终端走 `readLineRaw`、管道走 bufio。
+- `readLineRaw` 回显改为**逐字符追加 + `\b \b` 退格**，不清行，提示自然保留。
+
+**规矩（已写入「TUI 交互输入的铁律」）**：后续所有"要一行文字输入"的功能，一律调
+`readAnswer()`，不许再用 `bufio.ReadString`。

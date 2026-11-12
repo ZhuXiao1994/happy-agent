@@ -16,6 +16,9 @@ type Request struct {
 	Tools       []core.ToolSpec
 	MaxTokens   int
 	Temperature float64
+	// ReasoningEffort 是思考深度：""（不设置/off）/ "low" / "medium" / "high"。
+	// OpenAI 兼容端用 reasoning_effort 字段；DeepSeek 系用 thinking 开关映射（见 openai 客户端）。
+	ReasoningEffort string
 }
 
 // ToolCallDelta 是流式工具调用的增量。

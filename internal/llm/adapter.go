@@ -20,12 +20,13 @@ func (a *modelAdapter) Name() string { return a.model }
 
 func (a *modelAdapter) Stream(ctx context.Context, req core.ModelRequest) (<-chan core.ModelDelta, error) {
 	lreq := Request{
-		Model:       req.Model,
-		System:      req.System,
-		Messages:    req.Messages,
-		Tools:       req.Tools,
-		MaxTokens:   req.MaxTokens,
-		Temperature: req.Temperature,
+		Model:           req.Model,
+		System:          req.System,
+		Messages:        req.Messages,
+		Tools:           req.Tools,
+		MaxTokens:       req.MaxTokens,
+		Temperature:     req.Temperature,
+		ReasoningEffort: req.ReasoningEffort,
 	}
 	src, err := a.p.Stream(ctx, lreq)
 	if err != nil {

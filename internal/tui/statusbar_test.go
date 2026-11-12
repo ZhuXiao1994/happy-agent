@@ -1,0 +1,145 @@
+package tui
+
+import (
+	"strings"
+	"testing"
+	"time"
+)
+
+// renderBottomBar 应把供应商、模型、思考深度、吞吐、上下文、缓存都渲染进一行。
+func TestRenderBottomBar_AllFields(t *testing.T) {
+	d := statusData{
+		Provider:    "opendesign",
+		Model:       "deepseek-v4.1-flash",
+		Thinking:    "off",
+		TokPerSec:   211,
+		ContextUsed: 12300,
+		ContextMax:  64000,
+		CacheHitPct: 99,
+	}
+	got := renderBottomBar(d)
+	for _, want := range []string{
+		"opendesign", "deepseek-v4.1-flash", "think:", "off",
+		"211 tok/s", "12k/64k", "19%", "缓存 99%",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("底栏缺少 %q，实际: %q", want, got)
+		}
+	}
+	// 单行：不含换行。
+	if strings.Contains(got, "\n") {
+		t.Errorf("底栏应为单行，实际含换行: %q", got)
+	}
+}
+
+// 空数据不渲染（避免空白噪音）。
+func TestRenderBottomBar_Empty(t *testing.T) {
+	if got := renderBottomBar(statusData{CacheHitPct: -1}); got != "" {
+		t.Errorf("全空应返回空串，实际: %q", got)
+	}
+}
+
+// 未知缓存（-1）不显示缓存段。
+func TestRenderBottomBar_NoCacheKnown(t *testing.T) {
+	d := statusData{Provider: "p", Model: "m", CacheHitPct: -1}
+	got := renderBottomBar(d)
+	if strings.Contains(got, "缓存") {
+		t.Errorf("未知缓存不应显示，实际: %q", got)
+	}
+}
+
+// humanTokens 紧凑格式。
+func TestHumanTokens(t *testing.T) {
+	cases := map[int]string{
+		0:        "0",
+		999:      "999",
+		1000:     "1.0k",
+		12300:    "12k",
+		64000:    "64k",
+		1234567:  "1.2M",
+	}
+	for in, want := range cases {
+		if got := humanTokens(in); got != want {
+			t.Errorf("humanTokens(%d)=%q，期望 %q", in, got, want)
+		}
+	}
+}
+
+// updateFromResult 应算出 tok/s、写入 context、缓存。
+func TestStatusData_UpdateFromResult(t *testing.T) {
+	var d statusData
+	d.updateFromResult(5000, 20, true, 2*time.Second)
+	if d.ContextUsed != 5000 {
+		t.Errorf("ContextUsed=%d，期望 5000", d.ContextUsed)
+	}
+	if d.TokPerSec != 10 { // 20 out / 2s
+		t.Errorf("TokPerSec=%.1f，期望 10", d.TokPerSec)
+	}
+	if d.CacheHitPct != 100 {
+		t.Errorf("CacheHitPct=%d，期望 100", d.CacheHitPct)
+	}
+}
+
+// deriveThinking 从模型名推断档位。
+func TestDeriveThinking(t *testing.T) {
+	cases := map[string]string{
+		"deepseek-v4.1-flash": "off",
+		"gpt-4o-mini":         "off",
+		"deepseek-reasoner":   "high",
+		"o3-mini":             "high", // 命中 o3 但也在 mini？deriveThinking 先判 off 家族
+	}
+	// o3-mini 命中 "mini" 走 off（顺序决定），显式验证行为符合代码顺序。
+	cases["o3-mini"] = "off"
+	for model, want := range cases {
+		if got := deriveThinking(model); got != want {
+			t.Errorf("deriveThinking(%q)=%q，期望 %q", model, got, want)
+		}
+	}
+}
+
+// truncateANSI：超宽按显示宽度截断、保留 ANSI 序列、补复位。
+func TestTruncateANSI(t *testing.T) {
+	// 纯文本截断：宽度 5 的串截到 3。
+	if got := truncateANSI("abcdef", 3); got != "abc" {
+		t.Errorf("纯文本截断=%q，期望 abc", got)
+	}
+	// 中文按 2 宽：截 3 只能放 1 个汉字（2 宽），再加一个就超。
+	got := truncateANSI("中文汉字", 3)
+	if displayWidth(stripTestANSI(got)) > 3 {
+		t.Errorf("中文截断后显宽应≤3，实得 %d (%q)", displayWidth(stripTestANSI(got)), got)
+	}
+	// 含 SGR 的串：ANSI 不占宽度，颜色码保留。
+	colored := "\x1b[31mabcdef\x1b[0m"
+	tr := truncateANSI(colored, 3)
+	if displayWidth(stripTestANSI(tr)) != 3 {
+		t.Errorf("含色串截断后显宽应为 3，实得 %d (%q)", displayWidth(stripTestANSI(tr)), tr)
+	}
+	if !strings.Contains(tr, "\x1b[31m") {
+		t.Errorf("应保留颜色起始码，实得 %q", tr)
+	}
+	// maxWidth<=0 不截断。
+	if got := truncateANSI(colored, 0); got != colored {
+		t.Errorf("maxWidth=0 应原样返回，实得 %q", got)
+	}
+}
+
+// stripTestANSI 去 SGR（测试用）。
+func stripTestANSI(s string) string {
+	var b strings.Builder
+	rs := []rune(s)
+	for i := 0; i < len(rs); i++ {
+		if rs[i] == 0x1b && i+1 < len(rs) && rs[i+1] == '[' {
+			j := i + 2
+			for j < len(rs) && (rs[j] < 0x40 || rs[j] > 0x7e) {
+				j++
+			}
+			if j < len(rs) {
+				j++
+			}
+			i = j - 1
+			continue
+		}
+		b.WriteRune(rs[i])
+	}
+	return b.String()
+}

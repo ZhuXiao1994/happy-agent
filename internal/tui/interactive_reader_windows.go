@@ -4,6 +4,7 @@ package tui
 
 import (
 	"fmt"
+	"io"
 	"strings"
 	"unsafe"
 
@@ -62,6 +63,7 @@ type keyEvent struct {
 	down bool
 	vk   uint16
 	char uint16
+	ctrl bool // 是否按住 Ctrl（dwControlKeyState 的 LEFT/RIGHT_CTRL_PRESSED）
 }
 
 // readConsoleOneKey 读一个 INPUT_RECORD，返回关键字段；ok=false 表示读失败/EOF。
@@ -86,7 +88,11 @@ func readConsoleOneKey(h uintptr) (keyEvent, bool) {
 	down := *(*int32)(unsafe.Pointer(&ke[0])) != 0
 	vk := *(*uint16)(unsafe.Pointer(&ke[6]))
 	ch := *(*uint16)(unsafe.Pointer(&ke[10]))
-	return keyEvent{down: down, vk: vk, char: ch}, true
+	// dwControlKeyState 在 KEY_EVENT_RECORD 的 +12（ke 内偏移 12）。
+	ctrlState := *(*uint32)(unsafe.Pointer(&ke[12]))
+	const leftCtrl, rightCtrl = 0x0008, 0x0004
+	ctrl := ctrlState&(leftCtrl|rightCtrl) != 0
+	return keyEvent{down: down, vk: vk, char: ch, ctrl: ctrl}, true
 }
 
 // readLineInteractive 以逐键方式读取一行，边输入边在下方显示命令候选。
@@ -114,7 +120,11 @@ func (r *REPL) readLineInteractive() (string, bool) {
 		return "", false
 	}
 	oldOut, _ := getConsoleModeW(hOut)
-	newIn := oldIn &^ (enableLineInput | enableEchoInput | enableProcessedInput)
+	// 保留 enableProcessedInput：这一位置位时，IME 组合上屏后的完整字符才会以
+	// KEY_EVENTW 的 UnicodeChar 送达；清掉它中文输入法组字阶段完全收不到事件。
+	// 只关行缓冲和回显，让 ReadConsoleInputW 逐键拿到字符。
+	newIn := oldIn &^ (enableLineInput | enableEchoInput)
+	newIn |= enableProcessedInput
 	if !setConsoleModeW(hIn, newIn) {
 		fmt.Fprintln(r.out, style.FG(style.Warn,
 			"[逐键失败] SetConsoleMode 关闭行缓冲失败，回退整行"))
@@ -157,6 +167,17 @@ func (r *REPL) readLineInteractive() (string, bool) {
 
 		switch ke.vk {
 		case vkReturn:
+			// 已知缺陷（里程碑 189）：/mode 是 /model 的前缀，敲完整 "/mode"
+			// 后候选里仍有 [/mode /model] 两项，旧逻辑见候选>1 就进"选择"，
+			// 导致用户按回车被迫在 /mode、/model 之间选，而不是执行 /mode。
+			// 修法：输入已精确等于某个完整命令时，直接提交，不进候选选择。
+			if isExactCommand(strings.TrimSpace(string(buf))) {
+				final := strings.TrimSpace(string(buf))
+				fmt.Fprint(r.out, "\r\x1b[J")
+				fmt.Fprint(r.out, style.FG(style.User, "> ")+final+"\r\n")
+				r.out.Flush()
+				return final, true
+			}
 			// 第一次回车：若有多候选且还没进入选择 → 进入选择模式，不提交。
 			// 已进入选择（或只有唯一/无候选）→ 提交 hightlight 项/原文。
 			if !selecting && len(cs.Candidates) > 1 {
@@ -227,16 +248,123 @@ func (r *REPL) readLineInteractive() (string, bool) {
 				sel = 0
 				r.renderFrameSel(buf, sel, selecting)
 			} else if ke.char >= 0x80 {
-				// IME/宽字符：交回整行。
-				setConsoleModeW(hIn, oldIn)
-				if oldOut != 0 {
-					setConsoleModeW(hOut, oldOut)
-				}
-				rest, _ := r.in.ReadString('\n')
-				rest = strings.TrimRight(rest, "\r\n")
-				return string(buf) + string(rune(ke.char)) + rest, true
+				// 宽字符（CJK 等）：IME 上屏后 UnicodeChar 直接送达，正常 append。
+				// 保留 enableProcessedInput 后，组合阶段的拼音由 IME 内部消化，
+				// 这里只会收到已上屏的完整汉字，直接进 buf 即可，无需切回行模式。
+				selecting = false
+				buf = append(buf, rune(ke.char))
+				sel = 0
+				r.renderFrameSel(buf, sel, selecting)
 			}
 		}
+	}
+}
+
+// readLineRaw 以逐键方式读取一行朴素输入（无候选补全），用于 /sessions、
+// /provider 等的"yes 确认 / 编号输入"这类二次交互。
+//
+// 里程碑 195：这些确认原来走 r.in.ReadString('\n')（bufio 行读取）。在真终端
+// 里主输入用 ReadConsoleInputW 逐键、确认却用 bufio，两者抢占同一 stdin，且
+// 中文输入法组合态下回车被 IME 消费、bufio 永远等不到 '\n' → 卡死且 Ctrl+C 无效。
+// 改为与主输入相同的逐键通道，IME 上屏字符正常送达，Ctrl+C 也能被检测退出。
+//
+// 返回 (line, ok)：ok=false 表示 Esc/Ctrl+C/读取失败/EOF，调用方应视为取消。
+func (r *REPL) readLineRaw() (string, bool) {
+	return readLineKeys(r.out)
+}
+
+// readLineKeys 是逐键读一行的包级实现（不含候选补全），供 REPL.readLineRaw
+// 与 ConsoleApprover 等所有"要用户输入一行"的地方共用。
+//
+// 里程碑 197：把这段逻辑从 REPL 方法抽成包级函数，让权限确认（ConsoleApprover）
+// 也能复用——它原来用 bufio.ReadString，在中文输入法下同样会卡死。
+//
+// 参数 w 是回显目标（REPL 传自己的 bufio.Writer，审批器传 os.Stdout）。
+// 返回 (line, ok)：ok=false 表示 Esc/Ctrl+C/读取失败/EOF，调用方视为取消。
+func readLineKeys(w io.Writer) (string, bool) {
+	hIn, _, _ := procGetStdHandle.Call(stdInputHandle)
+	hOut, _, _ := procGetStdHandle.Call(stdOutputOut)
+	oldIn, okIn := getConsoleModeW(hIn)
+	if !okIn {
+		return "", false // 非真控制台（管道/重定向）：调用方应回退 bufio
+	}
+	oldOut, _ := getConsoleModeW(hOut)
+	newIn := oldIn &^ (enableLineInput | enableEchoInput)
+	newIn |= enableProcessedInput
+	if !setConsoleModeW(hIn, newIn) {
+		return "", false
+	}
+	restore := func() {
+		setConsoleModeW(hIn, oldIn)
+		if oldOut != 0 {
+			setConsoleModeW(hOut, oldOut)
+		}
+	}
+	defer restore()
+
+	var buf []rune
+	// 不擦整行（提示行是调用方在同一行打印的），只做"追加字符 / 退格消字"。
+	// 逐字符追加回显：新字符直接打；退格用 "\b \b" 擦掉上一个字符。
+	for {
+		ke, ok := readConsoleOneKey(hIn)
+		if !ok {
+			fmt.Fprint(w, "\r\n")
+			flushWriter(w)
+			return string(buf), len(buf) > 0
+		}
+		if !ke.down {
+			continue
+		}
+		switch ke.vk {
+		case vkReturn:
+			fmt.Fprint(w, "\r\n")
+			flushWriter(w)
+			return string(buf), true
+		case vkEscape:
+			fmt.Fprint(w, "\r\n")
+			flushWriter(w)
+			return "", false
+		case vkBack:
+			if len(buf) > 0 {
+				last := buf[len(buf)-1]
+				buf = buf[:len(buf)-1]
+				// 宽字符（中文）占 2 列，退格两次擦净。
+				if isWide(last) {
+					fmt.Fprint(w, "\b\b  \b\b")
+				} else {
+					fmt.Fprint(w, "\b \b")
+				}
+				flushWriter(w)
+			}
+		default:
+			if ke.vk == 0x43 && ke.ctrl { // Ctrl+C
+				fmt.Fprint(w, "\r\n")
+				flushWriter(w)
+				return "", false
+			}
+			if ke.char == '\r' {
+				fmt.Fprint(w, "\r\n")
+				flushWriter(w)
+				return string(buf), true
+			}
+			if ke.char == 3 { // ETX = Ctrl+C
+				fmt.Fprint(w, "\r\n")
+				flushWriter(w)
+				return "", false
+			}
+			if ke.char >= 32 || ke.char >= 0x80 { // 可打印 ASCII 与宽字符（中文）
+				buf = append(buf, rune(ke.char))
+				fmt.Fprint(w, string(rune(ke.char))) // 直接回显该字符
+				flushWriter(w)
+			}
+		}
+	}
+}
+
+// flushWriter 若 w 带 Flush 方法就刷一下（bufio.Writer 需要，os.Stdout 不需要）。
+func flushWriter(w io.Writer) {
+	if f, ok := w.(interface{ Flush() error }); ok {
+		_ = f.Flush()
 	}
 }
 
@@ -282,6 +410,9 @@ func (r *REPL) renderFrameSel(buf []rune, sel int, selecting bool) {
 	}
 	fmt.Fprint(r.out, b.String())
 	r.out.Flush()
+	// 里程碑 190：\x1b[J 会清到屏幕底，把最底行状态栏一起擦掉。
+	// 重绘完立刻补画底栏，保证打字时底栏也在（否则一敲键就消失）。
+	r.drawBar()
 }
 
 // KeystrokeDiagnostic 返回逐键读取能力的诊断字符串（供 --doctor 用）。

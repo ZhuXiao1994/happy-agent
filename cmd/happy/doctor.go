@@ -152,6 +152,13 @@ func runDoctor(cfg *config.Config, root string) int {
 	// 先看这一行判断到底走的是逐键还是整行回退。
 	line("ok", "联想/逐键", tui.KeystrokeDiagnostic())
 
+	// 终端尺寸探测（里程碑 193）：底栏锁行依赖这个东西，拿不到就走降级路径。
+	if h, w, ok := tui.ConsoleSizeDiag(); ok {
+		line("ok", "终端尺寸", fmt.Sprintf("%d 行 x %d 列（底栏可锁底行）", h, w))
+	} else {
+		line("fail", "终端尺寸", "GetConsoleScreenBufferInfo 失败——底栏无法锁定最底行（会走降级定位）")
+	}
+
 	fmt.Printf("\n%d ok, %d warn, %d fail\n\n", ok, warn, fail)
 	if fail > 0 {
 		return 1

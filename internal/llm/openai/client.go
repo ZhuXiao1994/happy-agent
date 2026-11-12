@@ -106,6 +106,19 @@ type wireRequest struct {
 	StreamOptions *streamOpts   `json:"stream_options,omitempty"`
 	MaxTokens     int           `json:"max_tokens,omitempty"`
 	Temperature   float64       `json:"temperature"`
+	// ReasoningEffort：OpenAI 兼容的思考深度（low/medium/high）。空则不发送。
+	ReasoningEffort string `json:"reasoning_effort,omitempty"`
+	// Thinking：DeepSeek 等用 {type:"enabled"/"disabled"} 表达开关。仅当需要时才发。
+	Thinking *thinkingObj `json:"thinking,omitempty"`
+}
+
+type thinkingObj struct {
+	Type string `json:"type"`
+}
+
+// isDeepSeek 判断模型是否走 DeepSeek 系（需要 thinking 开关而非 reasoning_effort）。
+func isDeepSeek(model string) bool {
+	return strings.Contains(strings.ToLower(model), "deepseek")
 }
 
 type streamOpts struct {
@@ -174,6 +187,18 @@ func (c *Client) Stream(ctx context.Context, req llm.Request) (<-chan llm.Delta,
 		StreamOptions: &streamOpts{IncludeUsage: true},
 		MaxTokens:     req.MaxTokens,
 		Temperature:   req.Temperature,
+	}
+	// 思考深度：标准 reasoning_effort（low/medium/high）。
+	// "off" 不发送 reasoning_effort（等价默认关闭），但对 deepseek 显式发 disabled。
+	if req.ReasoningEffort != "" && req.ReasoningEffort != "off" {
+		wr.ReasoningEffort = req.ReasoningEffort
+	}
+	if isDeepSeek(req.Model) && req.ReasoningEffort != "" {
+		typ := "enabled"
+		if req.ReasoningEffort == "off" {
+			typ = "disabled"
+		}
+		wr.Thinking = &thinkingObj{Type: typ}
 	}
 	for _, t := range req.Tools {
 		var wt wireTool

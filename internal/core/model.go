@@ -24,6 +24,8 @@ type ModelRequest struct {
 	Tools       []ToolSpec
 	MaxTokens   int
 	Temperature float64
+	// ReasoningEffort 是思考深度：""/"off"/"low"/"medium"/"high"。
+	ReasoningEffort string
 }
 
 // Model 是 core 依赖的模型接口（由 llm.Provider 适配）。

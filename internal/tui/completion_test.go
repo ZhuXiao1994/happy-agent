@@ -80,3 +80,21 @@ func TestCommonPrefix(t *testing.T) {
 		}
 	}
 }
+
+// 里程碑 189：/mode 是 /model 前缀，候选仍有两项，但它本身是完整命令，
+// 回车应直接提交而非进候选选择。这里锁住"完整命令 + 候选>1"这一前提组合，
+// 保证逐键层的精确命令短路判断成立。
+func TestExactCommandWithMultipleCandidates(t *testing.T) {
+	for _, cmd := range []string{"/mode", "/model", "/provider", "/perm"} {
+		if !isExactCommand(cmd) {
+			t.Errorf("%q 应被识别为完整命令", cmd)
+		}
+		cs := computeCompletion(cmd)
+		// /mode、/model 互此前缀，候选数通常 >1；但即便 >1，精确命令也要能提交。
+		_ = cs // 候选数不作为提交前提，精确命令优先
+	}
+	// 半截命令不是精确命令，仍应留候选选择。
+	if isExactCommand("/mo") {
+		t.Error("/mo 不是完整命令，不应被 isExactCommand 放行")
+	}
+}

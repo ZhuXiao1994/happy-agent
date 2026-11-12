@@ -14,10 +14,11 @@ const (
 )
 
 var (
-	kernel32           = syscall.NewLazyDLL("kernel32.dll")
-	procGetConsoleMode = kernel32.NewProc("GetConsoleMode")
-	procSetConsoleMode = kernel32.NewProc("SetConsoleMode")
-	procGetStdHandle   = kernel32.NewProc("GetStdHandle")
+	kernel32                     = syscall.NewLazyDLL("kernel32.dll")
+	procGetConsoleMode           = kernel32.NewProc("GetConsoleMode")
+	procSetConsoleMode           = kernel32.NewProc("SetConsoleMode")
+	procGetStdHandle             = kernel32.NewProc("GetStdHandle")
+	procGetConsoleScreenBufInfo  = kernel32.NewProc("GetConsoleScreenBufferInfo")
 )
 
 // stdOutputHandle 是 GetStdHandle 的 STD_OUTPUT_HANDLE 参数（(DWORD)-11）。
@@ -54,4 +55,71 @@ func terminalSupportsANSI() bool {
 	newMode := mode | enableVirtualTerminalProcessing | enableProcessedOutput
 	r, _, _ = procSetConsoleMode.Call(h, uintptr(newMode))
 	return r != 0
+}
+
+// consoleWindowHeight 返回控制台窗口可见行数（终端高度 H）。失败返回 0。
+//
+// CONSOLE_SCREEN_BUFFER_INFO 布局（x64，2 字节对齐）：
+//
+//	COORD dwSize;            // +0  (4)
+//	COORD dwCursorPosition;  // +4  (4)
+//	WORD  wAttributes;       // +8  (2)
+//	SMALL_RECT srWindow;     // +10 { Left+10, Top+12, Right+14, Bottom+16 }  各 SHORT
+//
+// 里程碑 194：之前把 srWindow 各字段偏移写成 +12/+14/+18，整体偏了 2 字节，
+// 读到的 Top/Bottom 是相邻字段的碎片，算出 -81 行这种负数高度——于是底栏
+// 定位到乱七八糟的行、和内容混排。修正为 Left+10/Top+12/Right+14/Bottom+16。
+func consoleWindowHeight() int {
+	h, _, _ := procGetStdHandle.Call(stdOutputHandle)
+	if h == 0 || h == uintptr(syscall.InvalidHandle) {
+		return 0
+	}
+	var info [22]byte // 足够容纳 CONSOLE_SCREEN_BUFFER_INFO
+	r, _, _ := procGetConsoleScreenBufInfo.Call(h, uintptr(unsafe.Pointer(&info[0])))
+	if r == 0 {
+		return 0
+	}
+	top := int16(*(*uint16)(unsafe.Pointer(&info[12])))
+	bottom := int16(*(*uint16)(unsafe.Pointer(&info[16])))
+	height := int(bottom-top) + 1
+	if height <= 0 {
+		return 0
+	}
+	return height
+}
+
+// consoleWindowWidth 返回控制台窗口可见列数（终端宽度 W）。失败返回 0。
+// srWindow.Left 在 +10，srWindow.Right 在 +14。
+func consoleWindowWidth() int {
+	h, _, _ := procGetStdHandle.Call(stdOutputHandle)
+	if h == 0 || h == uintptr(syscall.InvalidHandle) {
+		return 0
+	}
+	var info [22]byte
+	r, _, _ := procGetConsoleScreenBufInfo.Call(h, uintptr(unsafe.Pointer(&info[0])))
+	if r == 0 {
+		return 0
+	}
+	left := int16(*(*uint16)(unsafe.Pointer(&info[10])))
+	right := int16(*(*uint16)(unsafe.Pointer(&info[14])))
+	width := int(right-left) + 1
+	if width <= 0 {
+		return 0
+	}
+	return width
+}
+
+// ConsoleSizeDiag 供 --doctor 显示：返回 (高度, 宽度, 是否拿到原始信息)。
+func ConsoleSizeDiag() (int, int, bool) {
+	h, _, _ := procGetStdHandle.Call(stdOutputHandle)
+	var info [22]byte
+	r, _, _ := procGetConsoleScreenBufInfo.Call(h, uintptr(unsafe.Pointer(&info[0])))
+	if r == 0 {
+		return 0, 0, false
+	}
+	top := int16(*(*uint16)(unsafe.Pointer(&info[12])))
+	bottom := int16(*(*uint16)(unsafe.Pointer(&info[16])))
+	left := int16(*(*uint16)(unsafe.Pointer(&info[10])))
+	right := int16(*(*uint16)(unsafe.Pointer(&info[14])))
+	return int(bottom-top) + 1, int(right-left) + 1, true
 }

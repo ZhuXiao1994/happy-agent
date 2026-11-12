@@ -47,6 +47,8 @@ type LoopConfig struct {
 	MaxTokens int  // 单次输出上限
 	PlanMode  bool // true => 只暴露只读工具
 	OnEvent   func(Event)
+	// ReasoningEffort 是思考深度（""/"off"/"low"/"medium"/"high"），透传给模型请求。
+	ReasoningEffort string
 	// MaxDuration 是单轮任务的墙钟上限（0 => defaultTurnMaxDuration）。
 	// 只有轮次上限时，慢模型下 200 轮可能跑数小时。
 	MaxDuration time.Duration
@@ -92,6 +94,12 @@ func NewSession(cfg LoopConfig) *Session {
 
 // History 暴露只读历史（测试用）。
 func (s *Session) History() *History { return s.history }
+
+// SetReasoningEffort 设置思考深度（""/"off"/"low"/"medium"/"high"），下一次请求生效。
+func (s *Session) SetReasoningEffort(level string) { s.cfg.ReasoningEffort = level }
+
+// ReasoningEffort 返回当前思考深度。
+func (s *Session) ReasoningEffort() string { return s.cfg.ReasoningEffort }
 
 // ensureBudget 在请求前做上下文压缩（docs/04 §3.1）。
 // 两级：① MicroCompact（免费）② 模型摘要（付费）。
@@ -239,12 +247,13 @@ func (s *Session) Run(ctx context.Context, userText string) TurnResult {
 		}
 
 		req := ModelRequest{
-			Model:       s.cfg.Model.Name(),
-			System:      s.cfg.System,
-			Messages:    msgs,
-			Tools:       specs,
-			MaxTokens:   s.cfg.MaxTokens,
-			Temperature: 0,
+			Model:           s.cfg.Model.Name(),
+			System:          s.cfg.System,
+			Messages:        msgs,
+			Tools:           specs,
+			MaxTokens:       s.cfg.MaxTokens,
+			Temperature:     0,
+			ReasoningEffort: s.cfg.ReasoningEffort,
 		}
 		if s.cfg.RequestHook != nil {
 			s.cfg.RequestHook(req)

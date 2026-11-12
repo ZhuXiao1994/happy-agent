@@ -21,6 +21,9 @@ type liveSession struct {
 	mode     string
 	boundary string
 	pojia    bool
+	// thinking 是思考深度（""/"off"/"low"/"medium"/"high"），/think 设置。
+	// 不重建会话，直接写底层 Session 的可变字段，下一轮请求生效。
+	thinking string
 
 	// rebuild 在配置变化时重建底层会话配置。
 	rebuild func(mode string) *core.Session
@@ -28,6 +31,7 @@ type liveSession struct {
 	// undo / store / loader 支撑 /undo 与 /sessions
 	undo        *undoStack
 	store       *session.Store
+	wsRoot      string // 工作区路径（/new 开新会话记录用）
 	loader      func(recs []session.Record) *core.Session
 	writer      *session.Writer         // 会话记录（REPL 路径必须落盘）
 	cancelTurn  context.CancelCauseFunc // 当前 turn 的取消函数（Ctrl+C）
@@ -196,6 +200,65 @@ func (l *liveSession) SetWriter(w *session.Writer) {
 	l.mu.Unlock()
 }
 
+// SetWorkspace 记录工作区路径，供 /new 开新会话记录文件使用。
+func (l *liveSession) SetWorkspace(root string) {
+	l.mu.Lock()
+	l.wsRoot = root
+	l.mu.Unlock()
+}
+
+// DeleteSessions 删除若干历史会话（按 id 前缀），转发到 store。
+func (l *liveSession) DeleteSessions(prefixes []string) ([]string, error) {
+	l.mu.Lock()
+	store := l.store
+	l.mu.Unlock()
+	if store == nil {
+		return nil, fmt.Errorf("会话存储不可用")
+	}
+	return store.DeleteSessions(prefixes)
+}
+
+// NewSession 清空当前对话，就地开一段全新对话（/new 命令）。
+//
+// 语义：模型忘记之前所有内容，从零开始；但模式/边界/破甲/思考深度等设置保留。
+// 同时另开一个会话记录文件，旧对话仍留在 /sessions 历史里可 /resume 回来。
+func (l *liveSession) NewSession() error {
+	l.mu.Lock()
+	s := l.sess
+	store := l.store
+	root := l.wsRoot
+	oldWriter := l.writer
+	var model string
+	if fn := l.modelStatus; fn != nil {
+		model = fn().Model
+	}
+	l.mu.Unlock()
+
+	// 1) 清空底层会话历史（不重建，凭据/工具/guard 都保留）。
+	if s != nil {
+		s.History().Reset()
+	}
+
+	// 2) 关旧记录，开新记录，并把 last 指向新会话。
+	if store != nil && root != "" {
+		if oldWriter != nil {
+			_ = oldWriter.Close()
+		}
+		if nw, err := store.NewSession(root, model); err == nil {
+			l.mu.Lock()
+			l.writer = nw
+			l.mu.Unlock()
+			_ = store.SetLast(nw.ID())
+		}
+	}
+
+	// 3) 重置 goal 相关状态。
+	l.mu.Lock()
+	l.goalObjective = ""
+	l.mu.Unlock()
+	return nil
+}
+
 // SetGoalObjective 设定 goal 判据（/mode goal <判据>）。
 func (l *liveSession) SetGoalObjective(obj string) {
 	l.mu.Lock()
@@ -225,6 +288,24 @@ func (l *liveSession) Mode() string {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return l.mode
+}
+
+// SetThinking 设置思考深度并写入底层会话（不重建，下一轮生效）。
+func (l *liveSession) SetThinking(level string) {
+	l.mu.Lock()
+	l.thinking = level
+	s := l.sess
+	l.mu.Unlock()
+	if s != nil {
+		s.SetReasoningEffort(level)
+	}
+}
+
+// Thinking 返回当前思考深度。
+func (l *liveSession) Thinking() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.thinking
 }
 
 // SetBoundary 设置边界（由权限守卫在下次判定时读取）。

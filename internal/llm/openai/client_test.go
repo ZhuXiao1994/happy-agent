@@ -174,3 +174,93 @@ func TestFriendlyConnErrRemote(t *testing.T) {
 		t.Fatalf("应提示查看配置: %s", msg)
 	}
 }
+
+// 里程碑 191：/think 设置的思考深度必须真的进请求体。
+// 标准模型用 reasoning_effort；deepseek 额外带 thinking 开关。
+func TestReasoningEffortInRequest(t *testing.T) {
+	cases := []struct {
+		name     string
+		model    string
+		effort   string
+		wantRE   string // reasoning_effort 期望值（空=不应出现）
+		wantType string // thinking.type 期望值（空=不应出现）
+	}{
+		{"off_standard", "gpt-4o", "off", "", ""},
+		{"high_standard", "gpt-4o", "high", "high", ""},
+		{"off_deepseek", "deepseek-v4", "off", "", "disabled"},
+		{"high_deepseek", "deepseek-v4", "high", "high", "enabled"},
+		{"empty_no_effect", "gpt-4o", "", "", ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var body string
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				b := make([]byte, r.ContentLength)
+				r.Body.Read(b)
+				body = string(b)
+				w.Header().Set("Content-Type", "text/event-stream")
+				fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"x\"}}]}\n\n")
+				fmt.Fprint(w, "data: [DONE]\n\n")
+			}))
+			defer srv.Close()
+			c := New(srv.URL, "", tc.model)
+			stream, err := c.Stream(context.Background(), llm.Request{
+				Model:           tc.model,
+				ReasoningEffort: tc.effort,
+				Messages:        []core.Message{{Role: core.RoleUser, Text: "hi"}},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			for range stream {
+			}
+			if tc.wantRE == "" {
+				if strings.Contains(body, "reasoning_effort") {
+					t.Errorf("不应有 reasoning_effort，body=%s", body)
+				}
+			} else if !strings.Contains(body, `"reasoning_effort":"`+tc.wantRE+`"`) {
+				t.Errorf("应有 reasoning_effort=%s，body=%s", tc.wantRE, body)
+			}
+			if tc.wantType == "" {
+				if strings.Contains(body, "thinking") {
+					t.Errorf("不应有 thinking，body=%s", body)
+				}
+			} else if !strings.Contains(body, `"thinking":{"type":"`+tc.wantType+`"}`) {
+				t.Errorf("应有 thinking.type=%s，body=%s", tc.wantType, body)
+			}
+		})
+	}
+}
+
+// max 档位：标准模型透传 reasoning_effort=max；deepseek 发 enabled。
+func TestReasoningMaxLevel(t *testing.T) {
+	cases := []struct{ model, wantRE, wantType string }{
+		{"gpt-4o", "max", ""},
+		{"deepseek-v4", "max", "enabled"},
+	}
+	for _, tc := range cases {
+		var body string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			b := make([]byte, r.ContentLength)
+			r.Body.Read(b)
+			body = string(b)
+			w.Header().Set("Content-Type", "text/event-stream")
+			fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"x\"}}]}\n\n")
+			fmt.Fprint(w, "data: [DONE]\n\n")
+		}))
+		c := New(srv.URL, "", tc.model)
+		stream, _ := c.Stream(context.Background(), llm.Request{
+			Model: tc.model, ReasoningEffort: "max",
+			Messages: []core.Message{{Role: core.RoleUser, Text: "hi"}},
+		})
+		for range stream {
+		}
+		srv.Close()
+		if !strings.Contains(body, `"reasoning_effort":"`+tc.wantRE+`"`) {
+			t.Errorf("%s 应有 reasoning_effort=max，body=%s", tc.model, body)
+		}
+		if tc.wantType != "" && !strings.Contains(body, `"thinking":{"type":"`+tc.wantType+`"}`) {
+			t.Errorf("%s 应有 thinking.type=%s，body=%s", tc.model, tc.wantType, body)
+		}
+	}
+}
