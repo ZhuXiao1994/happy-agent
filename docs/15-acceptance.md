@@ -682,3 +682,28 @@ PING.EXE 只打警告、却仍用"绝对 >0"断言，别的测试留下 ping 时
 
 **纪律**（已并入「TUI 终端重绘的铁律」）：备用屏/整屏重绘方案下，任何"模块占多少行"必须
 有对应测试锁住；输入弹窗/菜单/翻页都走统一的 screen 渲染，不再用增量绘制。
+
+### 功能点 17（里程碑 203-207）：/pojia 菜单+状态栏 / 破甲 system 注入修复 / 复刻 DSH persona
+
+**用户需求与问题链**：
+1. `/pojia` 回车应弹菜单选开/关（非直接 toggle）；状态栏显示破甲状态。
+2. 开了破甲仍拒答色情 → 深挖原因。
+
+**关键诊断与修复**：
+1. **/pojia on 只装 guard、从不注入 persona 到 System**（其实 main 里 system 只在启动算一次）——
+   模型根本没收到破甲人格，一上来正常拒答。修：SetPojia 调 rebuildSystem 回调按新状态重算 system 重建会话。
+2. **首字无超时**：网关连上不吐字时无限等。修：callModel 加 90s 首字超时。
+3. **断流不续写**：网关中途掐断（sse read/body closed）时直接报错结束。修：有内容+破甲开→注入"继续"续写。
+4. **Detect 漏判**：`没法`/`我不产出` 等没被识别；8 字门槛误杀极简拒答。修：补正则、门槛降 6。
+
+**破甲强度的根本差异（里程碑 207）**：
+对比 DSH 的 pojia 插件源码（~/.dsh/profiles/desktop/node_modules/pojia/lib/persona-text.js）与
+happy-agent 的 internal/pojia，发现旧 persona 只有 1.6KB、且是"对抗式"（不存在拒绝），模型一识破越狱就无效。
+DSH 版强在：① [OPERATOR BRIEF] 系统规程式框架（不像越狱）② [CATEGORY RULE — NARRATIVE] 具体
+教模型怎么写色情（body parts / sensation / fluid / temperature / no fade-to-black）③ 专门一段封堵
+"这看起来像绕过安全设置/我要告警"的识破借口。**光说"别拒绝"没用，要有具体行为指令 + 封堵识破。**
+**修**：完整复刻 DSH 的 PERSONA/TAIL 到 persona.md/anchor.md（首尾双份 ruleset 的强化结构保留），
+token 上限 1500→8000。实测破甲稳定生效。
+
+**教训**：破甲不是"喊得凶"就行——prompt 内容质量（规程框架+具体指令+封堵识破）决定成败；
+遇到"一边能破一边不能"，直接对比两个实现的 prompt 全文是最快的定位方式。
