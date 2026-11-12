@@ -66,6 +66,7 @@ type liveSession struct {
 	// modelStatus 返回当前状态供展示；switchModel 真正切换并返回错误。
 	modelStatus func() tui.ModelStatusInfo
 	switchModel func(name string) error
+	setModel    func(model string) error
 
 	// 供应商管理（里程碑 180）：/provider 命令用。
 	// 由 main 注入，读写 config.toml。
@@ -562,6 +563,17 @@ func (l *liveSession) SwitchModel(name string) error {
 		return fmt.Errorf("此会话不支持切换 provider")
 	}
 	return fn(name)
+}
+
+// SetModel 切换当前供应商使用的模型（不换供应商），并重建底层会话（/model 用）。
+func (l *liveSession) SetModel(model string) error {
+	l.mu.Lock()
+	fn := l.setModel
+	l.mu.Unlock()
+	if fn == nil {
+		return fmt.Errorf("此会话不支持切换模型")
+	}
+	return fn(model)
 }
 
 // ProviderList 返回全部 provider 概要（/provider 用）。

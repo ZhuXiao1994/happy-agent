@@ -18,7 +18,7 @@ func TestMainWiresModelSwitch(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := string(src)
-	for _, want := range []string{"live.modelStatus =", "live.switchModel ="} {
+	for _, want := range []string{"live.modelStatus =", "live.switchModel =", "live.setModel ="} {
 		if !strings.Contains(s, want) {
 			t.Errorf("main 应设置 %q（否则 /model 在真机上无效）", want)
 		}

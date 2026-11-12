@@ -57,6 +57,8 @@ type Session interface {
 	ModelStatus() ModelStatusInfo
 	// SwitchModel 切换到指定名字的已配置 provider，返回错误（名字未知 / 无 key 等）。
 	SwitchModel(providerName string) error
+	// SetModel 切换**当前供应商**使用的模型（不换供应商），重建底层会话。
+	SetModel(model string) error
 	// ProviderList 返回全部已配置 provider 的概要（/provider 用）。
 	ProviderList() []ProviderEntry
 	// AddProvider 新增/更新一个 provider 并写入配置文件（/provider add）。
@@ -90,7 +92,8 @@ type ModelStatusInfo struct {
 	Current    string   // 当前 provider 名
 	Model      string   // 当前模型
 	BaseURL    string   // 当前网关地址
-	Choices    []string // 可切换的 provider 名（含当前）
+	APIKey     string   // 当前供应商的 key（/model 拉模型列表用；可能由 env 解析而来）
+	Choices    []string // 可切换的 provider 名（含当前，/provider 用）
 	Switchable bool     // false 表示无法切换（单 provider 场景/未接线）
 	ContextSize int     // 上下文窗口大小（0 表示未配置，底栏占比显示为 n/a）
 }
@@ -672,9 +675,6 @@ func (r *REPL) handleCommand(cmd string) bool {
 		choices = permChoices
 	case "/think":
 		choices = thinkChoices
-	case "/model":
-		// provider 名前缀展开（/model ds → /model deepseek），数据来自会话。
-		choices = r.Sess.ModelStatus().Choices
 	}
 	if len(choices) > 0 {
 		arg = expandPrefix(arg, choices)
@@ -848,29 +848,12 @@ func (r *REPL) handleCommand(cmd string) bool {
 		r.out.Flush()
 
 	case "/model":
-		st := r.Sess.ModelStatus()
 		if arg == "" {
-			// 无参：显示当前 + 可选项。
-			fmt.Fprintf(r.out, "当前 provider: %s\n", style.FG(style.Accent, st.Current))
-			fmt.Fprintf(r.out, "模型: %s\n", style.FG(style.Accent, st.Model))
-			if st.BaseURL != "" {
-				fmt.Fprintf(r.out, "网关: %s\n", style.FG(style.Muted, st.BaseURL))
-			}
-			if st.Switchable && len(st.Choices) > 0 {
-				fmt.Fprintf(r.out, "可切换: %s\n", style.FG(style.Muted, strings.Join(st.Choices, " | ")))
-				fmt.Fprintln(r.out, style.FG(style.Muted, "用法: /model <名字> 切换到该 provider"))
-			} else {
-				fmt.Fprintln(r.out, style.FG(style.Muted, "（只配置了一个 provider，无其它可切换）"))
-			}
+			// 无参：拉当前供应商的模型列表，↑↓ 选模型。
+			r.modelSelectFlow()
 		} else {
-			// 切换。arg 已在前面按 provider 名做前缀展开（见 expandPrefix）。
-			if err := r.Sess.SwitchModel(arg); err != nil {
-				fmt.Fprintf(r.out, "%s\n", style.FG(style.Error, "切换失败: "+err.Error()))
-			} else {
-				ns := r.Sess.ModelStatus()
-				fmt.Fprintf(r.out, "%s\n", style.FG(style.Accent,
-					fmt.Sprintf("已切换到 provider %s（模型 %s）", ns.Current, ns.Model)))
-			}
+			// 带参：直接把当前供应商的模型设为 arg（不换供应商）。
+			r.applyModel(arg)
 		}
 		r.out.Flush()
 
@@ -1013,6 +996,147 @@ func (r *REPL) pojiaSelectFlow() {
 func (r *REPL) applyPojia(on bool) {
 	r.Sess.SetPojia(on)
 	fmt.Fprintf(r.out, "破甲: %s\n", onOff(on))
+	r.syncBarStatic()
+	if r.scr != nil {
+		r.scr.status = renderBottomBar(r.bar)
+	}
+	r.out.Flush()
+	r.render()
+}
+
+// modelSelectFlow 是 /model 无参时的交互流程：从**当前供应商**的网关拉取模型
+// 列表（/models），让用户 ↑↓ 选一个模型切过去（与 /mode、/pojia 同一套菜单）。
+// 注意：这里不换供应商——换供应商是 /provider 的事。
+func (r *REPL) modelSelectFlow() {
+	st := r.Sess.ModelStatus()
+
+	// 未接线/无网关：没法拉列表，退回手输模型名。
+	if st.BaseURL == "" {
+		fmt.Fprintln(r.out, style.FG(style.Muted,
+			"（当前供应商没有网关地址，改为手动输入模型名）"))
+		m, err := r.askField("model（如 "+st.Model+"）")
+		if err != nil || strings.TrimSpace(m) == "" {
+			r.out.Flush()
+			return
+		}
+		r.applyModel(strings.TrimSpace(m))
+		return
+	}
+
+	// 拉当前供应商的模型列表。
+	fmt.Fprint(r.out, style.FG(style.Muted,
+		"正在拉取模型列表（"+st.BaseURL+"）…（不支持 /models 或较慢时退回手输）"))
+	r.out.Flush()
+	r.render()
+	models, err := r.Sess.FetchModels(st.BaseURL, st.APIKey)
+	if err != nil || len(models) == 0 {
+		r.emitln()
+		if err != nil {
+			r.emitf("%s\n", style.FG(style.Warn, "拉取模型列表失败："+err.Error()))
+		} else {
+			r.emitf("%s\n", style.FG(style.Warn, "网关返回空模型列表。"))
+		}
+		r.emitf("%s\n", style.FG(style.Muted, "改为手动输入模型名（回车保持当前值 " + st.Model + "）。"))
+		r.render()
+		m, ferr := r.askFieldDefault("model", st.Model)
+		if ferr != nil || strings.TrimSpace(m) == "" {
+			return
+		}
+		r.applyModel(strings.TrimSpace(m))
+		return
+	}
+
+	// 当前模型排第一位方便看到，其余接上。
+	var ordered []string
+	seen := map[string]bool{}
+	if st.Model != "" && containsStr(models, st.Model) {
+		ordered = append(ordered, st.Model)
+		seen[st.Model] = true
+	}
+	for _, m := range models {
+		if !seen[m] {
+			ordered = append(ordered, m)
+			seen[m] = true
+		}
+	}
+
+	opts := make([]string, 0, len(ordered))
+	curIdx := 0
+	for i, m := range ordered {
+		if m == st.Model {
+			curIdx = i
+			opts = append(opts, fmt.Sprintf("* %-32s（当前）", m))
+		} else {
+			opts = append(opts, fmt.Sprintf("  %-32s", m))
+		}
+	}
+
+	title := fmt.Sprintf("选择模型（供应商 %s，↑↓ 选择，Enter 确认）:", st.Current)
+	if idx, ok := r.menu(title, opts, curIdx); ok {
+		if idx < 0 || idx >= len(ordered) {
+			return
+		}
+		r.applyModel(ordered[idx])
+		return
+	}
+
+	// 兜底：数字选择。
+	fmt.Fprintf(r.out, "供应商 %s 的模型（当前 %s）:\n",
+		style.FG(style.Accent, st.Current), st.Model)
+	for i, m := range ordered {
+		line := fmt.Sprintf("%d) %s", i+1, m)
+		if m == st.Model {
+			fmt.Fprintln(r.out, style.FG(style.Accent, "* "+line))
+		} else {
+			fmt.Fprintln(r.out, "  "+line)
+		}
+	}
+	fmt.Fprint(r.out, style.FG(style.Muted,
+		fmt.Sprintf("输入编号切换（1~%d，回车跳过）: ", len(ordered))))
+	r.out.Flush()
+	var ans string
+	if err := r.readAnswer(&ans); err != nil {
+		r.out.Flush()
+		return
+	}
+	ans = strings.TrimSpace(ans)
+	if ans == "" {
+		return
+	}
+	n, perr := strconv.Atoi(ans)
+	if perr != nil || n < 1 || n > len(ordered) {
+		fmt.Fprintf(r.out, "%s\n", style.FG(style.Error,
+			fmt.Sprintf("无效选择 %q（应为 1~%d 的编号）", ans, len(ordered))))
+		r.out.Flush()
+		return
+	}
+	r.applyModel(ordered[n-1])
+}
+
+// containsStr 判断切片是否含某元素。
+func containsStr(ss []string, s string) bool {
+	for _, x := range ss {
+		if x == s {
+			return true
+		}
+	}
+	return false
+}
+
+// applyModel 是切换模型的统一入口（带参 /model 与菜单选择都走这里）。
+// 只换当前供应商的模型，不换供应商。
+func (r *REPL) applyModel(model string) {
+	if model == "" {
+		return
+	}
+	if err := r.Sess.SetModel(model); err != nil {
+		fmt.Fprintf(r.out, "%s\n", style.FG(style.Error, "切换模型失败: "+err.Error()))
+		r.out.Flush()
+		return
+	}
+	ns := r.Sess.ModelStatus()
+	fmt.Fprintf(r.out, "%s\n", style.FG(style.Accent,
+		fmt.Sprintf("已切换模型为 %s（供应商 %s）", ns.Model, ns.Current)))
 	r.syncBarStatic()
 	if r.scr != nil {
 		r.scr.status = renderBottomBar(r.bar)
@@ -1956,7 +2080,7 @@ func isExactCommand(name string) bool {
 func helpText() string {
 	return `可用命令:
   /mode [plan|default|yolo|goal]   切换运行模式（默认 default）
-  /model [名字]                    查看 / 切换 provider（模型）
+  /model [模型名]                  切换当前供应商的模型（无参弹模型列表）
   /provider [add|rm 名字]          查看 / 新增 / 删除供应商配置
   /perm [global|workspace]         切换文件边界
   /think [off|low|medium|high|max] 设置思考深度

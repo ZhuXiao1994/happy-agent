@@ -804,6 +804,7 @@ func run(args []string) int {
 			Current:     curProvName,
 			Model:       cfg.Provider.Model,
 			BaseURL:     cfg.Provider.BaseURL,
+			APIKey:      cfg.Provider.APIKey,
 			Choices:     names,
 			Switchable:  len(names) > 0,
 			ContextSize: cfg.Provider.ContextSize,
@@ -855,7 +856,44 @@ func run(args []string) int {
 		live.mu.Unlock()
 		return nil
 	}
+	// /model <名字> / /model 菜单：只换当前供应商的模型，不换供应商。
+	live.setModel = func(model string) error {
+		model = strings.TrimSpace(model)
+		if model == "" {
+			return fmt.Errorf("模型名不能为空")
+		}
+		if model == cfg.Provider.Model && curProvName == cfg.Provider.Name {
+			return fmt.Errorf("已经是 %s", model)
+		}
+		baseURL := cfg.Provider.BaseURL
+		key := cfg.Provider.APIKey
+		if key == "" && cfg.Provider.APIKeyEnv != "" {
+			key = os.Getenv(cfg.Provider.APIKeyEnv)
+		}
+		if baseURL == "" {
+			return fmt.Errorf("当前供应商 %q 缺少 base_url", curProvName)
+		}
+		if key == "" {
+			return fmt.Errorf("当前供应商 %q 缺少 API key", curProvName)
+		}
+		// 用同样的网关与 key，仅换模型名重建会话（继承历史）。
+		np := openai.New(baseURL, key, model)
+		curModel = llm.AsModel(np, model)
+		cfg.Provider.Model = model
 
+		var carry []core.Message
+		live.mu.Lock()
+		if live.sess != nil {
+			carry = live.sess.History().Snapshot()
+		}
+		mode := live.mode
+		live.mu.Unlock()
+		ns := makeSess(mode, sink, carry)
+		live.mu.Lock()
+		live.sess = ns
+		live.mu.Unlock()
+		return nil
+	}
 	// /provider：查看、新增、删除供应商配置（里程碑 180）。
 	cfgPath := config.DefaultConfigPath()
 	live.providerList = func() []tui.ProviderEntry {

@@ -2,9 +2,11 @@ package openai
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"sort"
 	"strings"
@@ -49,24 +51,43 @@ func modelEndpointCandidates(baseURL string) []string {
 func ListModels(ctx context.Context, baseURL, apiKey string) ([]string, error) {
 	var lastErr error
 	for _, url := range modelEndpointCandidates(baseURL) {
-		// 每个端点最多尝试 2 次（覆盖网络抖动 / 连接被瞬断）。
-		for attempt := 0; attempt < 2; attempt++ {
+		// 里程碑 208：有些网关（如 amr-link）的 /models 端点连接层抖动，
+		// 单次会偶发 EOF / 断连（HTTP/2 下更频繁），但重试几次就能 200。
+		// 所以这里多给几次机会（4 次），配合下面 fetchModelsOnce 用的 HTTP/1.1
+		// 客户端，把"偶发 EOF"吃掉；只有连续失败才判定该端点不可用。
+		for attempt := 0; attempt < 4; attempt++ {
 			models, err := fetchModelsOnce(ctx, url, apiKey)
 			if err == nil {
 				return models, nil
 			}
 			lastErr = err
-			// 鉴权错误换端点也没用，直接返回。
+			// 鉴权错误换端点/重试也没用，直接返回。
 			if isAuthErr(err) {
 				return nil, err
 			}
-			time.Sleep(200 * time.Millisecond) // 短暂退避
+			// 拿到明确 404：该端点确实不存在，别再重试，直接试下一个候选。
+			if isNotFoundErr(err) {
+				break
+			}
+			time.Sleep(150 * time.Millisecond) // 短暂退避后再试
 		}
 	}
 	if lastErr == nil {
 		lastErr = fmt.Errorf("无法拉取模型列表")
 	}
 	return nil, lastErr
+}
+
+// notFoundErr 标记 404（端点不存在）。
+type notFoundErr struct{ url string; body string }
+
+func (e *notFoundErr) Error() string {
+	return fmt.Sprintf("HTTP 404（端点不存在）：%s %s", e.url, e.body)
+}
+
+func isNotFoundErr(err error) bool {
+	_, ok := err.(*notFoundErr)
+	return ok
 }
 
 // authErr 标记鉴权类错误。
@@ -96,9 +117,10 @@ func fetchModelsOnce(ctx context.Context, url, apiKey string) ([]string, error) 
 	}
 	req.Header.Set("Accept", "application/json")
 
-	// 与 chat 客户端共用同一套代理/超时配置（走 ProxyFromEnvironment，
-	// 否则在需要代理的环境里拉列表会静默失败）。
-	client := newHTTPClient()
+	// 与 chat 客户端共用同一套代理/超时配置，但**强制 HTTP/1.1**：
+	// 部分网关（amr-link）在 HTTP/2 下对 /models 偶发 stream EOF，
+	// 退回 h1 后大幅减少抖动（里程碑 208）。
+	client := newModelsHTTPClient()
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("请求 %s 失败: %w", url, err)
@@ -109,10 +131,31 @@ func fetchModelsOnce(ctx context.Context, url, apiKey string) ([]string, error) 
 	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
 		return nil, &authErr{msg: fmt.Sprintf("鉴权失败（HTTP %d）：检查 api_key 是否正确", resp.StatusCode)}
 	}
+	if resp.StatusCode == http.StatusNotFound {
+		return nil, &notFoundErr{url: url, body: truncateBody(string(body), 120)}
+	}
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("HTTP %d: %s", resp.StatusCode, truncateBody(string(body), 200))
 	}
 	return parseModelList(body)
+}
+
+// newModelsHTTPClient 是专给 /models 用的 client：与 newHTTPClient 同款
+// 代理/超时，但禁用 HTTP/2（ForceAttemptHTTP2=false 且清空 TLSNextProto），
+// 让请求走 HTTP/1.1，避开网关在 h2 下偶发的 stream EOF。
+func newModelsHTTPClient() *http.Client {
+	tr := &http.Transport{
+		Proxy:                 http.ProxyFromEnvironment,
+		DialContext:           (&net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+		ForceAttemptHTTP2:     false,
+		TLSNextProto:          map[string]func(string, *tls.Conn) http.RoundTripper{}, // 禁用 h2
+		MaxIdleConns:          10,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   15 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
+		ResponseHeaderTimeout: 30 * time.Second,
+	}
+	return &http.Client{Transport: tr}
 }
 
 // parseModelList 解析模型列表响应体。
