@@ -149,3 +149,88 @@ func TestScreenOutputRowsModal(t *testing.T) {
 		t.Fatalf("模态 outputRows=%d，期望 6", got)
 	}
 }
+
+// screenWriter 写入应进 screen 行缓冲（命令输出走 r.out→screenWriter 验证）。
+func TestScreenWriterFeedsBuffer(t *testing.T) {
+	s := newScreen(&bytes.Buffer{}, 10, 80)
+	sw := screenWriter{s}
+	n, err := sw.Write([]byte("hello\nworld\n"))
+	if err != nil || n != 12 {
+		t.Fatalf("Write 返回 (%d,%v)", n, err)
+	}
+	if len(s.lines) != 2 || s.lines[0] != "hello" || s.lines[1] != "world" {
+		t.Fatalf("行缓冲=%v，期望 [hello world]", s.lines)
+	}
+}
+
+// 输入弹窗渲染：包含标题、字段提示、输入、边框，且记录输入光标位置。
+func TestScreenRenderPrompt(t *testing.T) {
+	var buf bytes.Buffer
+	s := newScreen(&buf, 20, 60)
+	s.status = "BAR"
+	s.prompt = &promptBox{title: "编辑字段", label: "base_url [当前: https://x]", input: []rune("abc")}
+	s.Render()
+	out := buf.String()
+	for _, want := range []string{"编辑字段", "base_url", "abc", "┌", "└", "BAR"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("弹窗渲染应含 %q，实际:\n%q", want, out)
+		}
+	}
+	if s.promptRow <= 0 {
+		t.Errorf("promptRow 应被记录，实得 %d", s.promptRow)
+	}
+	// 弹窗态显示光标。
+	if !strings.HasSuffix(out, "\x1b[?25h") {
+		t.Errorf("弹窗态应显示光标")
+	}
+}
+
+// 密码字段掩码显示。
+func TestScreenPromptMask(t *testing.T) {
+	var buf bytes.Buffer
+	s := newScreen(&buf, 20, 60)
+	s.prompt = &promptBox{title: "key", label: "api_key", input: []rune("secret"), mask: true}
+	s.Render()
+	if strings.Contains(buf.String(), "secret") {
+		t.Errorf("掩码字段不应显示明文")
+	}
+	if !strings.Contains(buf.String(), "******") {
+		t.Errorf("掩码字段应显示为 ******")
+	}
+}
+
+// 弹窗态输出区行数 = H - promptHeight - 状态栏。
+func TestScreenOutputRowsPrompt(t *testing.T) {
+	s := newScreen(&bytes.Buffer{}, 20, 80)
+	s.status = "bar"
+	s.prompt = &promptBox{title: "t", label: "l"}
+	// 20 - 4(弹窗) - 1(状态栏) = 15
+	if got := s.outputRows(); got != 15 {
+		t.Fatalf("弹窗 outputRows=%d，期望 15", got)
+	}
+}
+
+// promptRow 必须精确指向弹窗输入行：= 输出区行数 + 3（1基：边框+1, label+2, input+3）。
+// 这是里程碑 200 光标错位的核心断言：promptHeight 必须与 renderPrompt 实画行数一致。
+func TestScreenPromptRowAlignment(t *testing.T) {
+	var buf bytes.Buffer
+	s := newScreen(&buf, 20, 60)
+	s.status = "BAR"
+	s.prompt = &promptBox{title: "编辑", label: "x", input: []rune("v")}
+	s.Render()
+	outRows := s.outputRows() // 20-4-1=15
+	wantRow := outRows + 3    // 15+3=18
+	if s.promptRow != wantRow {
+		t.Fatalf("promptRow=%d，期望 %d（输出区 %d 行 + 3）", s.promptRow, wantRow, outRows)
+	}
+	// promptRow 必须落在屏幕范围内（不超出 height）。
+	if s.promptRow > s.height {
+		t.Fatalf("promptRow=%d 超出屏幕高度 %d", s.promptRow, s.height)
+	}
+	// 渲染输出里，光标定位序列 \x1b[18;..H 应出现（指向输入行）。
+	out := buf.String()
+	loc := strings.Index(out, "\x1b[18;")
+	if loc < 0 {
+		t.Fatalf("应含光标定位到第 18 行的序列，实际输出:\n%q", out)
+	}
+}

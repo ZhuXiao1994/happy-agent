@@ -23,6 +23,11 @@ var spinnerMinVisible = 350 * time.Millisecond
 //   - spinnerMinVisible：若首事件来得太快，擦行前补足最短可见时长（≤350ms），
 //     保证用户能看见"正在请求模型"而不是一闪而过。
 func (r *REPL) startSpinner() func() {
+	if r.scr != nil {
+		// 备用屏模式：spinner 的逐帧擦写会和整屏重绘打架，且重绘本身已即时反映
+		// "等待中"。这里直接返回空停止函数，loading 由状态栏体现。
+		return func() {}
+	}
 	if r.loadingStop != nil {
 		return r.loadingStop // 已有 loading 在跑，复用
 	}

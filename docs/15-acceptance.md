@@ -653,3 +653,32 @@ PING.EXE 只打警告、却仍用"绝对 >0"断言，别的测试留下 ping 时
 
 **规矩（已写入「TUI 交互输入的铁律」）**：后续所有"要一行文字输入"的功能，一律调
 `readAnswer()`，不许再用 `bufio.ReadString`。
+
+### 功能点 16（里程碑 199-202）：备用屏全屏 TUI（opencode 同款）
+
+**用户需求**：主屏挤底栏方案在 Windows Terminal 反复翻车（-81 高度、底栏消失、与内容混排、
+光标错位），要求改用 opencode 那种"进入后整屏独占、退出还原主屏、可 PgUp/PgDn 翻历史"。
+
+**架构**（`internal/tui/screen.go` 全新渲染引擎）：
+- 备用屏 `\x1b[?1049h` 进入 / `\x1b[?1049l` 退出，主屏历史一字不少还原。
+- 三区固定布局：输出区（行缓冲 `lines`+`curLine`）/ 输入行 / 状态栏（最底行）。
+- **整屏重绘**（光标 `\x1b[H` 归位，从头画到尾，不做增量 diff——43 行全刷毫秒级，避免残留 bug）。
+- 行缓冲 + 视窗偏移 + `PgUp/PgDn` 翻页（`pageUp/pageDown`，`windowStart` 算视窗起点）。
+- 模态：`modalMenu`（↑↓ 菜单，`selectMenuAlt`）、`promptBox`（居中输入弹窗，`readPrompt`）。
+- `screenWriter` 适配器：备用屏下把 `r.out` 底层换成它，**全项目 150+ 处 `fmt.Fprint(r.out,...)`
+  一行不改**，命令/菜单/错误输出自动进缓冲。
+- 逐键读行 `readLineAlt`（输入同步 `scr.input`+重绘，接 PgUp/PgDn）、弹窗 `readPrompt`。
+
+**关键 bug 与教训**：
+1. **光标错位**（"光标停在灰色 label 行、输入进绿色行"）：`promptHeight` 常量写成 5，但
+   `renderPrompt` 实画 4 行，输出区少留 1 行 → 行号整体偏 1。**弹窗占行常量必须与实画行数严格一致。**
+2. **验证手段**：沙箱 stdin 是管道、看不到真终端。新建 `frame_play_test.go` 的 ANSI 帧播放器，
+   把渲染帧还原成字符网格，**精确断言"光标落在哪个格子的哪个字符上"**（主界面光标在输入行、
+   弹窗光标在弹窗输入行）。以后渲染偏移靠测试抓，不靠用户截图。
+3. **编辑 provider 流程顺序**：原来 base_url→拉模型(用旧key)→key，逻辑错。改为
+   base_url→api_key→拉模型（用新 base_url+新 key）→选。`chooseModelEdit` 首项"保持当前值"。
+4. **拉模型超时**：`fetchModelsOnce` 单次 20s×2端点×2次=最坏 80s，用户干等。降到 8s/次，
+   并在拉取前 `r.render()` 刷出"正在拉取模型列表…"提示、失败明确报原因。
+
+**纪律**（已并入「TUI 终端重绘的铁律」）：备用屏/整屏重绘方案下，任何"模块占多少行"必须
+有对应测试锁住；输入弹窗/菜单/翻页都走统一的 screen 渲染，不再用增量绘制。

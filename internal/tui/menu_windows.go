@@ -19,6 +19,11 @@ func (r *REPL) selectMenu(title string, options []string, def int) (int, bool) {
 	if len(options) == 0 {
 		return 0, false
 	}
+	// 备用屏模式：用 modal 覆盖层 + 整屏重绘（里程碑 199）。
+	// 与旧增量绘制彻底分道，避免两套渲染在备用屏里打架。
+	if r.scr != nil {
+		return r.selectMenuAlt(title, options, def)
+	}
 	hIn, _, _ := procGetStdHandle.Call(stdInputHandle)
 	hOut, _, _ := procGetStdHandle.Call(stdOutputOut)
 	oldIn, okIn := getConsoleModeW(hIn)
@@ -137,4 +142,70 @@ func (r *REPL) drawMenu(title string, options []string, sel int, prev int) int {
 	fmt.Fprint(r.out, b.String())
 	r.out.Flush()
 	return lines
+}
+
+// selectMenuAlt 是备用屏模式的 ↑↓ 菜单：设置 scr.modal 后整屏重绘，
+// 逐键改选中项、Enter 确认、Esc 取消。返回 (idx, ok)。
+func (r *REPL) selectMenuAlt(title string, options []string, def int) (int, bool) {
+	hIn, _, _ := procGetStdHandle.Call(stdInputHandle)
+	oldIn, okIn := getConsoleModeW(hIn)
+	if !okIn {
+		return 0, false
+	}
+	newIn := oldIn &^ (enableLineInput | enableEchoInput)
+	newIn |= enableProcessedInput
+	if !setConsoleModeW(hIn, newIn) {
+		return 0, false
+	}
+	defer setConsoleModeW(hIn, oldIn)
+
+	sel := def
+	if sel < 0 || sel >= len(options) {
+		sel = 0
+	}
+	r.scr.modal = &modalMenu{title: title, opts: options, sel: sel}
+	defer func() { r.scr.modal = nil }()
+	r.scr.Render()
+
+	for {
+		ke, ok := readConsoleOneKey(hIn)
+		if !ok {
+			return 0, false
+		}
+		if !ke.down {
+			continue
+		}
+		switch ke.vk {
+		case vkReturn:
+			r.scr.modal = nil
+			// 回显选择结果到输出区。
+			r.scr.write(style.FG(style.User, "> "+options[sel]) + "\n")
+			r.scr.Render()
+			return sel, true
+		case vkUp:
+			sel--
+			if sel < 0 {
+				sel = len(options) - 1
+			}
+			r.scr.modal.sel = sel
+			r.scr.Render()
+		case vkDown:
+			sel++
+			if sel >= len(options) {
+				sel = 0
+			}
+			r.scr.modal.sel = sel
+			r.scr.Render()
+		case vkEscape:
+			r.scr.modal = nil
+			r.scr.Render()
+			return 0, false
+		case 0x43: // Ctrl+C
+			if ke.ctrl {
+				r.scr.modal = nil
+				r.scr.Render()
+				return 0, false
+			}
+		}
+	}
 }

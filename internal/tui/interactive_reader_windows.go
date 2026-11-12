@@ -3,6 +3,7 @@
 package tui
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"strings"
@@ -440,4 +441,211 @@ func cmdName(cand string) string {
 		return cand[:idx]
 	}
 	return cand
+}
+
+// 备用屏读行额外的虚拟键码（PgUp/PgDn）。
+const (
+	vkPageUp   = 0x21
+	vkPageDown = 0x22
+)
+
+// readLineAlt 是备用屏全屏模式下的逐键读行。
+//
+// 里程碑 199：与旧 readLineInteractive 的区别——旧的直接往主屏增量画提示符/候选；
+// 这里把输入内容、候选同步到 r.scr，然后 r.scr.Render() 整屏重绘，输入区由渲染器画。
+// PgUp/PgDn 翻看输出区历史（不改变输入内容）。
+//
+// console 模式：关行缓冲+回显，**保留 enableProcessedInput**（IME 上屏必需）。
+// 返回 (line, ok)：ok=false 表示 Ctrl+C/读取失败/EOF（退出本轮循环）。
+func (r *REPL) readLineAlt(ctx context.Context) (string, bool) {
+	hIn, _, _ := procGetStdHandle.Call(stdInputHandle)
+	oldIn, okIn := getConsoleModeW(hIn)
+	if !okIn {
+		return "", false
+	}
+	newIn := oldIn &^ (enableLineInput | enableEchoInput)
+	newIn |= enableProcessedInput
+	if !setConsoleModeW(hIn, newIn) {
+		return "", false
+	}
+	defer setConsoleModeW(hIn, oldIn)
+
+	var buf []rune
+	sel := 0
+	selecting := false
+	syncInput := func() {
+		r.scr.input = buf
+		cs := computeCompletion(string(buf))
+		r.scr.showCands = cs.Active && len(cs.Candidates) > 0
+		if r.scr.showCands {
+			if sel >= len(cs.Candidates) {
+				sel = len(cs.Candidates) - 1
+			}
+			if sel < 0 {
+				sel = 0
+			}
+			r.scr.candidates = cs.Candidates
+			r.scr.candSel = sel
+		}
+	}
+	syncInput()
+	r.scr.Render()
+
+	for {
+		ke, ok := readConsoleOneKey(hIn)
+		if !ok {
+			return "", false
+		}
+		if !ke.down {
+			continue
+		}
+		if ctx.Err() != nil {
+			return "", false
+		}
+		cs := computeCompletion(string(buf))
+		hasCands := cs.Active && len(cs.Candidates) > 0
+
+		switch ke.vk {
+		case vkReturn:
+			// 精确命令直接提交（规避 /mode 是 /model 前缀的问题）。
+			if isExactCommand(strings.TrimSpace(string(buf))) {
+				r.scr.input = nil
+				r.scr.showCands = false
+				return strings.TrimSpace(string(buf)), true
+			}
+			if !selecting && hasCands && len(cs.Candidates) > 1 {
+				selecting = true
+				sel = 0
+				syncInput()
+				r.scr.Render()
+				continue
+			}
+			final := string(buf)
+			if hasCands {
+				final = cmdName(cs.Candidates[sel])
+			}
+			r.scr.input = nil
+			r.scr.showCands = false
+			return final, true
+		case vkUp:
+			if hasCands {
+				sel--
+				if sel < 0 {
+					sel = len(cs.Candidates) - 1
+				}
+				syncInput()
+				r.scr.Render()
+			}
+		case vkDown:
+			if hasCands {
+				sel++
+				if sel >= len(cs.Candidates) {
+					sel = 0
+				}
+				syncInput()
+				r.scr.Render()
+			}
+		case vkPageUp:
+			r.scr.pageUp()
+			r.scr.Render()
+		case vkPageDown:
+			r.scr.pageDown()
+			r.scr.Render()
+		case vkBack:
+			if selecting {
+				selecting = false
+			} else if len(buf) > 0 {
+				buf = buf[:len(buf)-1]
+			}
+			sel = 0
+			syncInput()
+			r.scr.Render()
+		case vkEscape:
+			if selecting {
+				selecting = false
+			} else {
+				buf = buf[:0]
+			}
+			sel = 0
+			syncInput()
+			r.scr.Render()
+		case vkTab:
+			if len(cs.Candidates) == 1 {
+				buf = []rune(cmdName(cs.Candidates[0]))
+			} else if pre := commonPrefix(cs.Candidates); pre != "" {
+				buf = []rune(pre)
+			}
+			selecting = false
+			sel = 0
+			syncInput()
+			r.scr.Render()
+		default:
+			if ke.vk == 0x43 && ke.ctrl { // Ctrl+C
+				r.scr.input = nil
+				r.scr.showCands = false
+				return "", false
+			}
+			if ke.char >= 32 || ke.char >= 0x80 { // 可打印 + 宽字符（中文）
+				selecting = false
+				buf = append(buf, rune(ke.char))
+				sel = 0
+				syncInput()
+				r.scr.Render()
+			}
+		}
+	}
+}
+
+// readPrompt 是备用屏模式下的"输入弹窗"逐键读取。
+//
+// 里程碑 200：把字段提示(label)和输入装进一个屏幕中间的弹窗（scr.prompt），
+// 逐键输入只更新弹窗内 input，主输入行不动——解决"提示与输入挤在同一输入行、
+// 逻辑串味"的问题。Enter 返回输入内容；Esc/Ctrl+C 返回 ok=false（取消）。
+// mask=true 时输入显示为 *（api key 等敏感字段）。
+func (r *REPL) readPrompt(title, label, def string, mask bool) (string, bool) {
+	hIn, _, _ := procGetStdHandle.Call(stdInputHandle)
+	oldIn, okIn := getConsoleModeW(hIn)
+	if !okIn {
+		return "", false
+	}
+	newIn := oldIn &^ (enableLineInput | enableEchoInput)
+	newIn |= enableProcessedInput
+	if !setConsoleModeW(hIn, newIn) {
+		return "", false
+	}
+	defer setConsoleModeW(hIn, oldIn)
+
+	box := &promptBox{title: title, label: label, input: []rune(def), mask: mask}
+	r.scr.prompt = box
+	defer func() { r.scr.prompt = nil }()
+	r.scr.Render()
+
+	for {
+		ke, ok := readConsoleOneKey(hIn)
+		if !ok {
+			return "", false
+		}
+		if !ke.down {
+			continue
+		}
+		switch ke.vk {
+		case vkReturn:
+			return string(box.input), true
+		case vkEscape:
+			return "", false
+		case vkBack:
+			if len(box.input) > 0 {
+				box.input = box.input[:len(box.input)-1]
+				r.scr.Render()
+			}
+		default:
+			if ke.vk == 0x43 && ke.ctrl { // Ctrl+C
+				return "", false
+			}
+			if ke.char >= 32 || ke.char >= 0x80 { // 可打印 + 宽字符（中文）
+				box.input = append(box.input, rune(ke.char))
+				r.scr.Render()
+			}
+		}
+	}
 }

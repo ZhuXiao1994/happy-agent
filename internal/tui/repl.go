@@ -201,6 +201,24 @@ func (r *REPL) render() {
 	}
 }
 
+// emitf 是 emit 的格式化版本：备用屏写缓冲，否则写 out。
+func (r *REPL) emitf(format string, a ...interface{}) {
+	if r.scr != nil {
+		r.scr.write(fmt.Sprintf(format, a...))
+		return
+	}
+	fmt.Fprintf(r.out, format, a...)
+}
+
+// emitln 是 emit 的换行版本。
+func (r *REPL) emitln(a ...interface{}) {
+	if r.scr != nil {
+		r.scr.write(fmt.Sprintln(a...))
+		return
+	}
+	fmt.Fprintln(r.out, a...)
+}
+
 // EventSink 返回事件处理器。
 func (r *REPL) EventSink() func(core.Event) {
 	streaming := false
@@ -210,7 +228,6 @@ func (r *REPL) EventSink() func(core.Event) {
 		// 只在"真正会往屏幕写字"的事件到达时才擦掉 loading 行。
 		// EvTurnStarted / EvTextDone / EvUsage 这类空事件不能触发停止——
 		// 否则 spinner 早早消失，用户盯着空白等首字，体验反而更差。
-		// （EvTurnStarted 甚至从未被 emit，这里主要防 Ev* 里无可见内容的事件。）
 		visible := false
 		switch e.Kind {
 		case core.EvTextDelta:
@@ -223,23 +240,23 @@ func (r *REPL) EventSink() func(core.Event) {
 		if visible && r.loadingStop != nil {
 			r.loadingStop() // 幂等；擦掉 loading 行，让后续输出从行首干净开始
 		}
+		// 备用屏下每个事件后重绘一帧。
+		defer r.render()
 		switch e.Kind {
 		case core.EvTextDelta:
 			if e.Text != nil && e.Text.Delta != "" {
 				streaming = true
-				fmt.Fprint(r.out, style.FG(style.Assistant, e.Text.Delta))
-				r.out.Flush()
+				r.emit(style.FG(style.Assistant, e.Text.Delta))
 			}
 
 		case core.EvToolStart:
 			if streaming {
-				fmt.Fprintln(r.out)
+				r.emitln()
 				streaming = false
 			}
 			lastTool = e.ToolStart.Name
-			fmt.Fprintf(r.out, "%s %s\n",
+			r.emitf("%s %s\n",
 				style.FG(style.Tool, "●"), style.FG(style.Tool, e.ToolStart.Name))
-			r.out.Flush()
 
 		case core.EvToolEnd:
 			mark := style.FG(style.Accent, "✓")
@@ -253,59 +270,52 @@ func (r *REPL) EventSink() func(core.Event) {
 				summary = style.FG(style.ToolDone, summary)
 			}
 			_ = lastTool
-			fmt.Fprintf(r.out, "  %s %s\n", mark, summary)
-			r.out.Flush()
+			r.emitf("  %s %s\n", mark, summary)
 
 		case core.EvCompacted:
-			// 与 cmd/happy 的 renderEvent 保持一致（里程碑 133）。
 			if streaming {
-				fmt.Fprintln(r.out)
+				r.emitln()
 				streaming = false
 			}
 			n := 0
 			if e.Text != nil {
 				n = len([]rune(e.Text.Delta))
 			}
-			fmt.Fprintf(r.out, "%s\n",
+			r.emitf("%s\n",
 				style.FG(style.Muted, fmt.Sprintf("  ⌁ 上下文已压缩（摘要 %d 字），后续对话基于摘要继续", n)))
-			r.out.Flush()
 
 		case core.EvGoalProgress:
 			if e.Text != nil && e.Text.Delta != "" {
 				if streaming {
-					fmt.Fprintln(r.out)
+					r.emitln()
 					streaming = false
 				}
-				fmt.Fprintf(r.out, "%s\n", style.FG(style.Goal, e.Text.Delta))
-				r.out.Flush()
+				r.emitf("%s\n", style.FG(style.Goal, e.Text.Delta))
 			}
 
 		case core.EvPojiaInjected:
 			if streaming {
-				fmt.Fprintln(r.out)
+				r.emitln()
 				streaming = false
 			}
 			preview := ""
 			if e.Text != nil {
 				preview = clipRunes(e.Text.Delta, 40)
 			}
-			fmt.Fprintf(r.out, "  %s 破甲注入: %s\n",
+			r.emitf("  %s 破甲注入: %s\n",
 				style.FG(style.Pojia, "↻"), style.FG(style.Pojia, preview))
-			r.out.Flush()
 
 		case core.EvTurnFinished:
 			if streaming {
 				streaming = false
 			}
-			// 用本轮结果更新底栏（contextUsed / tok/s / 缓存命中）。
 			if e.Finished != nil {
 				dur := time.Since(r.turnStart)
 				cacheHit := r.bar.CacheHitPct == 100 // 由 EvUsage 预置
 				r.bar.updateFromResult(e.Finished.InputTokens, e.Finished.OutputTokens, cacheHit, dur)
 			}
-			// 与 cmd/happy 的 renderEvent 保持一致（里程碑 135）。
 			if e.Finished != nil && (e.Finished.InputTokens > 0 || e.Finished.OutputTokens > 0) {
-				fmt.Fprintf(r.out, "%s\n", style.FG(style.Muted,
+				r.emitf("%s\n", style.FG(style.Muted,
 					fmt.Sprintf("  %d in / %d out tokens",
 						e.Finished.InputTokens, e.Finished.OutputTokens)))
 			}
@@ -314,45 +324,40 @@ func (r *REPL) EventSink() func(core.Event) {
 				case "completed":
 					// 正常结束
 				case "max-turns":
-					fmt.Fprintln(r.out, style.FG(style.Warn, "\n[已到轮次上限，停止]"))
+					r.emitln(style.FG(style.Warn, "\n[已到轮次上限，停止]"))
 				case "no-progress":
-					fmt.Fprintln(r.out, style.FG(style.Warn, "\n[连续无进展，停止]"))
+					r.emitln(style.FG(style.Warn, "\n[连续无进展，停止]"))
 				case "canceled":
-					fmt.Fprintln(r.out, style.FG(style.Warn, "\n[已取消]"))
+					r.emitln(style.FG(style.Warn, "\n[已取消]"))
 				case "aborted":
-					fmt.Fprintln(r.out, style.FG(style.Warn, "\n[用户中止，任务已停止]"))
+					r.emitln(style.FG(style.Warn, "\n[用户中止，任务已停止]"))
 				case "blocked":
-					fmt.Fprintln(r.out, style.FG(style.Warn, "\n[目标受阻，已停止]"))
+					r.emitln(style.FG(style.Warn, "\n[目标受阻，已停止]"))
 				case "goal-timeout":
-					fmt.Fprintln(r.out, style.FG(style.Warn, "\n[goal 已达时长上限，停止]"))
+					r.emitln(style.FG(style.Warn, "\n[goal 已达时长上限，停止]"))
 				case "turn-timeout":
-					fmt.Fprintln(r.out, style.FG(style.Warn, "\n[本轮已运行过久，停止。长任务请用 /mode goal]"))
+					r.emitln(style.FG(style.Warn, "\n[本轮已运行过久，停止。长任务请用 /mode goal]"))
 				case "budget-exceeded":
 					final := ""
 					if e.Finished.Final != "" {
 						final = " " + e.Finished.Final
 					}
-					fmt.Fprintln(r.out, style.FG(style.Warn, "\n[成本预算已用完，停止]"+final))
+					r.emitln(style.FG(style.Warn, "\n[成本预算已用完，停止]"+final))
 				case "error":
-					// 先展示已经收到的部分内容（如流中断前的回答），再报错，
-					// 否则用户会以为模型什么都没说。
 					if e.Finished.Final != "" {
-						fmt.Fprintf(r.out, "\n%s\n", style.FG(style.Warn,
+						r.emitf("\n%s\n", style.FG(style.Warn,
 							"[回答不完整，以下是已收到的部分]"))
 					}
-					fmt.Fprintf(r.out, "\n%s\n", style.FG(style.Error, fmt.Sprintf("[错误: %v]", e.Finished.Err)))
+					r.emitf("\n%s\n", style.FG(style.Error, fmt.Sprintf("[错误: %v]", e.Finished.Err)))
 				}
 			}
-			r.out.Flush()
 
 		case core.EvError:
 			if e.Err != nil {
-				fmt.Fprintf(r.out, "\n%s\n", style.FG(style.Error, fmt.Sprintf("[错误: %v]", e.Err)))
-				r.out.Flush()
+				r.emitf("\n%s\n", style.FG(style.Error, fmt.Sprintf("[错误: %v]", e.Err)))
 			}
 
 		case core.EvUsage:
-			// 累积 cache 命中信息，供底栏展示（不写屏，故不计入 visible）。
 			if e.Usage != nil && e.Usage.CacheHit {
 				r.bar.CacheHitPct = 100
 			}
@@ -361,35 +366,63 @@ func (r *REPL) EventSink() func(core.Event) {
 }
 
 // Loop 进入交互循环。
+//
+// 里程碑 199：真终端走"备用屏全屏"（opencode 同款）——进入备用屏独占整屏，
+// 自绘"输出区 + 输入行 + 状态栏"三区，整屏重绘；退出时还原主屏，shell 历史不变。
+// 非交互（测试/管道）保持旧的主屏直写行为（r.scr 为 nil），保证可自动化测试。
 func (r *REPL) Loop(ctx context.Context) error {
-	if r.Banner != "" {
-		fmt.Fprint(r.out, r.Banner)
-		r.out.Flush()
-	}
-	// 一次性诊断：说明本轮实际用逐键还是整行，以及原因。
-	// （里程碑 181 用户反馈"候选不能选"时，先确认走没走到逐键路径。）
-	if r.interactive {
-		if isInteractiveInput() {
-			fmt.Fprintln(r.out, style.FG(style.Muted, "[逐键模式] 输入 / 可上下选择候选"))
-		} else {
-			fmt.Fprintln(r.out, style.FG(style.Warn,
-				"[整行模式] stdin 不是交互终端 —— 逐键联想不可用（这解释了为什么候选不能上下选）"))
+	useAlt := r.interactive && isInteractiveInput() && consoleWindowHeight() >= 5
+	if useAlt {
+		r.termHeight = consoleWindowHeight()
+		r.termWidth = consoleWindowWidth()
+		// scr.w 必须是真正的 stdout（用于整屏 Render 输出到终端）。
+		rawOut := r.out // 此时 r.out 底层是 os.Stdout 的 bufio
+		r.scr = newScreen(rawOut, r.termHeight, r.termWidth)
+		enterAltScreen(rawOut)
+		defer exitAltScreen(rawOut)
+		// 把 r.out 的底层换成 screenWriter：此后所有 fmt.Fprint(r.out, ...) 都进行缓冲。
+		r.out = bufio.NewWriter(screenWriter{r.scr})
+		// banner 与提示写入屏幕缓冲。
+		if r.Banner != "" {
+			r.out.WriteString(r.Banner)
+			r.out.Flush()
 		}
-		r.out.Flush()
+		r.syncBarStatic()
+		r.scr.status = renderBottomBar(r.bar)
+		r.scr.Render()
+	} else {
+		if r.Banner != "" {
+			fmt.Fprint(r.out, r.Banner)
+			r.out.Flush()
+		}
+		if r.interactive {
+			fmt.Fprintln(r.out, style.FG(style.Muted, "[整行模式] stdin 不是交互终端，逐键联想不可用"))
+			r.out.Flush()
+		}
 	}
-	// 锁底行并首次绘制底部固定状态栏（供应商/模型/上下文等）。
-	r.enterBottomBar()
-	defer r.exitBottomBar()
-	r.syncBarStatic()
-	r.drawBar()
-	for {
-		r.printStatusBar()
 
-		// 真终端里用逐键读行（边打边弹命令候选）；管道/测试环境退回整行。
+	for {
+		// 每次读输入前刷新状态栏（供应商/模型/上下文等可能变）。
+		r.syncBarStatic()
+		if r.scr != nil {
+			r.scr.status = renderBottomBar(r.bar)
+		} else {
+			r.printStatusBar()
+		}
+
 		var line string
 		var err error
-		if r.interactive && isInteractiveInput() {
-			// 逐键层自己会画提示符与候选。
+		if r.scr != nil {
+			// 备用屏逐键读行：输入内容实时同步到 scr.input 并重绘。
+			var got bool
+			line, got = r.readLineAlt(ctx)
+			if !got {
+				if ctx.Err() != nil {
+					return nil
+				}
+				continue
+			}
+		} else if r.interactive && isInteractiveInput() {
 			var got bool
 			line, got = r.readLineInteractive()
 			if !got {
@@ -403,53 +436,67 @@ func (r *REPL) Loop(ctx context.Context) error {
 			line, err = r.in.ReadString('\n')
 		}
 		if err != nil {
-			fmt.Fprintln(r.out)
+			if r.scr == nil {
+				fmt.Fprintln(r.out)
+			}
 			return nil
 		}
 		text := strings.TrimSpace(line)
 		if text == "" {
 			continue
 		}
+		// 回显用户输入到输出区（备用屏模式），否则会被输入行覆盖。
+		if r.scr != nil {
+			r.scr.write(style.FG(style.User, "> ") + text + "\n")
+		}
 		if strings.HasPrefix(text, "/") {
-			// 指令联想（里程碑 180）：唯一前缀自动补全并执行；多候选则
-			// 打印下拉列表；完全没有任何匹配才交给 handleCommand 报未知命令。
 			if expanded, handled := r.expandCommand(text); handled {
 				if expanded == "" {
-					continue // 只展示了候选列表，不执行
+					// 只展示了候选列表（写进了 out → scr），重绘后继续。
+					r.out.Flush()
+					r.render()
+					continue
 				}
 				text = expanded
 			}
 			if quit := r.handleCommand(text); quit {
 				return nil
 			}
+			// 命令输出已写进 out→screen 缓冲，刷新底栏并重绘整屏。
+			r.syncBarStatic()
+			if r.scr != nil {
+				r.scr.status = renderBottomBar(r.bar)
+			}
+			r.out.Flush()
+			r.render()
 			continue
 		}
-		// goal 模式刚切换、判据未定时，下一条消息作为判据（docs/14 §4.2）
 		if r.awaitGoalCriteria {
 			r.awaitGoalCriteria = false
 			r.Sess.SetGoalObjective(text)
-			fmt.Fprintf(r.out, "%s\n", style.FG(style.Goal, "已设定判据: "+text))
-			r.out.Flush()
-			// 判据通常就是任务本身，直接执行——否则用户要把同一句话打两遍。
-			r.syncBarStatic()
-			r.turnStart = time.Now()
-			stop := r.startSpinner()
-			res := r.Sess.Run(ctx, text)
-			stop() // 兜底：若一条事件都没来（如直接报错），这里也要擦掉 loading
-			r.showRunNotice(res)
-			r.drawBar()
-			r.reportSnapshotError()
+			r.emitf("%s\n", style.FG(style.Goal, "已设定判据: "+text))
+			r.runTurn(ctx, text)
 			continue
 		}
-		r.syncBarStatic()
-		r.turnStart = time.Now()
-		stop := r.startSpinner()
-		res := r.Sess.Run(ctx, text)
-		stop() // 兜底收尾，避免 loading 残留
-		r.showRunNotice(res)
-		r.drawBar()
-		r.reportSnapshotError()
+		r.runTurn(ctx, text)
 	}
+}
+
+// runTurn 执行一轮并把 loading/底栏收尾逻辑集中于此（备用屏与旧路径共用）。
+func (r *REPL) runTurn(ctx context.Context, text string) {
+	r.syncBarStatic()
+	r.turnStart = time.Now()
+	stop := r.startSpinner()
+	res := r.Sess.Run(ctx, text)
+	stop()
+	r.showRunNotice(res)
+	r.syncBarStatic()
+	if r.scr != nil {
+		r.scr.status = renderBottomBar(r.bar)
+	}
+	r.drawBar()
+	r.render()
+	r.reportSnapshotError()
 }
 
 func (r *REPL) printStatusBar() {
@@ -556,6 +603,9 @@ func (r *REPL) exitBottomBar() {
 //   - \x1b[H;1H 定位到底行 H 画底栏；
 //   - 画完显式回到滚动区底部 H-1 行首（主输出就在那里继续），不依赖保存恢复。
 func (r *REPL) drawBar() {
+	if r.scr != nil {
+		return // 备用屏模式：状态栏由 screen.Render 统一画，不用旧的 drawBar。
+	}
 	if !r.interactive {
 		return
 	}
@@ -1464,24 +1514,21 @@ func (r *REPL) switchProviderByName(name string, isCurrent bool) {
 func (r *REPL) providerEditFlow(p ProviderEntry) {
 	fmt.Fprintln(r.out, style.FG(style.Muted, "（每项直接回车则保持原值）"))
 	e := ProviderEntry{}
+	// 顺序：base_url → api_key → 拉模型列表选。拉模型需要 base_url + key 就绪，
+	// 所以 key 必须在拉列表之前问（里程碑 201 修正：之前先拉模型、key 还没确认，流程错）。
 	if v, err := r.askFieldDefault("base_url", p.BaseURL); err != nil {
 		r.providerAbort(err)
 		return
-	} else {
-		e.BaseURL = v
+	} else if v != p.BaseURL {
+		e.BaseURL = v // 只有真改了才记
 	}
-	if v, err := r.askFieldDefault("model", p.Model); err != nil {
-		r.providerAbort(err)
-		return
-	} else {
-		e.Model = v
-	}
+
 	// key：允许改明文 / 改环境变量 / 保持。
 	curKeyHint := "未设置"
 	if p.HasKey {
 		curKeyHint = "已设置"
 	}
-	kv, err := r.askField(fmt.Sprintf("api_key（当前%s；直接填空回车保持，填新值覆盖，@ENV 用环境变量）", curKeyHint))
+	kv, err := r.askField(fmt.Sprintf("api_key（当前%s；直接回车保持，填新值覆盖，@ENV 用环境变量）", curKeyHint))
 	if err != nil {
 		r.providerAbort(err)
 		return
@@ -1493,6 +1540,28 @@ func (r *REPL) providerEditFlow(p ProviderEntry) {
 			e.APIKey = kv
 		}
 	}
+
+	// model：用（可能新改的）base_url + 新 key 拉网关模型列表，↑↓ 选；首项保持当前值。
+	modelBase := p.BaseURL
+	if e.BaseURL != "" {
+		modelBase = e.BaseURL
+	}
+	modelKey := p.APIKey
+	modelKeyEnv := p.KeyEnv
+	if e.APIKey != "" {
+		modelKey = e.APIKey
+	}
+	if e.KeyEnv != "" {
+		modelKeyEnv = e.KeyEnv
+		modelKey = "" // 用环境变量取值
+	}
+	if v, err := r.chooseModelEdit(modelBase, modelKey, modelKeyEnv, p.Model); err != nil {
+		r.providerAbort(err)
+		return
+	} else if v != p.Model {
+		e.Model = v // 只有真改了才记，避免"未修改"误判
+	}
+
 	if e.BaseURL == "" && e.Model == "" && e.APIKey == "" && e.KeyEnv == "" {
 		fmt.Fprintln(r.out, style.FG(style.Muted, "未做任何修改。"))
 		return
@@ -1507,13 +1576,36 @@ func (r *REPL) providerEditFlow(p ProviderEntry) {
 
 // askFieldDefault 提示输入，空值返回空串（表示保持原值）。
 func (r *REPL) askFieldDefault(label, cur string) (string, error) {
+	// 备用屏模式：用输入弹窗，把 label 与输入装在一起（里程碑 200）。
+	if r.scr != nil {
+		def := cur
+		s, ok := r.readPrompt("编辑字段", label+" [当前: "+cur+"]", def, isSecretField(label))
+		if !ok {
+			return "", fmt.Errorf("已取消")
+		}
+		s = strings.TrimSpace(s)
+		if s == "" {
+			return cur, nil // 空值保持原值
+		}
+		return s, nil
+	}
 	fmt.Fprintf(r.out, "%s [%s]: ", style.FG(style.Muted, label), cur)
 	r.out.Flush()
 	var s string
 	if err := r.readAnswer(&s); err != nil {
 		return "", err
 	}
-	return strings.TrimSpace(s), nil
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return cur, nil // 空值保持原值（与备用屏弹窗分支一致）
+	}
+	return s, nil
+}
+
+// isSecretField 判断字段是否敏感（api key 类），弹窗用掩码显示。
+func isSecretField(label string) bool {
+	l := strings.ToLower(label)
+	return strings.Contains(l, "key") || strings.Contains(l, "token") || strings.Contains(l, "secret")
 }
 
 // switchProviderAt 切换到 list[idx] 指定的 provider 并打印结果。
@@ -1599,6 +1691,74 @@ func (r *REPL) providerAddFlow(name string) {
 		fmt.Sprintf("已新增 provider %q（模型 %s），已写入配置文件。用 /model %s 或 /provider 切换过去。", name, e.Model, name)))
 }
 
+// chooseModelEdit 是编辑 provider 时选 model 的流程：拉取网关模型列表让 ↑↓ 选，
+// 列表首项固定为"保持当前值"。拉取失败则退回手输（可回车保持当前值）。
+func (r *REPL) chooseModelEdit(baseURL, apiKey, keyEnv, cur string) (string, error) {
+	if apiKey == "" && keyEnv != "" {
+		apiKey = os.Getenv(keyEnv)
+	}
+	keepLabel := "（保持当前值：" + cur + "）"
+	fmt.Fprint(r.out, style.FG(style.Muted, "正在拉取模型列表…（网关不支持 /models 或较慢时会退回手输）"))
+	r.out.Flush()
+	r.render() // 备用屏下立即刷出提示，否则用户干等看不到
+	models, err := r.Sess.FetchModels(baseURL, apiKey)
+	if err != nil || len(models) == 0 {
+		// 拉取失败：明确告知原因，再退回手输（回车保持原值）。
+		r.emitln()
+		if err != nil {
+			r.emitf("%s\n", style.FG(style.Warn, "拉取模型列表失败："+err.Error()))
+		}
+		r.emitf("%s\n", style.FG(style.Muted, "该网关可能不支持 /models 或网络不通，改为手动输入模型名（回车保持当前值）。"))
+		r.render()
+		return r.askFieldDefault("model", cur)
+	}
+	// 首项"保持当前值" + 模型列表。
+	opts := make([]string, 0, len(models)+1)
+	opts = append(opts, keepLabel)
+	// 当前模型排到第 2 位（方便看到），其余顺序接上。
+	var ordered []string
+	for _, m := range models {
+		if m == cur {
+			ordered = append(ordered, m)
+		}
+	}
+	for _, m := range models {
+		if m != cur {
+			ordered = append(ordered, m)
+		}
+	}
+	opts = append(opts, ordered...)
+
+	if idx, ok := r.menu("选择模型（首项保持当前值）:", opts, 0); ok {
+		if idx == 0 {
+			return cur, nil
+		}
+		return ordered[idx-1], nil
+	}
+	// 菜单不可用：数字兜底。
+	for i, o := range opts {
+		fmt.Fprintf(r.out, "%d) %s\n", i+1, o)
+	}
+	fmt.Fprint(r.out, style.FG(style.Muted, fmt.Sprintf("输入编号（1=保持，2~%d 选模型）: ", len(opts))))
+	r.out.Flush()
+	var ans string
+	if err := r.readAnswer(&ans); err != nil {
+		return "", err
+	}
+	ans = strings.TrimSpace(ans)
+	if ans == "" || ans == "1" {
+		return cur, nil
+	}
+	n, perr := strconv.Atoi(ans)
+	if perr != nil || n < 1 || n > len(opts) {
+		return "", fmt.Errorf("无效选择 %q", ans)
+	}
+	if n == 1 {
+		return cur, nil
+	}
+	return ordered[n-2], nil
+}
+
 // chooseModel 拉取网关模型列表让人选；拉取失败则退回手输。
 // apiKey 可能为空（用环境变量），此时拉列表可能鉴权失败，也回退手输。
 func (r *REPL) chooseModel(baseURL, apiKey, keyEnv string) string {
@@ -1606,24 +1766,23 @@ func (r *REPL) chooseModel(baseURL, apiKey, keyEnv string) string {
 	if apiKey == "" && keyEnv != "" {
 		apiKey = os.Getenv(keyEnv)
 	}
-	fmt.Fprint(r.out, style.FG(style.Muted, "正在拉取模型列表… "))
-	r.out.Flush()
+	r.emitf("%s\n", style.FG(style.Muted, "正在拉取模型列表…（网关不支持 /models 或较慢时会退回手输）"))
+	r.render() // 备用屏下立即刷出提示，避免干等看不到
 	models, err := r.Sess.FetchModels(baseURL, apiKey)
 	if err != nil || len(models) == 0 {
 		if err != nil {
-			fmt.Fprintf(r.out, "\n%s\n", style.FG(style.Warn,
-				"拉取模型列表失败: "+err.Error()))
-		} else {
-			fmt.Fprintln(r.out)
+			r.emitf("%s\n", style.FG(style.Warn, "拉取模型列表失败："+err.Error()))
 		}
-		fmt.Fprintln(r.out, style.FG(style.Muted, "改为手动输入模型名（可用 /provider 之后调整）。"))
+		r.emitf("%s\n", style.FG(style.Muted, "该网关可能不支持 /models 或网络不通，改为手动输入模型名（可用 /provider 之后调整）。"))
+		r.render()
 		m, ferr := r.askField("model（如 deepseek-chat）")
 		if ferr != nil {
 			return ""
 		}
 		return strings.TrimSpace(m)
 	}
-	fmt.Fprintln(r.out, style.FG(style.Muted, fmt.Sprintf("拉到 %d 个模型，请选择：", len(models))))
+	r.emitf("%s\n", style.FG(style.Muted, fmt.Sprintf("拉到 %d 个模型，请选择：", len(models))))
+	r.render()
 
 	// 优先 ↑↓ 菜单；不可用则数字选择；再不行手输。
 	if idx, ok := r.menu("选择模型:", models, 0); ok {
@@ -1657,6 +1816,14 @@ func (r *REPL) chooseModel(baseURL, apiKey, keyEnv string) string {
 
 // askField 打印提示并读取一行输入。
 func (r *REPL) askField(label string) (string, error) {
+	// 备用屏模式：输入弹窗（里程碑 200）。
+	if r.scr != nil {
+		s, ok := r.readPrompt("输入", label, "", isSecretField(label))
+		if !ok {
+			return "", fmt.Errorf("已取消")
+		}
+		return strings.TrimSpace(s), nil
+	}
 	fmt.Fprintf(r.out, "%s: ", style.FG(style.Muted, label))
 	r.out.Flush()
 	var s string
@@ -1762,6 +1929,16 @@ func clipRunes(s string, n int) string {
 
 // readAnswer 读取一行确认输入。
 func (r *REPL) readAnswer(out *string) error {
+	// 备用屏模式：输入同步到 scr.input 并整屏重绘（里程碑 199）。
+	// readLineKeys 会直接写 os.Stdout、绕过备用屏渲染，故这里单独处理。
+	if r.scr != nil {
+		line, ok := r.readLineAlt(context.Background())
+		if !ok {
+			return fmt.Errorf("已取消")
+		}
+		*out = strings.TrimSpace(line)
+		return nil
+	}
 	// 里程碑 195：真终端下走逐键读取，避免 bufio 行读在中文输入法组合态下
 	// 卡死（回车被 IME 吃掉、Ctrl+C 无效）。管道/测试环境仍用 bufio（可自动化测试）。
 	if r.interactive && isInteractiveInput() {

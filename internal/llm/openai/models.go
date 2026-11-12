@@ -80,8 +80,12 @@ func isAuthErr(err error) bool {
 }
 
 // fetchModelsOnce 对单个端点发一次请求并解析。
+//
+// 里程碑 202：单次超时从 20s 降到 8s。多数不实现 /models 的中转网关会直接
+// 挂起/断开，"20s×2端点×2次=最坏 80s"让用户在编辑 provider 时干等太久。
+// 8s 足够正常网关响应，不支持时快速失败、退回手输。
 func fetchModelsOnce(ctx context.Context, url, apiKey string) ([]string, error) {
-	reqCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	reqCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, url, nil)
 	if err != nil {
