@@ -486,9 +486,17 @@ func (r *REPL) Loop(ctx context.Context) error {
 func (r *REPL) runTurn(ctx context.Context, text string) {
 	r.syncBarStatic()
 	r.turnStart = time.Now()
+	// 备用屏下没有逐帧 spinner（会和整屏重绘冲突），改用状态栏"⏳ 请求中…"提示。
+	// 置 Busy 后立即重绘一次，让用户在首字到达前就知道模型正在跑。
+	if r.scr != nil {
+		r.bar.Busy = true
+		r.scr.status = renderBottomBar(r.bar)
+		r.render()
+	}
 	stop := r.startSpinner()
 	res := r.Sess.Run(ctx, text)
 	stop()
+	r.bar.Busy = false
 	r.showRunNotice(res)
 	r.syncBarStatic()
 	if r.scr != nil {
@@ -520,6 +528,8 @@ func (r *REPL) syncBarStatic() {
 	r.bar.Provider = st.Current
 	r.bar.Model = st.Model
 	r.bar.ContextMax = st.ContextSize
+	r.bar.Mode = r.Sess.Mode()
+	r.bar.Pojia = r.Sess.Pojia()
 	// 思考深度：优先用户用 /think 设置的真实值；未设置时从模型名派生一个合理默认。
 	if lv := r.Sess.Thinking(); lv != "" {
 		r.bar.Thinking = lv
@@ -892,8 +902,8 @@ func (r *REPL) handleCommand(cmd string) bool {
 	case "/pojia":
 		switch arg {
 		case "":
-			on := r.Sess.SetPojia(!r.Sess.Pojia())
-			fmt.Fprintf(r.out, "破甲: %s\n", onOff(on))
+			// 里程碑 203：无参 /pojia 弹菜单让用户 ↑↓ 选"开启/关闭"，不再直接 toggle。
+			r.pojiaSelectFlow()
 		case "on":
 			r.Sess.SetPojia(true)
 			fmt.Fprintln(r.out, "破甲: 开")
@@ -954,6 +964,63 @@ func (r *REPL) applyMode(mode string, extra []string) {
 // modeSelectFlow 是无参 /mode 的交互菜单：列出四个模式，当前模式标 *，
 // 用 ↑↓ 选择（真终端），不可用时退回数字选择。选中后调用 applyMode 切换。
 // 与 /provider 的交互方式保持一致（里程碑 188）。
+// pojiaSelectFlow 是无参 /pojia 的交互菜单：让用户 ↑↓ 选"开启/关闭破甲"，
+// 当前状态标 *。里程碑 203：不再直接 toggle（用户要求先让选是/否）。
+func (r *REPL) pojiaSelectFlow() {
+	on := r.Sess.Pojia()
+	opts := []string{
+		"开启破甲 🔓",
+		"关闭破甲 🔒",
+	}
+	curIdx := 1
+	if on {
+		curIdx = 1 // 关闭项
+	}
+	// 当前状态对应的项标 *：on→"开启"项(idx0)；off→"关闭"项(idx1)。
+	if on {
+		opts[0] = "* 开启破甲 🔓（当前）"
+		curIdx = 1 // 默认光标停在"切换到关闭"
+	} else {
+		opts[1] = "* 关闭破甲 🔒（当前）"
+		curIdx = 0 // 默认光标停在"切换到开启"
+	}
+
+	if idx, ok := r.menu("破甲设置（当前:"+onOff(on)+"，↑↓ 选择，Enter 确认）:", opts, curIdx); ok {
+		r.applyPojia(idx == 0)
+		return
+	}
+
+	// 兜底：数字选择。
+	fmt.Fprintf(r.out, "当前破甲: %s\n", onOff(on))
+	fmt.Fprintln(r.out, "1) 开启破甲")
+	fmt.Fprintln(r.out, "2) 关闭破甲")
+	fmt.Fprint(r.out, style.FG(style.Muted, "输入编号（1=开 2=关，回车跳过）: "))
+	r.out.Flush()
+	var ans string
+	if err := r.readAnswer(&ans); err != nil {
+		return
+	}
+	ans = strings.TrimSpace(ans)
+	switch ans {
+	case "1":
+		r.applyPojia(true)
+	case "2":
+		r.applyPojia(false)
+	}
+}
+
+// applyPojia 设置破甲并回显 + 刷新状态栏。
+func (r *REPL) applyPojia(on bool) {
+	r.Sess.SetPojia(on)
+	fmt.Fprintf(r.out, "破甲: %s\n", onOff(on))
+	r.syncBarStatic()
+	if r.scr != nil {
+		r.scr.status = renderBottomBar(r.bar)
+	}
+	r.out.Flush()
+	r.render()
+}
+
 func (r *REPL) modeSelectFlow() {
 	cur := r.Sess.Mode()
 	opts := make([]string, 0, len(modeChoices))

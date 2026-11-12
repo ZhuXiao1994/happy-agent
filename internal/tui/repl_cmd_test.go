@@ -1114,3 +1114,39 @@ func TestREPLSessionsEmpty(t *testing.T) {
 		t.Errorf("空列表应提示没有历史会话，实际:\n%s", out.String())
 	}
 }
+
+// 无参 /pojia 应弹菜单选开/关（不再直接 toggle）。
+func TestREPLPojiaMenuSelects(t *testing.T) {
+	fs := &fakeSession{pojia: false}
+	r, out := newTestREPL(fs, "/pojia\n/quit\n")
+	var title string
+	r.menuFn = func(t string, opts []string, def int) (int, bool) {
+		title = t
+		return 0, true // 选第一项=开启
+	}
+	r.Loop(context.Background())
+	if !strings.Contains(title, "破甲") {
+		t.Errorf("菜单标题应含破甲，实际 %q", title)
+	}
+	if !fs.pojia {
+		t.Errorf("/pojia 选开启后应 pojia=true")
+	}
+	if !strings.Contains(out.String(), "破甲: 开") {
+		t.Errorf("应提示破甲开，实际:\n%s", out.String())
+	}
+}
+
+// 状态栏应显示破甲开/关。
+func TestStatusBarShowsPojia(t *testing.T) {
+	on := renderBottomBar(statusData{Pojia: true, CacheHitPct: -1})
+	if !strings.Contains(on, "破甲") {
+		t.Errorf("破甲开时状态栏应含破甲，实际 %q", on)
+	}
+	off := renderBottomBar(statusData{Pojia: false, CacheHitPct: -1})
+	if !strings.Contains(off, "破甲") {
+		t.Errorf("破甲关时状态栏也应含破甲，实际 %q", off)
+	}
+	if on == off {
+		t.Errorf("破甲开/关的状态栏文本不应相同")
+	}
+}

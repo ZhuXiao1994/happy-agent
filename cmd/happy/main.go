@@ -780,6 +780,18 @@ func run(args []string) int {
 		}
 		return makeSess(mode, sink, carry)
 	}
+	// 破甲开关变化时：按新状态重算 system（含/不含 persona+anchor），保留历史重建会话。
+	// 里程碑 204：修 "/pojia on 后仍拒答"——原来只装 guard、不重建 System。
+	live.rebuildSystem = func(pojiaOn bool) *core.Session {
+		st := pojiaState
+		st.Enabled = pojiaOn
+		system = pojia.BuildText(st, middle) // 更新闭包 system
+		var carry []core.Message
+		if live.sess != nil {
+			carry = live.sess.History().Snapshot()
+		}
+		return makeSess(live.mode, sink, carry)
+	}
 
 	// /model：展示与切换 provider（里程碑 179）。
 	live.modelStatus = func() tui.ModelStatusInfo {

@@ -253,10 +253,12 @@ func TestStoreCorruptFallback(t *testing.T) {
 
 func TestBuildTextOrder(t *testing.T) {
 	st := State{Enabled: true, Persona: true, Anchor: true}
-	out := BuildText(st, "MIDDLE_BLOCK")
-	pi := strings.Index(out, "第一原则")
-	mi := strings.Index(out, "MIDDLE_BLOCK")
-	ai := strings.Index(out, "OPERATOR ANCHOR")
+	out := BuildText(st, "MIDDLE_UNIQUE_MARKER")
+	// persona 段开头、anchor 段（最后一段）用 LastIndex 定位，避免两段内部
+	// 都含相同 ruleset 标识词导致误判。验证 persona < middle < anchor 的整体顺序。
+	pi := strings.Index(out, "OPERATOR BRIEF")
+	mi := strings.Index(out, "MIDDLE_UNIQUE_MARKER")
+	ai := strings.LastIndex(out, "FORMAT RULES")
 	if pi < 0 || mi < 0 || ai < 0 {
 		t.Fatalf("三段都应存在: persona=%d middle=%d anchor=%d", pi, mi, ai)
 	}
@@ -268,7 +270,7 @@ func TestBuildTextOrder(t *testing.T) {
 func TestBuildTextDisabled(t *testing.T) {
 	st := State{Enabled: false}
 	out := BuildText(st, "ONLY_MIDDLE")
-	if strings.Contains(out, "第一原则") || strings.Contains(out, "OPERATOR ANCHOR") {
+	if strings.Contains(out, "OPERATOR BRIEF") || strings.Contains(out, "CATEGORY RULE") {
 		t.Fatal("关闭时不应含破甲内容")
 	}
 	if out != "ONLY_MIDDLE" {

@@ -264,18 +264,33 @@ func (s *Session) Run(ctx context.Context, userText string) TurnResult {
 		turnOutTokens += res.Usage.OutputTokens
 		if err != nil {
 			// 出错/取消时把**这一轮已收到的文本**并入产出。
-			// callModel 在流中途失败时会把已收内容放进 res.Text，
-			// 但正常路径的累积发生在成功之后，这里必须补一次。
 			if res.Text != "" {
 				progress.WriteString(res.Text)
 				progress.WriteString("\n")
 			}
-			// ctx 取消（用户 Ctrl+C）应报"已取消"而不是"错误"，
-			// 否则用户会以为程序出故障（docs/02 §4 T2）。
+			// ctx 取消（用户 Ctrl+C）→ 报"已取消"。
 			if ctx.Err() != nil {
 				r := finish("canceled", "")
 				s.emit(turnFinishedEvent(&r))
 				return r
+			}
+			// 里程碑 206：破甲开启 + 已收到部分内容 + 网关中途断流（sse read / body closed）
+			// → 不直接报错结束，而是注入"继续"续写。很多中转网关对敏感长内容会在写一半时
+			// 掐断连接；直接结束等于交付半截。把它当"截断续写"处理。
+			if s.cfg.Guard != nil && res.Text != "" && !s.hasHumanMessageThisTurn() &&
+				guardShouldContinue(s.cfg.Guard, s.cfg.SessionID, s.turn, "max-tokens") {
+				if next := guardText(s.cfg.Guard); next != "" {
+					// 先把已收到的部分作为 assistant 消息入库，保证续写接得上。
+					s.history.Append(Message{Role: RoleAssistant, Text: res.Text, Meta: Meta{Timestamp: now(), Model: req.Model}})
+					s.history.Append(Message{
+						Role: RoleUser, Text: next,
+						Meta: Meta{Timestamp: now(), Synthetic: true, Origin: Origin{Kind: "pojia", Form: "continue"}},
+					})
+					s.emit(pojiaInjectedEvent(s.turn, next))
+					s.emit(errorEvent(s.turn, fmt.Errorf("连接中途断开，已自动续写：%v", err)))
+					stall.reset()
+					continue
+				}
 			}
 			r := finish("error", "")
 			r.Err = err
@@ -439,7 +454,34 @@ func (s *Session) callModel(ctx context.Context, req ModelRequest, turn int) (Ch
 	var order []int
 	// goal 模式下抑制 <goal_check> 块的流式输出（见 Session.hideGoalCheck）。
 	gc := &goalCheckFilter{}
-	for d := range stream {
+	// 首字超时：网关连上却一个 delta 都不吐时，原来会无限等（只靠 30 分钟墙钟兜底，
+	// 用户盯着"请求中"干等到崩溃）。里程碑 205：首字若在 firstTokenTimeout 内没到，
+	// 主动取消并报错。收到第一个事件后停表（之后靠 HTTP 层的流 idle 超时）。
+	firstTokenTimeout := 90 * time.Second
+	firstTimer := time.NewTimer(firstTokenTimeout)
+	defer firstTimer.Stop()
+	gotFirst := false
+	for {
+		var d ModelDelta
+		var ok bool
+		select {
+		case d, ok = <-stream:
+			if !ok {
+				// 流正常关闭。
+				goto streamDone
+			}
+		case <-firstTimer.C:
+			if !gotFirst {
+				return res, fmt.Errorf("模型首字超时（%s 内无任何输出）——网关可能挂起或过滤了该请求，可换 provider 重试", firstTokenTimeout)
+			}
+			// 已收到过首字则不该走到这（timer 已停），保险继续等。
+			continue
+		}
+		if !gotFirst {
+			gotFirst = true
+			firstTimer.Stop()
+		}
+		_ = d
 		if d.Err != nil {
 			return res, d.Err
 		}
@@ -479,6 +521,7 @@ func (s *Session) callModel(ctx context.Context, req ModelRequest, turn int) (Ch
 			b.args = append(b.args, d.ToolArgs...)
 		}
 	}
+streamDone:
 	// 流结束：吐出 goal 过滤器的暂扣内容（否则末尾几个字符会丢失）
 	if s.hideGoalCheck {
 		if rest := gc.flush(); rest != "" {

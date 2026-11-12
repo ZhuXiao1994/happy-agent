@@ -32,10 +32,11 @@ func TestRenderBottomBar_AllFields(t *testing.T) {
 	}
 }
 
-// 空数据不渲染（避免空白噪音）。
+// 破甲状态是常显的：即便其它字段全空，也应显示"破甲关"而非空串。
 func TestRenderBottomBar_Empty(t *testing.T) {
-	if got := renderBottomBar(statusData{CacheHitPct: -1}); got != "" {
-		t.Errorf("全空应返回空串，实际: %q", got)
+	got := renderBottomBar(statusData{CacheHitPct: -1})
+	if !strings.Contains(got, "破甲") {
+		t.Errorf("破甲状态应常显，实际: %q", got)
 	}
 }
 
@@ -142,4 +143,16 @@ func stripTestANSI(s string) string {
 		b.WriteRune(rs[i])
 	}
 	return b.String()
+}
+
+// Busy=true 时状态栏应显示"请求中"。
+func TestStatusBarBusy(t *testing.T) {
+	busy := renderBottomBar(statusData{Busy: true, Provider: "p", Model: "m", CacheHitPct: -1})
+	if !strings.Contains(busy, "请求中") {
+		t.Errorf("Busy 时状态栏应显示请求中，实际 %q", busy)
+	}
+	idle := renderBottomBar(statusData{Busy: false, Provider: "p", Model: "m", CacheHitPct: -1})
+	if strings.Contains(idle, "请求中") {
+		t.Errorf("非 Busy 不应显示请求中，实际 %q", idle)
+	}
 }

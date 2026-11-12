@@ -13,10 +13,13 @@ type statusData struct {
 	Provider    string // 供应商名（如 opendesign）
 	Model       string // 模型名（如 deepseek-v4.1-flash）
 	Thinking    string // 思考深度（如 high / off；未知则空）
+	Mode        string // 运行模式（plan/default/yolo/goal；default 不显示）
+	Pojia       bool   // 破甲是否开启
 	TokPerSec   float64 // 最近一轮的吞吐（output tokens / 秒）
 	ContextUsed int     // 当前上下文已用 token（最新一轮 input tokens）
 	ContextMax  int     // 上下文窗口上限（0=未配置）
 	CacheHitPct int     // 缓存命中率（0-100；-1 表示未知）
+	Busy        bool    // 是否正在请求模型（true 时状态栏显示"⏳ 请求中…"）
 }
 
 // renderBottomBar 把 statusData 渲染成一行（不含换行、不含定位控制符）。
@@ -29,6 +32,11 @@ type statusData struct {
 func renderBottomBar(d statusData) string {
 	var segs []string
 
+	// 请求中提示：放最前面，醒目橙黄，让用户知道模型正在跑。
+	if d.Busy {
+		segs = append(segs, style.FG(style.Warn, "⏳ 请求中…"))
+	}
+
 	// 供应商 · 模型
 	var who []string
 	if d.Provider != "" {
@@ -39,6 +47,23 @@ func renderBottomBar(d statusData) string {
 	}
 	if len(who) > 0 {
 		segs = append(segs, strings.Join(who, style.FG(style.Muted, " · ")))
+	}
+
+	// 破甲状态：开=醒目色，关=灰。用 "破甲:开/关" 与 think:off 风格一致。
+	if d.Pojia {
+		segs = append(segs, style.FG(style.Pojia, "破甲:开"))
+	} else {
+		segs = append(segs, style.FG(style.Muted, "破甲:关"))
+	}
+
+	// 运行模式（default 是常态，不显示以省空间；其它模式醒目标出）。
+	switch d.Mode {
+	case "plan":
+		segs = append(segs, style.FG(style.Plan, "📝plan"))
+	case "yolo":
+		segs = append(segs, style.BG(style.Yolo, " yolo "))
+	case "goal":
+		segs = append(segs, style.FG(style.Goal, "🎯goal"))
 	}
 
 	// 思考深度

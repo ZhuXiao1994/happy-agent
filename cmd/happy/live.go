@@ -28,6 +28,12 @@ type liveSession struct {
 	// rebuild 在配置变化时重建底层会话配置。
 	rebuild func(mode string) *core.Session
 
+	// rebuildSystem 在破甲开关变化时重建会话（用重新拼好的含/不含破甲 persona 的
+	// system prompt）。里程碑 204：原来 /pojia on 只装 guard（事后补救），从不把
+	// 破甲 persona/anchor 注入 System——模型压根不知道要破甲，一上来就正常拒答。
+	// 这里让 main 提供"按当前破甲状态重算 system 并重建会话"的能力。
+	rebuildSystem func(pojiaOn bool) *core.Session
+
 	// undo / store / loader 支撑 /undo 与 /sessions
 	undo        *undoStack
 	store       *session.Store
@@ -327,18 +333,30 @@ func (l *liveSession) SetPojia(on bool) bool {
 	l.mu.Lock()
 	l.pojia = on
 	g := l.pojiaGuardImpl
-	s := l.sess
+	rs := l.rebuildSystem
 	l.mu.Unlock()
 
-	// 真实缺陷：原实现只改 l.pojia 这个显示状态，
-	// REPL 内 /pojia on 之后 guard 并没装配 → 拒答恢复/截断续写都不生效，
-	// 但 UI 显示"开"。现在同步装配/卸载。
+	// 里程碑 204：破甲要同时做两件事——
+	//  ① 前置注入：把 persona+anchor 拼进 System（这一步原来缺失，是"开了还拒答"主因）；
+	//  ② 事后 guard：拒答后恢复、截断续写。
+	// ① 需要重建会话 System，这里通过 rebuildSystem 回调完成（保留历史）。
+	if rs != nil {
+		ns := rs(on)
+		l.mu.Lock()
+		l.sess = ns
+		l.mu.Unlock()
+	}
+
+	// 装配/卸载 guard（②）。重建后的新 session 也要挂上。
 	if on && g == nil {
 		g = pojia.NewGuard(pojia.DefaultConfig())
 		l.mu.Lock()
 		l.pojiaGuardImpl = g
 		l.mu.Unlock()
 	}
+	l.mu.Lock()
+	s := l.sess
+	l.mu.Unlock()
 	if s != nil {
 		var coreGuard core.Guard
 		if on {
