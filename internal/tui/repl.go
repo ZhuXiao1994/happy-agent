@@ -900,17 +900,10 @@ func (r *REPL) handleCommand(cmd string) bool {
 	case "/lang":
 		switch arg {
 		case "":
-			fmt.Fprintf(r.out, "当前语言: %s（可用: zh | en）\n", r.Sess.Lang())
+			// 无参：弹 ↑↓ 菜单选择语言（与 /provider、/mode、/pojia 一致）。
+			r.langSelectFlow()
 		case "zh", "cn", "chinese", "en", "english", "en-us":
-			lang := r.Sess.SetLang(arg)
-			fmt.Fprintf(r.out, "%s\n", style.FG(style.Accent, "语言已切换: "+lang))
-			// 立即刷新底栏（标签随语言变）。
-			r.syncBarStatic()
-			if r.scr != nil {
-				r.scr.status = renderBottomBar(r.bar)
-			}
-			r.drawBar()
-			r.render()
+			r.applyLang(arg)
 		default:
 			fmt.Fprintln(r.out, "用法: /lang [zh|en]")
 		}
@@ -1023,6 +1016,65 @@ func (r *REPL) pojiaSelectFlow() {
 		r.applyPojia(true)
 	case "2":
 		r.applyPojia(false)
+	}
+}
+
+// applyLang 设置界面语言并回显 + 刷新底栏（标签随语言变）。
+func (r *REPL) applyLang(arg string) {
+	lang := r.Sess.SetLang(arg)
+	name := "中文"
+	if lang == "en" {
+		name = "English"
+	}
+	fmt.Fprintf(r.out, "%s\n", style.FG(style.Accent, "语言已切换: "+name+" ("+lang+")"))
+	r.syncBarStatic()
+	if r.scr != nil {
+		r.scr.status = renderBottomBar(r.bar)
+	}
+	r.drawBar()
+	r.render()
+	r.out.Flush()
+}
+
+// langSelectFlow 弹 ↑↓ 菜单选择界面语言（/lang 无参），不可用则退数字选择。
+func (r *REPL) langSelectFlow() {
+	cur := r.Sess.Lang()
+	opts := []string{"中文 (zh)", "English (en)"}
+	curIdx := 0
+	if cur == "en" {
+		curIdx = 1
+	}
+	// 标出当前项。
+	if curIdx == 0 {
+		opts[0] = "* 中文 (zh)（当前）"
+	} else {
+		opts[1] = "* English (en)（当前）"
+	}
+
+	if idx, ok := r.menu("界面语言（当前: "+cur+"，↑↓ 选择，Enter 确认）:", opts, curIdx); ok {
+		if idx == 0 {
+			r.applyLang("zh")
+		} else {
+			r.applyLang("en")
+		}
+		return
+	}
+
+	// 兜底：数字选择。
+	fmt.Fprintf(r.out, "当前语言: %s\n", cur)
+	fmt.Fprintln(r.out, "1) 中文 (zh)")
+	fmt.Fprintln(r.out, "2) English (en)")
+	fmt.Fprint(r.out, style.FG(style.Muted, "输入编号（1=中文 2=English，回车跳过）: "))
+	r.out.Flush()
+	var ans string
+	if err := r.readAnswer(&ans); err != nil {
+		return
+	}
+	switch strings.TrimSpace(ans) {
+	case "1":
+		r.applyLang("zh")
+	case "2":
+		r.applyLang("en")
 	}
 }
 

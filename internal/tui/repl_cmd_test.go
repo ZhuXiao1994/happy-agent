@@ -1215,7 +1215,7 @@ func TestStatusBarShowsPojia(t *testing.T) {
 	}
 }
 
-// /lang en 应调用 SetLang(en) 并回显。
+// /lang en 直接切英文并回显。
 func TestREPLLangSwitch(t *testing.T) {
 	fs := &fakeSession{mode: "default", boundary: "workspace"}
 	r, out := newTestREPL(fs, "/lang en\n/quit\n")
@@ -1234,12 +1234,37 @@ func TestREPLLangSwitch(t *testing.T) {
 	}
 }
 
-// /lang 无参应显示当前语言。
-func TestREPLLangShowCurrent(t *testing.T) {
+// /lang 无参走逐键菜单：注入 menuFn 选 English 应切英文。
+func TestREPLLangMenuSelects(t *testing.T) {
 	fs := &fakeSession{mode: "default", boundary: "workspace", lang: "zh"}
 	r, out := newTestREPL(fs, "/lang\n/quit\n")
+	var seenTitle string
+	r.menuFn = func(title string, options []string, def int) (int, bool) {
+		seenTitle = title
+		return 1, true // 第 2 项 = English
+	}
 	r.Loop(context.Background())
-	if !strings.Contains(stripANSI(out.String()), "当前语言") {
-		t.Errorf("/lang 无参应显示当前语言，实际:\n%s", stripANSI(out.String()))
+
+	if !strings.Contains(seenTitle, "界面语言") {
+		t.Errorf("菜单标题应含「界面语言」，实际: %q", seenTitle)
+	}
+	if fs.lang != "en" {
+		t.Errorf("应切到 en，实际 %q", fs.lang)
+	}
+	if !strings.Contains(stripANSI(out.String()), "语言已切换") {
+		t.Errorf("应提示已切换，实际:\n%s", stripANSI(out.String()))
+	}
+}
+
+// /lang 无参菜单不可用 → 数字兜底选 2 切英文。
+func TestREPLLangMenuFallsBackToNumber(t *testing.T) {
+	fs := &fakeSession{mode: "default", boundary: "workspace", lang: "zh"}
+	r, out := newTestREPL(fs, "/lang\n2\n/quit\n")
+	r.menuFn = func(title string, options []string, def int) (int, bool) {
+		return 0, false
+	}
+	r.Loop(context.Background())
+	if fs.lang != "en" {
+		t.Errorf("数字 2 应切英文，实际 %q（输出:\n%s）", fs.lang, stripANSI(out.String()))
 	}
 }
