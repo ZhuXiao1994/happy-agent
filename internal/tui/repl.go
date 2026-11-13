@@ -51,6 +51,10 @@ type Session interface {
 	Resume(prefix string) error
 	// SetGoalObjective 设定 goal 判据（docs/14 §4.2）
 	SetGoalObjective(obj string)
+	// Lang 返回当前界面语言（zh/en）。
+	Lang() string
+	// SetLang 设置界面语言并持久化，返回生效后的语言。
+	SetLang(l string) string
 	// PojiaStats 返回破甲注入计数（docs/00 验收项：破甲生效且可度量）
 	PojiaStats() PojiaStatsInfo
 	// ModelStatus 返回当前 provider / 模型，以及可切换的 provider 列表。
@@ -890,6 +894,25 @@ func (r *REPL) handleCommand(cmd string) bool {
 			fmt.Fprintf(r.out, "%s\n", style.FG(style.Warn, "边界已设为 "+arg))
 		default:
 			fmt.Fprintln(r.out, "用法: /perm [global|workspace]")
+		}
+		r.out.Flush()
+
+	case "/lang":
+		switch arg {
+		case "":
+			fmt.Fprintf(r.out, "当前语言: %s（可用: zh | en）\n", r.Sess.Lang())
+		case "zh", "cn", "chinese", "en", "english", "en-us":
+			lang := r.Sess.SetLang(arg)
+			fmt.Fprintf(r.out, "%s\n", style.FG(style.Accent, "语言已切换: "+lang))
+			// 立即刷新底栏（标签随语言变）。
+			r.syncBarStatic()
+			if r.scr != nil {
+				r.scr.status = renderBottomBar(r.bar)
+			}
+			r.drawBar()
+			r.render()
+		default:
+			fmt.Fprintln(r.out, "用法: /lang [zh|en]")
 		}
 		r.out.Flush()
 
@@ -2126,6 +2149,7 @@ func helpText() string {
   /model [模型名]                  切换当前供应商的模型（无参弹模型列表）
   /provider [add|rm 名字]          查看 / 新增 / 删除供应商配置
   /perm [global|workspace]         切换文件边界
+  /lang [zh|en]                    切换界面语言（中文/英文）
   /think [off|low|medium|high|max] 设置思考深度
   /pojia [on|off|stats]            切换破甲 / 查看注入计数
   /diff                            列出本会话未回滚的文件改动

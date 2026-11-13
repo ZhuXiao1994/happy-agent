@@ -20,6 +20,7 @@ import (
 
 	"happy-agent/internal/config"
 	"happy-agent/internal/core"
+	"happy-agent/internal/i18n"
 	"happy-agent/internal/llm"
 	"happy-agent/internal/llm/openai"
 	"happy-agent/internal/mcp"
@@ -427,6 +428,9 @@ func run(args []string) int {
 
 	snapDir := filepath.Join(happyHome(), "snapshots")
 	snap := session.NewSnapshot(snapDir, fmt.Sprintf("s%d", time.Now().Unix()))
+
+	// 界面语言：环境变量 HAPPY_LANG 优先，其次读持久化的 <HAPPY_HOME>/lang，默认中文。
+	initLang()
 
 	var approver perm.Approver
 	switch {
@@ -1229,14 +1233,26 @@ func restoreHistory(sess *core.Session, recs []session.Record) {
 }
 
 // happyHome 返回 happy 数据目录。
-func happyHome() string {
-	if h := os.Getenv("HAPPY_HOME"); h != "" {
+func happyHome() string {	if h := os.Getenv("HAPPY_HOME"); h != "" {
 		return h
 	}
 	if home, err := os.UserHomeDir(); err == nil {
 		return filepath.Join(home, ".happy")
 	}
 	return ".happy"
+}
+
+// initLang 初始化界面语言：环境变量 HAPPY_LANG > 持久化 <HAPPY_HOME>/lang > 默认中文。
+func initLang() {
+	if v := os.Getenv("HAPPY_LANG"); v != "" {
+		i18n.SetLang(v)
+		return
+	}
+	if home := happyHome(); home != "" {
+		if b, err := os.ReadFile(filepath.Join(home, "lang")); err == nil {
+			i18n.SetLang(strings.TrimSpace(string(b)))
+		}
+	}
 }
 
 // interactiveTerminal 判断是否有交互终端（非管道）。

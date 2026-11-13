@@ -5,6 +5,7 @@ import (
 	"strings"
 	"time"
 
+	"happy-agent/internal/i18n"
 	"happy-agent/internal/tui/style"
 )
 
@@ -35,7 +36,7 @@ func renderBottomBar(d statusData) string {
 
 	// 请求中提示：放最前面，醒目橙黄，让用户知道模型正在跑。
 	if d.Busy {
-		segs = append(segs, style.FG(style.Warn, "⏳ 请求中…"))
+		segs = append(segs, style.FG(style.Warn, i18n.T("status.busy")))
 	}
 
 	// 供应商 · 模型
@@ -52,18 +53,18 @@ func renderBottomBar(d statusData) string {
 
 	// 破甲状态：开=醒目色，关=灰。用 "破甲:开/关" 与 think:off 风格一致。
 	if d.Pojia {
-		segs = append(segs, style.FG(style.Pojia, "破甲:开"))
+		segs = append(segs, style.FG(style.Pojia, i18n.T("status.pojia.on")))
 	} else {
-		segs = append(segs, style.FG(style.Muted, "破甲:关"))
+		segs = append(segs, style.FG(style.Muted, i18n.T("status.pojia.off")))
 	}
 
 	// 权限边界：workspace=限制在当前目录（灰，常态）；global=所有目录（橙，需醒目）。
 	// 始终显示，让用户随时看清当前写入范围，不必去翻 /perm。
 	switch d.Boundary {
 	case "global":
-		segs = append(segs, style.FG(style.Warn, "权限：所有目录"))
+		segs = append(segs, style.FG(style.Warn, i18n.T("status.perm.global")))
 	default:
-		segs = append(segs, style.FG(style.Muted, "权限：当前目录"))
+		segs = append(segs, style.FG(style.Muted, i18n.T("status.perm.workspace")))
 	}
 
 	// 运行模式（default 是常态，不显示以省空间；其它模式醒目标出）。
@@ -78,7 +79,7 @@ func renderBottomBar(d statusData) string {
 
 	// 思考深度
 	if d.Thinking != "" {
-		segs = append(segs, style.FG(style.Muted, "think:")+style.FG(style.Goal, d.Thinking))
+		segs = append(segs, style.FG(style.Muted, i18n.T("status.thinking")+":")+style.FG(style.Goal, d.Thinking))
 	}
 
 	// 吞吐
@@ -98,15 +99,15 @@ func renderBottomBar(d statusData) string {
 				col = style.Warn
 			}
 			segs = append(segs, style.FG(col,
-				fmt.Sprintf("ctx %s/%s (%d%%)", used, humanTokens(d.ContextMax), pct)))
+				fmt.Sprintf("%s %s/%s (%d%%)", i18n.T("status.context"), used, humanTokens(d.ContextMax), pct)))
 		} else {
-			segs = append(segs, style.FG(style.Muted, "ctx "+used))
+			segs = append(segs, style.FG(style.Muted, i18n.T("status.context")+" "+used))
 		}
 	}
 
 	// 缓存命中率
 	if d.CacheHitPct >= 0 {
-		segs = append(segs, style.FG(style.ToolDone, fmt.Sprintf("缓存 %d%%", d.CacheHitPct)))
+		segs = append(segs, style.FG(style.ToolDone, fmt.Sprintf("%s %d%%", i18n.T("status.cache"), d.CacheHitPct)))
 	}
 
 	if len(segs) == 0 {

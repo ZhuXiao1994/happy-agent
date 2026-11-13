@@ -19,7 +19,7 @@ func TestRenderBottomBar_AllFields(t *testing.T) {
 	}
 	got := renderBottomBar(d)
 	for _, want := range []string{
-		"opendesign", "deepseek-v4.1-flash", "think:", "off",
+		"opendesign", "deepseek-v4.1-flash", "思考深度:", "off",
 		"211 tok/s", "12k/64k", "19%", "缓存 99%",
 	} {
 		if !strings.Contains(got, want) {

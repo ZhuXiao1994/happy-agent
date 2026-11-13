@@ -50,6 +50,7 @@ type fakeSession struct {
 	updateErr  error
 	defaultErr error
 	lastUpdateEntry ProviderEntry
+	lang            string
 }
 
 func (f *fakeSession) Run(ctx context.Context, text string) core.TurnResult {
@@ -66,6 +67,12 @@ func (f *fakeSession) Thinking() string { return f.thinking }
 func (f *fakeSession) SetBoundary(b string) {
 	f.commands = append(f.commands, "SetBoundary:"+b)
 	f.boundary = b
+}
+func (f *fakeSession) Lang() string { return f.lang }
+func (f *fakeSession) SetLang(l string) string {
+	f.commands = append(f.commands, "SetLang:"+l)
+	f.lang = l
+	return l
 }
 func (f *fakeSession) Boundary() string                { return f.boundary }
 func (f *fakeSession) SetPojia(on bool) bool           { f.pojia = on; return true }
@@ -1205,5 +1212,34 @@ func TestStatusBarShowsPojia(t *testing.T) {
 	}
 	if on == off {
 		t.Errorf("破甲开/关的状态栏文本不应相同")
+	}
+}
+
+// /lang en 应调用 SetLang(en) 并回显。
+func TestREPLLangSwitch(t *testing.T) {
+	fs := &fakeSession{mode: "default", boundary: "workspace"}
+	r, out := newTestREPL(fs, "/lang en\n/quit\n")
+	r.Loop(context.Background())
+	found := false
+	for _, c := range fs.commands {
+		if c == "SetLang:en" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("/lang en 应调用 SetLang:en，实际: %v", fs.commands)
+	}
+	if !strings.Contains(stripANSI(out.String()), "语言已切换") {
+		t.Errorf("应回显语言已切换，实际:\n%s", stripANSI(out.String()))
+	}
+}
+
+// /lang 无参应显示当前语言。
+func TestREPLLangShowCurrent(t *testing.T) {
+	fs := &fakeSession{mode: "default", boundary: "workspace", lang: "zh"}
+	r, out := newTestREPL(fs, "/lang\n/quit\n")
+	r.Loop(context.Background())
+	if !strings.Contains(stripANSI(out.String()), "当前语言") {
+		t.Errorf("/lang 无参应显示当前语言，实际:\n%s", stripANSI(out.String()))
 	}
 }

@@ -4,10 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"sync"
 	"time"
 
 	"happy-agent/internal/core"
+	"happy-agent/internal/i18n"
 	"happy-agent/internal/pojia"
 	"happy-agent/internal/session"
 	"happy-agent/internal/tui"
@@ -321,6 +324,23 @@ func (l *liveSession) SetBoundary(b string) {
 	l.mu.Lock()
 	l.boundary = b
 	l.mu.Unlock()
+}
+
+// Lang 返回当前界面语言。
+func (l *liveSession) Lang() string {
+	return string(i18n.Current())
+}
+
+// SetLang 设置界面语言并持久化到 <HAPPY_HOME>/lang，返回生效后的语言。
+// 无法识别的值回退中文。
+func (l *liveSession) SetLang(v string) string {
+	i18n.SetLang(v)
+	cur := string(i18n.Current())
+	// 持久化（尽力而为：写失败不影响本次会话）。
+	if home := happyHome(); home != "" {
+		_ = os.WriteFile(filepath.Join(home, "lang"), []byte(cur+"\n"), 0o644)
+	}
+	return cur
 }
 
 // Boundary 返回当前边界。

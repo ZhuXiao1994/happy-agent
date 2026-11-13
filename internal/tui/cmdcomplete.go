@@ -22,6 +22,7 @@ var commandRegistry = []commandSpec{
 	{Name: "/model", Help: "查看 / 切换 provider 与模型"},
 	{Name: "/provider", Help: "查看 / 新增 / 删除供应商配置"},
 	{Name: "/perm", Help: "切换文件边界（global/workspace）"},
+	{Name: "/lang", Help: "切换界面语言（zh/en）"},
 	{Name: "/think", Help: "设置思考深度（off/low/medium/high）"},
 	{Name: "/pojia", Help: "切换破甲 / 查看注入计数"},
 	{Name: "/diff", Help: "列出本会话未回滚的文件改动"},
