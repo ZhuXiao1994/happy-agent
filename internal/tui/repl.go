@@ -845,7 +845,7 @@ func (r *REPL) handleCommand(cmd string) bool {
 			// 实际 Gate 里 plan/yolo 的判断全不匹配，退化成 default。
 			// 行为虽然偏保守（不会放开权限），但**显示与实际不一致**。
 			fmt.Fprintf(r.out, "%s\n", style.FG(style.Error,
-				"未知模式 "+arg+"，未切换。可用: plan | default | yolo | goal（可只写首字母）"))
+				i18n.Tf("msg.unknown_mode", arg)))
 		} else {
 			r.applyMode(arg, parts[2:])
 		}
@@ -884,17 +884,17 @@ func (r *REPL) handleCommand(cmd string) bool {
 			// 但写入被压制——必须让用户看到这一点，否则会以为设置没生效。
 			suffix := ""
 			if r.Sess.Mode() == "plan" {
-				suffix = style.FG(style.Muted, "  (plan 覆盖：当前只读)")
+				suffix = style.FG(style.Muted, i18n.T("msg.plan_readonly"))
 			}
-			fmt.Fprintf(r.out, "边界: %s%s\n", r.Sess.Boundary(), suffix)
+			fmt.Fprintf(r.out, "%s%s\n", i18n.Tf("msg.boundary_now", r.Sess.Boundary()), suffix)
 		case "global", "ws", "workspace":
 			if arg == "ws" {
 				arg = "workspace"
 			}
 			r.Sess.SetBoundary(arg)
-			fmt.Fprintf(r.out, "%s\n", style.FG(style.Warn, "边界已设为 "+arg))
+			fmt.Fprintf(r.out, "%s\n", style.FG(style.Warn, i18n.Tf("msg.boundary_set", arg)))
 		default:
-			fmt.Fprintln(r.out, "用法: /perm [global|workspace]")
+			fmt.Fprintln(r.out, i18n.T("msg.usage_perm"))
 		}
 		r.out.Flush()
 
@@ -917,10 +917,10 @@ func (r *REPL) handleCommand(cmd string) bool {
 			r.pojiaSelectFlow()
 		case "on":
 			r.Sess.SetPojia(true)
-			fmt.Fprintln(r.out, "破甲: 开")
+			fmt.Fprintln(r.out, i18n.Tf("msg.pojia_set", onOff(true)))
 		case "off":
 			r.Sess.SetPojia(false)
-			fmt.Fprintln(r.out, "破甲: 关")
+			fmt.Fprintln(r.out, i18n.Tf("msg.pojia_set", onOff(false)))
 		case "stats":
 			// docs/00 验收项：破甲生效且可度量
 			st := r.Sess.PojiaStats()
@@ -941,7 +941,7 @@ func (r *REPL) handleCommand(cmd string) bool {
 		r.out.Flush()
 
 	default:
-		fmt.Fprintf(r.out, "未知命令 %s，/help 查看可用命令\n", name)
+		fmt.Fprintf(r.out, "%s\n", i18n.Tf("msg.unknown_cmd", name))
 		r.out.Flush()
 	}
 	return false
@@ -956,7 +956,7 @@ func (r *REPL) handleCommand(cmd string) bool {
 // extra 是 /mode goal 后面跟着的判据词（可为空）。
 func (r *REPL) applyMode(mode string, extra []string) {
 	r.Sess.SetMode(mode)
-	msg := "模式已切换为 " + mode
+	msg := i18n.Tf("msg.mode_set", mode)
 	if mode == "goal" {
 		if len(extra) > 0 {
 			obj := strings.Join(extra, " ")
@@ -1002,7 +1002,7 @@ func (r *REPL) pojiaSelectFlow() {
 	}
 
 	// 兜底：数字选择。
-	fmt.Fprintf(r.out, "当前破甲: %s\n", onOff(on))
+	fmt.Fprintf(r.out, "%s\n", i18n.Tf("msg.pojia_now", onOff(on)))
 	fmt.Fprintln(r.out, "1) 开启破甲")
 	fmt.Fprintln(r.out, "2) 关闭破甲")
 	fmt.Fprint(r.out, style.FG(style.Muted, "输入编号（1=开 2=关，回车跳过）: "))
@@ -1027,7 +1027,7 @@ func (r *REPL) applyLang(arg string) {
 	if lang == "en" {
 		name = "English"
 	}
-	fmt.Fprintf(r.out, "%s\n", style.FG(style.Accent, "语言已切换: "+name+" ("+lang+")"))
+	fmt.Fprintf(r.out, "%s\n", style.FG(style.Accent, i18n.Tf("msg.lang_switched", name+" ("+lang+")")))
 	r.syncBarStatic()
 	if r.scr != nil {
 		r.scr.status = renderBottomBar(r.bar)
@@ -1062,7 +1062,7 @@ func (r *REPL) langSelectFlow() {
 	}
 
 	// 兜底：数字选择。
-	fmt.Fprintf(r.out, "当前语言: %s\n", cur)
+	fmt.Fprintf(r.out, "%s\n", i18n.Tf("msg.lang_current", cur))
 	fmt.Fprintln(r.out, "1) 中文 (zh)")
 	fmt.Fprintln(r.out, "2) English (en)")
 	fmt.Fprint(r.out, style.FG(style.Muted, "输入编号（1=中文 2=English，回车跳过）: "))
@@ -1082,7 +1082,7 @@ func (r *REPL) langSelectFlow() {
 // applyPojia 设置破甲并回显 + 刷新状态栏。
 func (r *REPL) applyPojia(on bool) {
 	r.Sess.SetPojia(on)
-	fmt.Fprintf(r.out, "破甲: %s\n", onOff(on))
+	fmt.Fprintf(r.out, "%s\n", i18n.Tf("msg.pojia_set", onOff(on)))
 	r.syncBarStatic()
 	if r.scr != nil {
 		r.scr.status = renderBottomBar(r.bar)
@@ -1256,7 +1256,7 @@ func (r *REPL) modeSelectFlow() {
 	}
 
 	// 兜底：整行模式 → 打印编号 + 数字选择。
-	fmt.Fprintf(r.out, "当前模式: %s\n", style.FG(style.Accent, cur))
+	fmt.Fprintf(r.out, "%s\n", style.FG(style.Accent, i18n.Tf("msg.mode_now", cur)))
 	for i, m := range modeChoices {
 		line := fmt.Sprintf("%d) %s  %s", i+1, m, modeDesc(m))
 		if m == cur {
@@ -2213,9 +2213,9 @@ func helpText() string {
 
 func onOff(b bool) string {
 	if b {
-		return "开"
+		return i18n.T("msg.on")
 	}
-	return "关"
+	return i18n.T("msg.off")
 }
 
 func boolToOnOff(b bool) string {

@@ -1298,3 +1298,29 @@ func TestHelpZHDefault(t *testing.T) {
 		t.Errorf("中文 helpText 应为中文，实际:\n%s", h)
 	}
 }
+// en 下未知命令提示应为英文。
+func TestUnknownCmdI18n(t *testing.T) {
+	i18n.SetLang("en")
+	defer i18n.SetLang("zh")
+	fs := &fakeSession{mode: "default", boundary: "workspace"}
+	r, out := newTestREPL(fs, "/cc\n/quit\n")
+	r.Loop(context.Background())
+	got := stripANSI(out.String())
+	if !strings.Contains(got, "unknown command") {
+		t.Errorf("en 下未知命令应为英文，实际:\n%s", got)
+	}
+	if strings.Contains(got, "未知命令") {
+		t.Errorf("en 下不应含中文未知命令，实际:\n%s", got)
+	}
+}
+
+// zh 下未知命令仍为中文（默认）。
+func TestUnknownCmdZH(t *testing.T) {
+	i18n.SetLang("zh")
+	fs := &fakeSession{mode: "default", boundary: "workspace"}
+	r, out := newTestREPL(fs, "/cc\n/quit\n")
+	r.Loop(context.Background())
+	if !strings.Contains(stripANSI(out.String()), "未知命令") {
+		t.Errorf("zh 下应为中文未知命令，实际:\n%s", stripANSI(out.String()))
+	}
+}
