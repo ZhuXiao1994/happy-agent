@@ -8,15 +8,18 @@
 //
 //	go run ./cmd/imeprobe mode1   # 现状：alt-screen + 纯 ReadConsoleInputW
 //	go run ./cmd/imeprobe mode2   # 方案B：主屏 + 每帧 SetConsoleCursorPosition 钉光标
+//	go run ./cmd/imeprobe mode3   # 诊断：查控制台窗口的 IMM 上下文 + 能否取到候选列表
 //
 // 进去后直接切中文输入法打几个字，观察"候选字（拼音选字框）"是否出现。
-// 按 Esc 退出。
+// mode3 额外在按每键后打印 ImmGetCandidateList 的结果（候选数/候选字），
+// 用来判定"自绘候选窗"方案 C 是否可行。按 Esc 退出。
 package main
 
 import (
 	"fmt"
 	"os"
 	"syscall"
+	"unicode/utf16"
 	"unsafe"
 )
 
@@ -28,6 +31,15 @@ var (
 	procReadConsoleInput        = kernel32.NewProc("ReadConsoleInputW")
 	procGetConsoleScreenBufInfo = kernel32.NewProc("GetConsoleScreenBufferInfo")
 	procSetConsoleCursorPos     = kernel32.NewProc("SetConsoleCursorPosition")
+	procGetConsoleWindow        = kernel32.NewProc("GetConsoleWindow")
+
+	imm32                     = syscall.NewLazyDLL("imm32.dll")
+	procImmGetContext         = imm32.NewProc("ImmGetContext")
+	procImmReleaseContext     = imm32.NewProc("ImmReleaseContext")
+	procImmGetCandidateListW  = imm32.NewProc("ImmGetCandidateListW")
+	procImmSetCandidateWindow = imm32.NewProc("ImmSetCandidateWindow")
+	procImmGetConversionStatus = imm32.NewProc("ImmGetConversionStatus")
+	procImmGetCompositionStringW = imm32.NewProc("ImmGetCompositionStringW")
 )
 
 const (
@@ -127,6 +139,10 @@ func main() {
 
 	if mode == "mode2" {
 		runMode2()
+		return
+	}
+	if mode == "mode3" {
+		runMode3()
 		return
 	}
 	runMode1()
@@ -241,4 +257,146 @@ func displayWidth(rs []rune) int {
 		}
 	}
 	return w
+}
+
+// runMode3 只做诊断：拿到控制台窗口 HWND，检查 IMM 输入上下文能不能挂上、
+// 以及在你敲拼音时 ImmGetCandidateList 能否取到候选字。
+//
+// 判定：
+//   - "HWND=0"       → 当前不是控制台窗口（管道/重定向），无法测
+//   - "IMM context = nil" → ConHost 不把 IME 上下文暴露给控制台窗口，
+//                            方案 C 自绘候选窗也走不通，只能上 TSF
+//   - "cands=N"      → 能取到候选字，方案 C 可行（自己画候选条 + 选字回填）
+func runMode3() {
+	hwnd, _, _ := procGetConsoleWindow.Call()
+	fmt.Printf("[mode3: IMM 上下文 / 候选列表诊断]\r\n")
+	fmt.Printf("GetConsoleWindow HWND = 0x%X\r\n", hwnd)
+	if hwnd == 0 {
+		fmt.Println("HWND=0：不是控制台窗口，无法测试（请在真实 cmd / Windows Terminal 里跑）")
+		return
+	}
+	hIn, hOut, oldIn, oldOut, ok := setupRaw()
+	if !ok {
+		fmt.Println("stdin 不是控制台（管道/重定向），无法测试")
+		return
+	}
+	defer restore(hIn, hOut, oldIn, oldOut)
+
+	himc, _, _ := procImmGetContext.Call(hwnd)
+	fmt.Printf("ImmGetContext(HWND) = 0x%X %s\r\n", himc, contextState(himc))
+	if himc != 0 {
+		defer procImmReleaseContext.Call(hwnd, himc)
+	}
+
+	fmt.Printf("\r\n切中文输入法，打几个拼音（如 'nihao'），每按一键会打印候选情况。Esc 退出。\r\n")
+	fmt.Printf("------------------------------------------------------------\r\n")
+
+	buf := []rune{}
+	for {
+		ke, ok := readOneKey(hIn)
+		if !ok {
+			fmt.Print("\r\n")
+			return
+		}
+		if !ke.down {
+			continue
+		}
+		if ke.vk == 0x1B {
+			fmt.Print("\r\n")
+			return
+		}
+		if ke.vk == 0x08 {
+			if len(buf) > 0 {
+				buf = buf[:len(buf)-1]
+			}
+		} else if ke.char >= 32 || ke.char >= 0x80 {
+			buf = append(buf, rune(ke.char))
+		}
+
+		// 重新取一次上下文（IME 可能中途换输入法重建 himc）。
+		h, _, _ := procImmGetContext.Call(hwnd)
+		composing := dumpComposition(h)
+		cands := dumpCandidates(h)
+		if h != 0 {
+			procImmReleaseContext.Call(hwnd, h)
+		}
+		fmt.Printf("key vk=0x%02X char=0x%04X | buf=%q | %s | %s\r\n",
+			ke.vk, ke.char, string(buf), composing, cands)
+	}
+}
+
+// contextState 给 ImmGetContext 的返回值一个可读标签。
+func contextState(himc uintptr) string {
+	if himc == 0 {
+		return "→ nil (ConHost 未向控制台窗口暴露 IME 上下文；方案C(自绘候选窗)不可行，需上 TSF)"
+	}
+	return "→ OK (IME 上下文可挂，候选窗可自绘)"
+}
+
+// dumpComposition 取组合串状态，看 IME 是否正在组字。
+func dumpComposition(himc uintptr) string {
+	if himc == 0 {
+		return "comp=<no context>"
+	}
+	const gcsCompStr = 0x0008
+	n, _, _ := procImmGetCompositionStringW.Call(himc, gcsCompStr, 0, 0)
+	if int32(n) < 0 {
+		return "comp=<err>"
+	}
+	if n == 0 {
+		return "comp=<empty>"
+	}
+	buf := make([]uint16, (n+1)/2)
+	procImmGetCompositionStringW.Call(himc, gcsCompStr, uintptr(unsafe.Pointer(&buf[0])), n)
+	return "comp=" + string(utf16ToString(buf))
+}
+
+// dumpCandidates 调 ImmGetCandidateList 两次（先取长度再取数据），打印候选。
+func dumpCandidates(himc uintptr) string {
+	if himc == 0 {
+		return "cands=<no context>"
+	}
+	// 先取需要的字节数。
+	n, _, _ := procImmGetCandidateListW.Call(himc, 0, 0, 0)
+	if n == 0 {
+		return "cands=0 (无候选列表)"
+	}
+	buf := make([]byte, n)
+	r, _, _ := procImmGetCandidateListW.Call(himc, 0, uintptr(unsafe.Pointer(&buf[0])), n)
+	if r == 0 {
+		return "cands=<get failed>"
+	}
+	// CANDIDATELIST: dwSize(0) dwStyle(4) dwCount(8) dwSelection(12)
+	//   dwPageStart(16) dwPageSize(20) dwOffset[0..]（+24 起，每 4 字节一个）
+	count := *(*uint32)(unsafe.Pointer(&buf[8]))
+	sel := *(*uint32)(unsafe.Pointer(&buf[12]))
+	if count == 0 {
+		return "cands=0"
+	}
+	var sb []string
+	for i := uint32(0); i < count && i < 10; i++ {
+		off := *(*uint32)(unsafe.Pointer(&buf[24+i*4]))
+		if int(off) >= len(buf) {
+			break
+		}
+		sb = append(sb, readWCharPtr(buf[off:]))
+	}
+	return fmt.Sprintf("cands=%d sel=%d %v", count, sel, sb)
+}
+
+// readWCharPtr 从 UTF-16LE 字节切片中读一个以 0 结尾的字符串。
+func readWCharPtr(b []byte) string {
+	var u []uint16
+	for i := 0; i+1 < len(b); i += 2 {
+		c := *(*uint16)(unsafe.Pointer(&b[i]))
+		if c == 0 {
+			break
+		}
+		u = append(u, c)
+	}
+	return utf16ToString(u)
+}
+
+func utf16ToString(u []uint16) string {
+	return string(utf16.Decode(u))
 }
