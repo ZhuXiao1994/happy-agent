@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"happy-agent/internal/core"
+	"happy-agent/internal/i18n"
 )
 
 // fakeSession 只实现 REPL 命令会碰到的部分。
@@ -1266,5 +1267,34 @@ func TestREPLLangMenuFallsBackToNumber(t *testing.T) {
 	r.Loop(context.Background())
 	if fs.lang != "en" {
 		t.Errorf("数字 2 应切英文，实际 %q（输出:\n%s）", fs.lang, stripANSI(out.String()))
+	}
+}
+// 切英文后 helpText 与联想列表应显示英文说明。
+func TestHelpAndSuggestI18n(t *testing.T) {
+	i18n.SetLang("en")
+	defer i18n.SetLang("zh")
+	h := helpText()
+	if !strings.Contains(h, "switch run mode") {
+		t.Errorf("英文 helpText 应含英文说明，实际:\n%s", h)
+	}
+	if !strings.Contains(h, "Available commands:") {
+		t.Errorf("英文表头应为 Available commands:，实际:\n%s", h)
+	}
+	if strings.Contains(h, "切换运行模式") {
+		t.Errorf("英文 helpText 不应再含中文说明:\n%s", h)
+	}
+	matches, _ := commandSuggestions("/mo")
+	joined := strings.Join(matches, "\n")
+	if !strings.Contains(joined, "switch run mode") && !strings.Contains(joined, "view / switch") {
+		t.Errorf("英文联想应含英文说明，实际:\n%s", joined)
+	}
+}
+
+// 中文时 helpText 仍为中文。
+func TestHelpZHDefault(t *testing.T) {
+	i18n.SetLang("zh")
+	h := helpText()
+	if !strings.Contains(h, "可用命令") || !strings.Contains(h, "切换运行模式") {
+		t.Errorf("中文 helpText 应为中文，实际:\n%s", h)
 	}
 }

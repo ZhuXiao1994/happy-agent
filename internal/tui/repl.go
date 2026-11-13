@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"happy-agent/internal/core"
+	"happy-agent/internal/i18n"
 	"happy-agent/internal/tui/style"
 )
 
@@ -2196,23 +2197,18 @@ func isExactCommand(name string) bool {
 }
 
 func helpText() string {
-	return `可用命令:
-  /mode [plan|default|yolo|goal]   切换运行模式（默认 default）
-  /model [模型名]                  切换当前供应商的模型（无参弹模型列表）
-  /provider [add|rm 名字]          查看 / 新增 / 删除供应商配置
-  /perm [global|workspace]         切换文件边界
-  /lang [zh|en]                    切换界面语言（中文/英文）
-  /think [off|low|medium|high|max] 设置思考深度
-  /pojia [on|off|stats]            切换破甲 / 查看注入计数
-  /diff                            列出本会话未回滚的文件改动
-  /clean                           清理过期快照备份（需确认）
-  /undo [n]                        回滚最近 n 轮文件改动（默认 1）
-  /sessions [rm 前缀...]           列出 / 删除历史会话（选中可恢复或删除）
-  /new                             开一个新对话（清空当前上下文）
-  /resume <id前缀>                 恢复指定会话
-  /help                            本帮助
-  /quit                            退出
-`
+	// 从命令注册表派生（单一事实源），按当前语言取说明。
+	var b strings.Builder
+	b.WriteString(i18n.T("help.header"))
+	b.WriteString("\n")
+	for _, c := range commandRegistry {
+		b.WriteString("  ")
+		fmt.Fprintf(&b, "%-32s %s\n", c.Name, c.help())
+	}
+	b.WriteString("\n")
+	b.WriteString(i18n.T("help.usage"))
+	b.WriteString("\n")
+	return b.String()
 }
 
 func onOff(b bool) string {
