@@ -186,6 +186,67 @@ func splitSubcommands(c string) []string {
 	return out
 }
 
+// EnvVarPaths 从命令里提取"含环境变量引用、无法静态展开"的路径 token。
+//
+// 安全缺口（真实发现）：`javac -d "%TEMP%\build"` 里 %TEMP% 会被 shell 展开成
+// `C:\Users\...\AppData\Local\Temp`（工作区外），但 ExtractPaths 看到的是字面
+// `%TEMP%\build`——无盘符、被当成"工作区内相对路径"，从而绕过 workspace 边界。
+// 同类写法：cmd 的 %VAR%，PowerShell 的 $env:VAR / ${VAR}，bash 的 $VAR / ${VAR}。
+//
+// 这些 token 的真实落点无法在权限判定时确定，必须保守处理（见 pipeline.go）。
+func EnvVarPaths(cmd string) []string {
+	var out []string
+	for _, sub := range splitSubcommands(cmd) {
+		for _, tok := range splitQuoted(sub) {
+			t := strings.Trim(tok, `"'`)
+			if t == "" {
+				continue
+			}
+			if hasEnvVarRef(t) && looksLikePathToken(t) {
+				out = append(out, t)
+			}
+		}
+	}
+	return out
+}
+
+// hasEnvVarRef 判断 token 里是否含环境变量引用。
+func hasEnvVarRef(t string) bool {
+	// cmd：%VAR%
+	if strings.Contains(t, "%") {
+		// 至少要有一对 %...%；单个 % 不算（如 printf 格式串）。
+		if i := strings.Index(t, "%"); i >= 0 {
+			if j := strings.Index(t[i+1:], "%"); j >= 0 {
+				return true
+			}
+		}
+	}
+	// PowerShell：$env:VAR
+	if strings.Contains(strings.ToLower(t), "$env:") {
+		return true
+	}
+	// bash/PowerShell：$VAR 或 ${VAR}
+	if strings.Contains(t, "$") {
+		return true
+	}
+	return false
+}
+
+// looksLikePathToken 判断含变量的 token 是否像路径（而非纯变量引用/字符串）。
+// 只有带路径分隔符或变量后接路径片段的才算，避免把 `$x`、`%PATH%` 单变量误判。
+func looksLikePathToken(t string) bool {
+	// 含路径分隔符（\ 或 /），或含 . 结尾像文件名。
+	if strings.ContainsAny(t, `/\`) {
+		return true
+	}
+	// `%TEMP%.txt` 这种，含变量且带扩展名。
+	if hasEnvVarRef(t) && looksLikeFileName(t) {
+		return true
+	}
+	return false
+}
+
+
 // ExtractPaths 从命令里提取可能的文件路径参数（用于边界检查）。
 //
 // 背景（真实漏洞）：路径边界原本只作用于 Read/Edit/Write 等文件工具，

@@ -533,6 +533,7 @@ func (r *REPL) syncBarStatic() {
 	r.bar.ContextMax = st.ContextSize
 	r.bar.Mode = r.Sess.Mode()
 	r.bar.Pojia = r.Sess.Pojia()
+	r.bar.Boundary = r.Sess.Boundary()
 	// 思考深度：优先用户用 /think 设置的真实值；未设置时从模型名派生一个合理默认。
 	if lv := r.Sess.Thinking(); lv != "" {
 		r.bar.Thinking = lv

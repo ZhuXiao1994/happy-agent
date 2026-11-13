@@ -6,39 +6,66 @@ import (
 	"testing"
 )
 
-// 越界写的 Ask 不能被吞掉。
+// 命令层权限规格：
+//   - workspace：目标路径在工作区外 → 拒绝（含 Bash 命令参数里的路径）
+//   - global：目标路径在工作区外且非系统保护 → 允许
+//   - 系统保护目录：任何模式、任何边界 → 拒绝（彻底拦截）
 //
-// 里程碑 113：旧代码只处理 Guard.Write 返回的 Deny，Ask 被跳过，
-// 于是 yolo/global 下 `New-Item C:\Program Files\evil.txt` 直接放行。
-// docs/05 §3.5：越界写属于路径守卫，即使 yolo 也要 Ask。
-func TestCommandOutOfWorkspaceWriteAsksEvenInYolo(t *testing.T) {
+// 关键安全点（里程碑 113 的教训）：绝不能因为"只判 Deny、忽略 Ask/放行"
+// 而让系统保护目录写入被静默放过。
+func TestCommandSystemProtectedAlwaysDenied(t *testing.T) {
 	base := t.TempDir()
 	root := filepath.Join(base, "root")
 	mkdirAllForTest(root)
 
 	targets := []string{
-		filepath.Join(base, "outside.txt"), // 普通外部路径
-		`C:\Program Files\evil.txt`,        // 系统保护目录
-		`C:\Windows\evil.txt`,              // 系统保护目录
+		`C:\Program Files\evil.txt`,
+		`C:\Windows\evil.txt`,
+		`C:\Program`, // 空格截断兜底
 	}
-
 	for _, mode := range []Mode{ModeDefault, ModeYolo, ModeGoal} {
 		for _, b := range []Boundary{BoundaryWorkspace, BoundaryGlobal} {
-			// 有交互：应弹确认；拒绝则应拒绝
 			for _, tgt := range targets {
 				g, _ := NewGuard(Policy{Root: root, Boundary: b})
-				ap := &askProbe{choice: ChoiceNo}
+				ap := &askProbe{choice: ChoiceYes} // 即使用户点允许，系统保护也必须拒
 				gate := NewGate(g, ap, mode)
-
 				cmd := `New-Item ` + tgt
-				err := gate.CheckCommand(t.Context(), cmd)
-				if err == nil {
-					t.Errorf("%s/%s %q 应被拒或被询问，实得放行", mode, b, cmd)
+				if err := gate.CheckCommand(t.Context(), cmd); err == nil {
+					t.Errorf("%s/%s %q 系统保护目录写入必须被拒绝（即便用户同意）", mode, b, cmd)
 				}
 			}
 		}
 	}
-	t.Log("✓ 越界写在所有非 plan 模式、两个边界下都不会静默放行")
+}
+
+// workspace 边界下，普通工作区外路径写入必须被拒。
+func TestCommandWorkspaceOutsideDenied(t *testing.T) {
+	base := t.TempDir()
+	root := filepath.Join(base, "root")
+	mkdirAllForTest(root)
+	outside := filepath.Join(base, "outside.txt")
+	for _, mode := range []Mode{ModeDefault, ModeYolo, ModeGoal} {
+		g, _ := NewGuard(Policy{Root: root, Boundary: BoundaryWorkspace})
+		gate := NewGate(g, &askProbe{choice: ChoiceYes}, mode)
+		if err := gate.CheckCommand(t.Context(), `New-Item `+outside); err == nil {
+			t.Errorf("%s/workspace 下越界写 %q 应被拒绝", mode, outside)
+		}
+	}
+}
+
+// global 边界下，普通工作区外路径写入应放行（非系统保护）。
+func TestCommandGlobalOutsideAllowed(t *testing.T) {
+	base := t.TempDir()
+	root := filepath.Join(base, "root")
+	mkdirAllForTest(root)
+	outside := filepath.Join(t.TempDir(), "outside.txt")
+	for _, mode := range []Mode{ModeDefault, ModeYolo, ModeGoal} {
+		g, _ := NewGuard(Policy{Root: root, Boundary: BoundaryGlobal})
+		gate := NewGate(g, nil, mode) // nil approver：若触发询问会失败
+		if err := gate.CheckCommand(t.Context(), `New-Item `+outside); err != nil {
+			t.Errorf("%s/global 下非系统保护越界写应放行，实得: %v", mode, err)
+		}
+	}
 }
 
 type askProbe struct{ choice Choice }

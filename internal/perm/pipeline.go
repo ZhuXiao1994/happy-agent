@@ -63,13 +63,19 @@ func (g *Gate) CheckWrite(ctx context.Context, tool, path, preview string) error
 	case Deny:
 		return fmt.Errorf("权限拒绝：%s 不可写入（越界或系统保护目录）", path)
 	case Allow:
-		// 工作区内：default/goal 需要询问；yolo 跳过
-		if g.Mode == ModeYolo {
+		// 工作区内（或已授权目录）：按边界语义直接放行，不再逐次询问。
+		// 权限语义（用户规格）：
+		//   - workspace：当前目录内的增删改查全部允许
+		//   - global：所有非系统保护目录全部允许
+		// 系统保护目录已在上面的 Deny 分支永久拦截（连 global 也不放行）。
+		return nil
+	case Ask:
+		// 走到这里是"工作区外写入"。按边界语义：
+		//   - global：所有目录都允许（系统保护目录已在 Write 里 Deny），直接放行
+		//   - workspace：越界写入拒绝（Write 正常情况下已返回 Deny，这里是兜底）
+		if g.Guard.PolicyBoundary() == BoundaryGlobal {
 			return nil
 		}
-		return g.ask(ctx, tool, path, "", preview, "medium")
-	case Ask:
-		// 工作区外写入：任何模式都必须询问（docs/05 §3.5）
 		return g.ask(ctx, tool, path, "工作区外写入", preview, "high")
 	}
 	return nil
@@ -116,6 +122,24 @@ func (g *Gate) CheckCommand(ctx context.Context, cmd string) error {
 	//
 	// docs/05 §3.5 说得很清楚：越界写属于路径守卫，**即使 yolo 也要 Ask**。
 	readOnly := IsReadOnlyCommand(cmd)
+
+	// 环境变量路径的保守处理（防 %TEMP% 等绕过 workspace 边界）。
+	//
+	// `javac -d "%TEMP%\build"`：%TEMP% 实际展开到工作区外的系统临时目录，
+	// 但 ExtractPaths 只看到字面 `%TEMP%\build`，会误判为工作区内。
+	// 含环境变量的路径**真实落点无法静态确定**，因此：
+	//   - workspace 边界：无法证明在工作区内 → 询问（Ask）
+	//   - global 边界：无法证明不是系统保护目录 → 询问（Ask，yolo 也不豁免）
+	// 这是安全兜底，宁可多问一次，也不让变量把写入偷渡到系统/临时目录。
+	if !readOnly {
+		for _, p := range EnvVarPaths(cmd) {
+			if err := g.ask(ctx, "Bash", p,
+				"命令含环境变量路径，真实落点无法静态确认，请在确认前核实", cmd, "medium"); err != nil {
+				return err
+			}
+		}
+	}
+
 	for _, p := range ExtractPaths(cmd) {
 		var d Decision
 		if readOnly {
@@ -137,7 +161,13 @@ func (g *Gate) CheckCommand(ctx context.Context, cmd string) error {
 				}
 				continue
 			}
-			// 写越界：Ask 语义就是"逐次授权"，yolo 不豁免
+			// 写越界（Ask）：按边界语义处理。
+			//   - global：所有非系统保护目录都允许 → 直接放行
+			//     （系统保护目录已在 Write 里 Deny，前面的 Deny 分支会拦住）
+			//   - workspace：越界写入需逐次授权（Write 通常已 Deny，这里是兜底）
+			if g.Guard.PolicyBoundary() == BoundaryGlobal {
+				continue
+			}
 			if err := g.ask(ctx, "Bash", p, "写入工作区外路径", cmd, "high"); err != nil {
 				return err
 			}
@@ -146,20 +176,25 @@ func (g *Gate) CheckCommand(ctx context.Context, cmd string) error {
 
 	switch dec.Decision {
 	case Ask:
-		if g.Mode == ModeYolo {
-			// yolo 跳过常规确认，但危险命令与越界已在上面拦截
-			return nil
-		}
-		// 只读命令无副作用，不必确认。
-		// 否则非交互场景（DenyApprover）下连 `Get-Location` 都会被拒，
-		// agent 连环境都探测不了。
-		if IsReadOnlyCommand(cmd) {
+		// 新规格：路径边界已在上面逐条把关（系统保护 Deny、workspace 越界拒、
+		// global 越界放行）。
+		//
+		// 这里再区分 Ask 的两种来源：
+		//   1) confirmPatterns 命中（git reset --hard / git push / npm publish 等
+		//      破坏性或不可逆操作）→ 保留询问，这是安全底线，不受"增删改查放行"影响。
+		//   2) 兜底"命令执行需确认"（普通写命令，如 echo>/Set-Content/go build）→
+		//      按用户规格（当前目录/所有目录内增删改查全允许）直接放行，不再逐次询问。
+		if dec.Reason == confirmReasonDefault {
 			return nil
 		}
 		return g.ask(ctx, "Bash", cmd, dec.Reason, cmd, "medium")
 	}
 	return nil
 }
+
+// confirmReasonDefault 是 AnalyzeCommand 在没有命中任何 confirmPatterns 时
+// 给出的兜底原因。只有这种情况才属于"普通写命令、按规格可放行"。
+const confirmReasonDefault = "命令执行需确认"
 
 func (g *Gate) ask(ctx context.Context, tool, target, reason, preview, risk string) error {
 	if g.Approver == nil {

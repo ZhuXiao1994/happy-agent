@@ -69,6 +69,9 @@ func NewGuard(p Policy) (*Guard, error) {
 // Root 返回解析后的工作区根。
 func (g *Guard) Root() string { return g.root }
 
+// PolicyBoundary 返回当前边界档位（workspace | global）。
+func (g *Guard) PolicyBoundary() Boundary { return g.policy.Boundary }
+
 // Write 判定一次写入操作是否允许。
 func (g *Guard) Write(path string) Decision {
 	abs, inRoot, err := g.resolve(path)
@@ -242,6 +245,9 @@ func isWithin(root, target string) bool {
 }
 
 // systemProtected 是永久禁写的系统目录（docs/05 §3.6）。
+//
+// 规格：任何模式、任何边界（含 global / yolo）下，写这些目录一律 Deny，
+// 彻底拦截，不给"逐次授权"的机会。覆盖 Windows / Linux / macOS 三平台核心系统路径。
 var systemProtected = func() []string {
 	var out []string
 	if os.PathSeparator == '\\' {
@@ -250,23 +256,63 @@ var systemProtected = func() []string {
 			drive = "C:"
 		}
 		for _, p := range []string{
-			`Windows`, `Program Files`, `Program Files (x86)`, `boot`, `Recovery`,
+			`Windows`, `Program Files`, `Program Files (x86)`, `ProgramData`,
+			`boot`, `Recovery`, `EFI`, `Windows.old`,
+			`$Recycle.Bin`, `System Volume Information`, `pagefile.sys`, `hiberfil.sys`,
 			`ProgramData\Microsoft`,
 		} {
 			out = append(out, drive+`\`+p)
 		}
 	} else {
-		out = []string{"/etc", "/usr", "/bin", "/sbin", "/boot", "/System", "/Library/LaunchDaemons"}
+		// Linux / macOS 共用清单（不存在的目录不影响：isWithin 只会匹配真实命中）。
+		out = []string{
+			"/etc", "/usr", "/bin", "/sbin", "/lib", "/lib64", "/boot",
+			"/sys", "/proc", "/dev", "/root", "/srv", "/var/lib",
+			"/System", "/Library", "/private", "/cores", "/Applications",
+		}
 	}
 	return out
 }()
 
 // isSystemProtected 判断路径是否落在系统保护目录内。
+//
+// 除正常的"在保护目录之下"外，额外兜底一种截断情形：当命令里的含空格路径
+// 没加引号、被分词器切断时（如 `New-Item C:\Program Files\evil.txt` 被切成
+// `C:\Program` + `Files\evil.txt`），前半段 `C:\Program` 不是任何保护目录的
+// 子路径，却可能是保护目录的前缀。这种情况一律按命中处理（宁可误拦），
+// 防止系统核心目录删除被空格绕过。
 func isSystemProtected(abs string) bool {
 	for _, sp := range systemProtected {
 		if isWithin(sp, abs) {
 			return true
 		}
+		// 截断兜底：abs 是某个保护目录的前缀片段（如 C:\Program ⊂ C:\Program Files）。
+		if isPrefixSegment(sp, abs) {
+			return true
+		}
 	}
 	return false
+}
+
+// isPrefixSegment 判断 candidate 是否是保护目录 protected 在分隔符边界上的
+// 路径前缀片段。例如 protected=`C:\Program Files`、candidate=`C:\Program`
+// → 命中（`C:\Program` 后面紧跟分隔符/空格，是 `C:\Program Files` 的前缀）。
+//
+// 要求前缀至少到第二段（含盘符/分隔符），避免 `C:` 或 `/u` 这种过短片段误判。
+func isPrefixSegment(protected, candidate string) bool {
+	p := strings.ToLower(strings.TrimRight(protected, string(filepath.Separator)))
+	c := strings.ToLower(strings.TrimRight(candidate, string(filepath.Separator)))
+	if c == "" || len(c) >= len(p) {
+		return false
+	}
+	if !strings.HasPrefix(p, c) {
+		return false
+	}
+	// candidate 必须在分隔符边界处截断：protected 在 c 之后紧跟分隔符，或（Windows）
+	// 紧跟空格——因为含空格的保护目录名（Program Files）被分词器从空格处切断。
+	next := p[len(c)]
+	if next == filepath.Separator {
+		return true
+	}
+	return filepath.Separator == '\\' && next == ' '
 }

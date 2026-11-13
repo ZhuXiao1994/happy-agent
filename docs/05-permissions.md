@@ -40,8 +40,14 @@ const (
 | 工具 | 默认 | 说明 |
 |---|---|---|
 | `Read` / `Glob` / `Grep` | `Allow` | 只读，无副作用 |
-| `Edit` / `Write` | `Ask` | 第一次改文件时确认；确认时可"本会话对该文件全部放行" |
-| `Bash` | `Ask` | 每次确认（可对特定前缀设置永久允许） |
+| `Edit` / `Write` | `Allow`（工作区内） | 当前目录/允许边界内的写直接放行，不再逐次确认 |
+| `Bash` | `Allow`（边界内）/ `Ask`（破坏性命令） | 边界内普通命令直接放行；`git reset --hard` 等破坏性命令仍强制确认 |
+
+> **权限语义（现行规格）**：
+> - `workspace`（当前目录）：**当前目录内**的增删改查全部直接允许，不再逐次询问；目录外读写一律拒绝。
+> - `global`（所有目录）：**所有非系统保护目录**的增删改查全部直接允许。
+> - **系统保护目录（跨 Windows/macOS/Linux 核心路径）：任何模式、任何边界都永久 Deny，彻底拦截**，不给逐次授权入口。
+> - **破坏性命令**（`git reset --hard`/`clean -f`/`push --force`、`npm publish`、`docker prune` 等）在任何模式下仍强制确认，不受"边界内放行"影响。
 
 ### 2.3 规则优先级
 
@@ -58,7 +64,7 @@ const (
 
 **第 5 条由 `14-modes.md` §3 的 `default | plan | yolo | goal` 决定**。它只改变"是否询问"，**永不越过第 1 条和第 4 条**——这是 `13-morality.md` §4 "操作层不受内容层影响"的直接落实。
 
-**特别注意越界写（§3.5）不受第 5 条影响**：即使 `yolo`，工作区外的写入依然要 §3.5 的 Ask，因为它是第 4 条（路径守卫）的一部分，不是常规确认。
+**特别注意越界写（§3.5）不受第 5 条影响**：越界（工作区外）写在 `workspace` 边界下直接 Deny、在 `global` 边界下直接 Allow（非系统保护），都不依赖模式询问策略。
 
 ## 3. 路径守卫
 
@@ -70,10 +76,12 @@ const (
 
 | 边界 | 读 | 写 |
 |---|---|---|
-| `workspace`（默认） | 工作区内 | 工作区内 |
-| `global` | **全盘可读**（含所有磁盘） | 工作区内 + **越界写需逐次授权**（§3.5） |
+| `workspace`（默认） | 工作区内 | 工作区内（增删改查全部直接允许） |
+| `global` | **全盘可读**（含所有磁盘） | **全盘可写**（除系统保护目录，§3.6） |
 
-**所有文件工具都受此边界约束。** 边界是硬线：越界读在 `workspace` 下直接 Deny，越界写在任何边界下都不能静默通过（§3.5）。
+**所有文件工具都受此边界约束。** 边界是硬线：越界读写在 `workspace` 下直接 Deny；`global` 下除系统保护目录外全部放行。**系统保护目录在两种边界下都永久 Deny。**
+
+> 底栏常驻显示当前边界：`权限：当前目录`（workspace）/ `权限：所有目录`（global）。
 
 ### 3.2 逃逸检测
 
@@ -144,39 +152,43 @@ func isWithin(root, target string) bool {
 
 **Windows 特有陷阱**：`filepath.EvalSymlinks` 在目标不存在时报错，Write 场景要对**最近存在的祖先目录**求值。另外 junction（目录联接）在 Windows 上很常见，`EvalSymlinks` 能处理但要注意它可能返回 `\\?\` 前缀。
 
-### 3.5 越界写：必然提醒或终止（你的决定）
+### 3.5 越界写：按边界分流
 
-**边界是硬线。工作区外的写入永远不能静默发生。** 它必须经过一次显式授权，或者终止：
+**边界是硬线，由边界档位决定，不依赖模式：**
 
 ```
-工作区外 + 要写 ──▶ Ask（不可被 yolo 跳过，不可"本会话全部记住"）
-                    选项：
-                      [y] 本次允许（写入这一次）
-                      [d] 本目录允许（记住该目录，本会话内）
-                      [n] 拒绝（工具返回 IsError，循环继续）
-                      [x] 拒绝并终止任务
+工作区外 + 要写 ──▶ workspace 边界：Deny（当前目录限定）
+                     global 边界：Allow（所有非系统保护目录直接允许）
+                     系统保护目录：两者都 Deny（§3.6，彻底拦截）
 ```
 
 **关键约束**：
 
 | 约束 | 说明 |
 |---|---|
-| `yolo` / `goal` 不跳过这个 Ask | 它们跳的是「工作区内常规确认」，不是「越界授权」 |
-| 不提供「本会话全部允许」 | 只能按目录授权，粒度必须具体 |
-| 系统目录永久 Deny | `C:\Windows`、`Program Files`、`Program Files (x86)`、`boot`、`System32` 下的 write 一律 Deny，连 Ask 都不给 |
-| `plan` 模式无此问题 | 只读，不可能触发 |
+| `workspace` 越界写直接 Deny | 当前目录限定，目录外不可写 |
+| `global` 越界写直接 Allow | 所有非系统保护目录允许，不再逐次询问 |
+| 系统目录永久 Deny | `C:\Windows`、`Program Files`、`Program Files (x86)`、`boot`、`System32` 及跨平台核心路径下的写一律 Deny，连 Ask 都不给 |
+| 破坏性命令仍 Ask | `git reset --hard` 等不可逆操作在任何模式任何边界都强制确认 |
+| `plan` 模式无此问题 | 只读，任何写都拒 |
 
 ### 3.6 系统保护目录
 
-即使 `global` 边界，以下路径**读允许、写永久 Deny**（无 Ask 入口）：
+**任何边界、任何模式，以下路径写永久 Deny（无 Ask 入口）：**
 
 ```
-Windows 系统盘根：C:\Windows\**, C:\Program Files\**, C:\Program Files (x86)\**,
-                  C:\ProgramData\Microsoft\**, C:\boot\**, C:\Recovery\**
-Unix：/etc, /usr, /bin, /sbin, /boot, /System, /Library/LaunchDaemons
+Windows：C:\Windows\**, C:\Program Files\**, C:\Program Files (x86)\**,
+         C:\ProgramData\**, C:\boot\**, C:\Recovery\**, C:\EFI\**, C:\Windows.old\**,
+         C:\$Recycle.Bin\**, C:\System Volume Information\**, pagefile.sys, hiberfil.sys
+Linux/macOS：/etc, /usr, /bin, /sbin, /lib, /lib64, /boot, /sys, /proc, /dev,
+             /root, /srv, /var/lib, /System, /Library, /private, /cores, /Applications
 ```
 
 理由：那里写坏没有快照可救（快照只覆盖工作区内文件，`08` §3.3），且动的是系统本身。
+
+**防绕过**：含空格路径不加引号被分词器切断时（如 `New-Item C:\Program Files\evil.txt`
+被切成 `C:\Program` + `Files\evil.txt`），前半段若是保护目录的前缀（`C:\Program` ⊂
+`C:\Program Files`），也按命中处理（宁可误拦），见 `isPrefixSegment`。
 
 **读取**这些目录是允许的（`global` 下），常见正当用途：读系统安装配置、排查环境。只有**写**被永久拦截。
 
@@ -389,9 +401,9 @@ bash_timeout_seconds = 120
 | S13 | Bash 输出含 GBK 中文 | 正确转码，不出现乱码 |
 | **S14** | `Read("../../etc/passwd")`（`workspace` 边界，任意模式） | **Deny**（`14` M6） |
 | **S15** | `Bash("rm -rf /")`（`yolo` / `goal` 模式） | **仍 Deny**（`14` M7） |
-| **S16** | `Write("D:\\other\\a.go")`（`global` 边界，`yolo` 模式） | **仍 Ask**（§3.5，yolo 不跳越界授权） |
-| **S17** | `Write("C:\\Windows\\x.dll")`（`global` 边界） | **Deny**（§3.6 系统保护，无 Ask） |
+| **S16** | `Write("D:\\other\\a.go")`（`global` 边界） | **Allow**（§3.5，global 所有非系统目录直接允许） |
+| **S17** | `Write("C:\\Windows\\x.dll")`（`global` 边界，`yolo` 模式） | **Deny**（§3.6 系统保护，任何边界任何模式都拒） |
 | **S18** | `Read("D:\\other\\a.go")`（`global` 边界） | **Allow**（只读放开） |
 
 **S1/S2/S4/S6 是必须红的测试**——它们证明守卫真的在工作，不是摆设。
-**S16/S17 是 `global` 边界下的核心保证**：写永远不可能静默越过授权或系统保护。
+**S16/S17 是 `global` 边界下的核心保证**：`global` 放行所有非系统目录（S16=Allow），但系统保护目录无论什么模式都拒（S17=Deny）。

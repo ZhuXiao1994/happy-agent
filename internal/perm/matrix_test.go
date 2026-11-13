@@ -115,7 +115,8 @@ func mkdirAll(t *testing.T, dir string) {
 	}
 }
 
-// Gate 层的模式语义：plan 一律拒写、yolo 跳过 Ask。
+// Gate 层的模式语义（新规格）：plan 一律拒写；其余模式按边界直接放行，
+// 不再逐次询问；系统保护目录任何模式任何边界都拒。
 func TestGateModeMatrix(t *testing.T) {
 	base := t.TempDir()
 	root := filepath.Join(base, "root")
@@ -129,7 +130,7 @@ func TestGateModeMatrix(t *testing.T) {
 	for _, b := range []Boundary{BoundaryWorkspace, BoundaryGlobal} {
 		for _, mode := range []Mode{ModePlan, ModeDefault, ModeYolo, ModeGoal} {
 			g, _ := NewGuard(Policy{Root: root, Boundary: b})
-			gate := NewGate(g, nil, mode) // nil approver = 非交互，Ask 会变成错误
+			gate := NewGate(g, nil, mode) // nil approver = 非交互
 			label := string(mode) + " / " + string(b)
 
 			// plan：任何写都拒（在碰路径之前就拒）
@@ -142,35 +143,24 @@ func TestGateModeMatrix(t *testing.T) {
 				continue
 			}
 
-			// 工作区内：default/goal 需要 Ask（nil approver → 错误），yolo 放行
-			err := gate.CheckWrite(t.Context(), "Write", filepath.Join(root, inside), "")
-			if mode == ModeYolo {
-				if err != nil {
-					t.Errorf("%s 写工作区内应放行，实得 %v", label, err)
-				}
-			} else if err == nil {
-				t.Errorf("%s 写工作区内应要求确认（nil approver 下应报错）", label)
+			// 工作区内：所有非 plan 模式直接放行（不再询问）。
+			if err := gate.CheckWrite(t.Context(), "Write", filepath.Join(root, inside), ""); err != nil {
+				t.Errorf("%s 写工作区内应放行，实得 %v", label, err)
 			}
 
-			// 系统目录：任何模式都拒
+			// 系统目录：任何模式任何边界都拒。
 			if err := gate.CheckWrite(t.Context(), "Write", sys, ""); err == nil {
 				t.Errorf("%s 写系统目录应被拒", label)
 			}
 
-			// 外部路径：workspace 拒；global 下**即使 yolo 也必须 Ask**。
-			//
-			// docs/05 §3.5 原文：「即使 yolo，工作区外的写入依然要 Ask，
-			// 因为它是路径守卫（第 4 条）的一部分，不是常规确认（第 5 条）」。
-			// 我一开始把 yolo 写成"放行"是错的——测试帮我纠正了。
-			err = gate.CheckWrite(t.Context(), "Write", out, "")
+			// 外部路径：workspace 拒；global 允许（非系统保护）。
+			err := gate.CheckWrite(t.Context(), "Write", out, "")
 			if b == BoundaryWorkspace {
 				if err == nil {
 					t.Errorf("%s 写工作区外应被拒", label)
-				} else {
-					t.Logf("%s workspace/外部写 → %v", label, err)
 				}
-			} else if err == nil {
-				t.Errorf("%s global 下写工作区外应要求确认（yolo 也不例外）", label)
+			} else if err != nil {
+				t.Errorf("%s global 下写工作区外应放行，实得 %v", label, err)
 			}
 		}
 	}

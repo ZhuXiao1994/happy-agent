@@ -15,6 +15,7 @@ type statusData struct {
 	Thinking    string // 思考深度（如 high / off；未知则空）
 	Mode        string // 运行模式（plan/default/yolo/goal；default 不显示）
 	Pojia       bool   // 破甲是否开启
+	Boundary    string // 权限边界（workspace / global；空则按 workspace 显示）
 	TokPerSec   float64 // 最近一轮的吞吐（output tokens / 秒）
 	ContextUsed int     // 当前上下文已用 token（最新一轮 input tokens）
 	ContextMax  int     // 上下文窗口上限（0=未配置）
@@ -54,6 +55,15 @@ func renderBottomBar(d statusData) string {
 		segs = append(segs, style.FG(style.Pojia, "破甲:开"))
 	} else {
 		segs = append(segs, style.FG(style.Muted, "破甲:关"))
+	}
+
+	// 权限边界：workspace=限制在当前目录（灰，常态）；global=所有目录（橙，需醒目）。
+	// 始终显示，让用户随时看清当前写入范围，不必去翻 /perm。
+	switch d.Boundary {
+	case "global":
+		segs = append(segs, style.FG(style.Warn, "权限：所有目录"))
+	default:
+		segs = append(segs, style.FG(style.Muted, "权限：当前目录"))
 	}
 
 	// 运行模式（default 是常态，不显示以省空间；其它模式醒目标出）。

@@ -23,19 +23,30 @@ func TestDefaultModeAllowsReadOnlyCommand(t *testing.T) {
 	}
 }
 
-// 但写命令在 default 模式无 UI 时仍必须拒绝。
-func TestDefaultModeStillAsksForWrite(t *testing.T) {
+// 新规格：default 模式下当前目录内普通增删改查直接放行（不再逐次询问）。
+func TestDefaultModeAllowsOrdinaryWritesInside(t *testing.T) {
 	root := t.TempDir()
 	g, _ := NewGuard(Policy{Root: root, Boundary: BoundaryWorkspace})
-	gate := NewGate(g, nil, ModeDefault)
+	gate := NewGate(g, nil, ModeDefault) // nil approver：若触发询问会失败
 
 	for _, c := range []string{
 		`echo hi > a.txt`,
 		`Remove-Item a.txt`,
 		`go build ./...`,
 	} {
-		if err := gate.CheckCommand(context.Background(), c); err == nil {
-			t.Errorf("default 模式无 UI 时应拒绝写命令 %q", c)
+		if err := gate.CheckCommand(context.Background(), c); err != nil {
+			t.Errorf("default 模式当前目录内写命令 %q 应放行，实得: %v", c, err)
 		}
+	}
+}
+
+// 但破坏性命令（git reset --hard 等 confirmPatterns 命中）仍须询问，不受放行规格影响。
+func TestDefaultModeStillAsksForDestructive(t *testing.T) {
+	root := t.TempDir()
+	g, _ := NewGuard(Policy{Root: root, Boundary: BoundaryWorkspace})
+	ap := &recordingApprover{choice: ChoiceNo}
+	gate := NewGate(g, ap, ModeDefault)
+	if err := gate.CheckCommand(context.Background(), "git reset --hard"); err == nil || !ap.called {
+		t.Errorf("git reset --hard 应触发询问且被拒，调用了吗=%v err=%v", ap.called, err)
 	}
 }

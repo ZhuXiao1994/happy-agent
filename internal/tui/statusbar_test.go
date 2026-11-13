@@ -156,3 +156,20 @@ func TestStatusBarBusy(t *testing.T) {
 		t.Errorf("非 Busy 不应显示请求中，实际 %q", idle)
 	}
 }
+
+// 底栏应显示当前权限边界：当前目录 与 所有目录 都能看到，且区分明显。
+func TestStatusBarShowsPermBoundary(t *testing.T) {
+	ws := renderBottomBar(statusData{Boundary: "workspace", CacheHitPct: -1})
+	if !strings.Contains(ws, "权限：当前目录") {
+		t.Errorf("workspace 边界应在底栏显示「权限：当前目录」，实际 %q", ws)
+	}
+	gl := renderBottomBar(statusData{Boundary: "global", CacheHitPct: -1})
+	if !strings.Contains(gl, "权限：所有目录") {
+		t.Errorf("global 边界应在底栏显示「权限：所有目录」，实际 %q", gl)
+	}
+	// 空边界按当前目录处理（默认态也要能看到）。
+	empty := renderBottomBar(statusData{CacheHitPct: -1})
+	if !strings.Contains(empty, "权限：当前目录") {
+		t.Errorf("边界为空时应默认显示「权限：当前目录」，实际 %q", empty)
+	}
+}
