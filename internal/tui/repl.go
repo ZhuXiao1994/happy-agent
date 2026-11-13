@@ -73,18 +73,28 @@ type Session interface {
 	UpdateProvider(name string, e ProviderEntry) error
 	// FetchModels 从指定网关拉取模型列表（配置 provider 时选模型用）。
 	FetchModels(baseURL, apiKey string) ([]string, error)
+	// FetchModelCaps 拉取模型列表及每个模型的上下文容量（设置时自动填 context_window）。
+	FetchModelCaps(baseURL, apiKey string) ([]ModelCaps, error)
+}
+
+// ModelCaps 是单个模型的容量（tui 层类型，由 liveSession 从 openai 层转来）。
+type ModelCaps struct {
+	ID           string
+	ContextLimit int
+	OutputLimit  int
 }
 
 // ProviderEntry 是一个 provider 的概要，用于 /provider 展示与增删。
 type ProviderEntry struct {
-	Name     string
-	Model    string
-	BaseURL  string
-	KeyEnv   string
-	APIKey   string // 仅新增时从交互输入携带；列表展示时为空
-	HasKey   bool   // 是否已配置 key（明文或环境变量可解析到）
-	Current  bool   // 是否为当前使用的 provider
-	Disabled bool   // 是否已禁用
+	Name        string
+	Model       string
+	BaseURL     string
+	KeyEnv      string
+	APIKey      string // 仅新增时从交互输入携带；列表展示时为空
+	HasKey      bool   // 是否已配置 key（明文或环境变量可解析到）
+	Current     bool   // 是否为当前使用的 provider
+	Disabled    bool   // 是否已禁用
+	ContextSize int    // 上下文窗口（>0 时写入 config；由 /models 探针自动获取）
 }
 
 // ModelStatusInfo 是 /model 命令的展示数据。
@@ -1754,6 +1764,17 @@ func (r *REPL) providerEditFlow(p ProviderEntry) {
 		e.Model = v // 只有真改了才记，避免"未修改"误判
 	}
 
+	// 设置完成后，探测所选模型的上下文窗口并自动写入 config（context_window）。
+	// 这样底栏 ctx 占比用的是真实上限，而不是硬编码 64000。
+	// 探不到（网关不提供 / 网络问题）就留空，保持原配置，绝不报错中断。
+	finalModel := p.Model
+	if e.Model != "" {
+		finalModel = e.Model
+	}
+	if cs := r.probeContextSize(modelBase, modelKey, modelKeyEnv, finalModel); cs > 0 {
+		e.ContextSize = cs
+	}
+
 	if e.BaseURL == "" && e.Model == "" && e.APIKey == "" && e.KeyEnv == "" {
 		fmt.Fprintln(r.out, style.FG(style.Muted, "未做任何修改。"))
 		return
@@ -1764,6 +1785,27 @@ func (r *REPL) providerEditFlow(p ProviderEntry) {
 	}
 	fmt.Fprintf(r.out, "%s\n", style.FG(style.Accent,
 		fmt.Sprintf("已更新 provider %q", p.Name)))
+}
+
+// probeContextSize 探测指定模型的上下文窗口大小（>0 表示拿到）。
+// 网关不提供 / 网络失败 / 模型不在列表里都返回 0，调用方据此保持原配置。
+func (r *REPL) probeContextSize(baseURL, apiKey, keyEnv, model string) int {
+	if baseURL == "" || model == "" {
+		return 0
+	}
+	if apiKey == "" && keyEnv != "" {
+		apiKey = os.Getenv(keyEnv)
+	}
+	caps, err := r.Sess.FetchModelCaps(baseURL, apiKey)
+	if err != nil {
+		return 0
+	}
+	for _, c := range caps {
+		if c.ID == model && c.ContextLimit > 0 {
+			return c.ContextLimit
+		}
+	}
+	return 0
 }
 
 // askFieldDefault 提示输入，空值返回空串（表示保持原值）。

@@ -925,12 +925,13 @@ func run(args []string) int {
 			return fmt.Errorf("名字不能为空")
 		}
 		pc := config.ProviderConfig{
-			Name:      e.Name,
-			Kind:      "openai",
-			BaseURL:   e.BaseURL,
-			Model:     e.Model,
-			APIKey:    e.APIKey, // 从交互拿到；若用 env 则 APIKey 为空、APIKeyEnv 非空
-			APIKeyEnv: e.KeyEnv,
+			Name:        e.Name,
+			Kind:        "openai",
+			BaseURL:     e.BaseURL,
+			Model:       e.Model,
+			APIKey:      e.APIKey, // 从交互拿到；若用 env 则 APIKey 为空、APIKeyEnv 非空
+			APIKeyEnv:   e.KeyEnv,
+			ContextSize: e.ContextSize, // /models 探针自动获取；0 表示未探测到
 		}
 		if err := config.UpsertProvider(cfgPath, pc, false); err != nil {
 			return err
@@ -955,6 +956,17 @@ func run(args []string) int {
 	}
 	live.fetchModels = func(baseURL, apiKey string) ([]string, error) {
 		return openai.ListModels(context.Background(), baseURL, apiKey)
+	}
+	live.fetchModelCaps = func(baseURL, apiKey string) ([]tui.ModelCaps, error) {
+		raw, err := openai.FetchModelCaps(context.Background(), baseURL, apiKey)
+		if err != nil {
+			return nil, err
+		}
+		out := make([]tui.ModelCaps, 0, len(raw))
+		for _, m := range raw {
+			out = append(out, tui.ModelCaps{ID: m.ID, ContextLimit: m.ContextLimit, OutputLimit: m.OutputLimit})
+		}
+		return out, nil
 	}
 	live.providerDisable = func(name string, disabled bool) error {
 		pc, ok := cfg.Providers[name]
@@ -990,6 +1002,9 @@ func run(args []string) int {
 		if e.KeyEnv != "" {
 			pc.APIKeyEnv = e.KeyEnv
 			pc.APIKey = "" // 改成 env 时清掉明文
+		}
+		if e.ContextSize > 0 {
+			pc.ContextSize = e.ContextSize // /models 探针探测到的上下文窗口
 		}
 		if err := config.UpsertProvider(cfgPath, pc, false); err != nil {
 			return err

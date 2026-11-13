@@ -77,6 +77,7 @@ type liveSession struct {
 	providerUpdate  func(name string, e tui.ProviderEntry) error
 	providerDefault func(name string) error
 	fetchModels     func(baseURL, apiKey string) ([]string, error)
+	fetchModelCaps  func(baseURL, apiKey string) ([]tui.ModelCaps, error)
 }
 
 // Run 执行一轮。goal 模式走判据循环（docs/14 §4.2）。
@@ -649,6 +650,17 @@ func (l *liveSession) FetchModels(baseURL, apiKey string) ([]string, error) {
 	l.mu.Unlock()
 	if fn == nil {
 		return nil, fmt.Errorf("此会话不支持拉取模型列表")
+	}
+	return fn(baseURL, apiKey)
+}
+
+// FetchModelCaps 拉取模型列表及上下文容量（设置 provider 时自动填 context_window）。
+func (l *liveSession) FetchModelCaps(baseURL, apiKey string) ([]tui.ModelCaps, error) {
+	l.mu.Lock()
+	fn := l.fetchModelCaps
+	l.mu.Unlock()
+	if fn == nil {
+		return nil, fmt.Errorf("此会话不支持拉取模型容量")
 	}
 	return fn(baseURL, apiKey)
 }

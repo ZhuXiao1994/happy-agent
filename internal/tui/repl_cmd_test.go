@@ -42,12 +42,14 @@ type fakeSession struct {
 	// 模型列表拉取（配置 provider 时选模型用）。
 	fetchModelsResult []string
 	fetchModelsErr    error
+	modelCaps         map[string]int // 模型 ID → context_limit（FetchModelCaps 用）
 	lastFetchURL      string
 	lastFetchKey      string
 	// /provider 二级菜单（禁用/编辑）。
 	disableErr error
 	updateErr  error
 	defaultErr error
+	lastUpdateEntry ProviderEntry
 }
 
 func (f *fakeSession) Run(ctx context.Context, text string) core.TurnResult {
@@ -137,6 +139,16 @@ func (f *fakeSession) FetchModels(baseURL, apiKey string) ([]string, error) {
 	}
 	return f.fetchModelsResult, nil
 }
+func (f *fakeSession) FetchModelCaps(baseURL, apiKey string) ([]ModelCaps, error) {
+	if f.fetchModelsErr != nil {
+		return nil, f.fetchModelsErr
+	}
+	out := make([]ModelCaps, 0, len(f.fetchModelsResult))
+	for _, id := range f.fetchModelsResult {
+		out = append(out, ModelCaps{ID: id, ContextLimit: f.modelCaps[id]})
+	}
+	return out, nil
+}
 func (f *fakeSession) SetProviderDisabled(name string, disabled bool) error {
 	f.commands = append(f.commands, fmt.Sprintf("SetDisabled:%s=%v", name, disabled))
 	if f.disableErr != nil {
@@ -146,6 +158,7 @@ func (f *fakeSession) SetProviderDisabled(name string, disabled bool) error {
 }
 func (f *fakeSession) UpdateProvider(name string, e ProviderEntry) error {
 	f.commands = append(f.commands, "UpdateProvider:"+name)
+	f.lastUpdateEntry = e
 	if f.updateErr != nil {
 		return f.updateErr
 	}
@@ -738,6 +751,35 @@ func TestREPLProviderActionEnable(t *testing.T) {
 	}
 	if !strings.Contains(stripANSI(out.String()), "已启用") {
 		t.Errorf("应提示已启用，实际:\n%s", stripANSI(out.String()))
+	}
+}
+
+// 编辑 provider 改 model 后，应探测该模型的上下文窗口并写入 ContextSize。
+func TestREPLProviderEditProbesContextSize(t *testing.T) {
+	fs := &fakeSession{mode: "default", boundary: "workspace",
+		providerList: []ProviderEntry{{Name: "a", Current: true, Model: "old-m", BaseURL: "https://a"}},
+		fetchModelsResult: []string{"old-m", "new-m"},
+		modelCaps:         map[string]int{"new-m": 1048000}}
+	// 选第 1 项 a → 菜单 3 编辑 → base_url 保持 → key 保持 → model 选 3(new-m)
+	r, _ := newTestREPL(fs, "/provider\n1\n3\n\n\n3\n/quit\n")
+	r.Loop(context.Background())
+
+	if fs.lastUpdateEntry.ContextSize != 1048000 {
+		t.Errorf("编辑后应探测到 context=1048000 写入，实得 %d", fs.lastUpdateEntry.ContextSize)
+	}
+}
+
+// 探针拿不到（网关无 caps）时 ContextSize 为 0，不影响保存。
+func TestREPLProviderEditNoCapsKeepsZero(t *testing.T) {
+	fs := &fakeSession{mode: "default", boundary: "workspace",
+		providerList: []ProviderEntry{{Name: "a", Current: true, Model: "old-m", BaseURL: "https://a"}},
+		fetchModelsResult: []string{"old-m", "new-m"},
+		modelCaps:         map[string]int{}} // new-m 无 caps
+	r, _ := newTestREPL(fs, "/provider\n1\n3\n\n\n3\n/quit\n")
+	r.Loop(context.Background())
+
+	if fs.lastUpdateEntry.ContextSize != 0 {
+		t.Errorf("无 caps 时应保持 0，实得 %d", fs.lastUpdateEntry.ContextSize)
 	}
 }
 
