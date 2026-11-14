@@ -302,12 +302,17 @@ func sanitize(msgs []Message) []Message {
 
 对照 DSH 的完整差异见 [`docs/compaction-vs-dsh.md`](compaction-vs-dsh.md)。
 
-> **待实测备注（2026-11-14）**：以上六项的正确性目前由单元测试覆盖
-> （`internal/core/compaction_overhaul_test.go`：token 切分 / 配对平衡 / token 保留 /
-> 更小检查 / 恢复重试 / 动态路由）。但**端到端自动压缩链路尚未实机验证**——
-> 因为当前模型窗口是 1M，正常任务很难让上下文撑到 80% 阈值，无法自然触达。
+> **待实测备注（2026-11-14）→ 已于 A3 闭环**：六项正确性原有单元测试
+> （`internal/core/compaction_overhaul_test.go`）。A3 阶段补了**端到端 80% 触发实测**：
+> `internal/core/autocompact_e2e_test.go`
+> - `TestAutoCompact_FiresAt80Percent`：50% 预算不压、**79% 不压 / 81% 压**（精确边界，
+>   直接测 `NeedsCompact`）、90% 必压到阈值以下；并用变异验证（把阈值 0.80 改成 0.70，
+>   79% 用例立即变红）证明边界判定真实生效；
+> - `TestAutoCompact_TurnStillWorksAfterCompact`：压缩后 `Run()` 仍能完成一轮、
+>   序列合法（tool 消息均有配对）。
 >
-> 后续要实机验证时，用以下任一方式降低门槛即可复现（不改代码）：
+> 仍需"真模型 1M 窗口自然撑到 80%"的实机观察（受窗口限制难以自然触达），
+> 但触发/收缩/序列/续跑四件事已由上述测试端到端锁定。降门槛复现方法保留如下：
 > 1. **临时调小 `context_window`**：`ContextBudget` 默认取 `context_window × 70%`
 >    （`main.go`），把该 provider 的 `context_window` 改成小值（如 `20000`，
 >    则预算 14000、80% 阈值 11200）后正常聊几句就会触发自动压缩；也可在配置里

@@ -368,6 +368,7 @@ func (l *liveSession) Mode() string {
 }
 
 // SetThinking 设置思考深度并写入底层会话（不重建，下一轮生效）。
+// 同时持久化到 <HAPPY_HOME>/think（docs/功能点：/think 需跨重启记忆）。
 func (l *liveSession) SetThinking(level string) {
 	l.mu.Lock()
 	l.thinking = level
@@ -375,6 +376,9 @@ func (l *liveSession) SetThinking(level string) {
 	l.mu.Unlock()
 	if s != nil {
 		s.SetReasoningEffort(level)
+	}
+	if home := happyHome(); home != "" {
+		_ = os.WriteFile(filepath.Join(home, "think"), []byte(level+"\n"), 0o644)
 	}
 }
 

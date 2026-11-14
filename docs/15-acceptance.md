@@ -118,7 +118,7 @@
 | 项 | 说明 |
 |---|---|
 | Tab 键切换模式 | REPL 按行读取，拿不到按键事件。用 `/mode` 替代 |
-| 日志系统 | 未实现（`docs/08` 承诺的滚动日志）。现有 `--verbose` + 崩溃日志 + 会话记录可覆盖主要排查场景 |
+| 日志系统 | **已实现（A1）**：`internal/logx` 结构化 JSON 日志写入 `<HAPPY_HOME>/logs/happy.log`，默认 INFO、`HAPPY_LOG=debug` 打开 DEBUG，10MB×5 滚动（Windows rename 重试）。`--verbose` 与 `--doctor` 均可见日志路径；单次任务与 REPL 两条 sink 都接入（避免"只接一条路径"老问题）|
 
 ### 6.4 并发正确性：map 已覆盖，struct 字段未覆盖
 
@@ -133,7 +133,7 @@
 | 带锁结构体的人工核对 | 7 个逐个核对 |
 | **map 并发竞态** | **有可用的检测手段**：Go 运行时会 `fatal error: concurrent map read and map write`。用它做压力测试（100 goroutine × 60000 次调用）并通过变异验证了检测有效性 |
 | 跨 goroutine 的 map 全部审计 | `Guard.ref/con`、`Client.pending` 有锁；`Hook.saved` 无锁但工具执行完全串行（`loop.go` 中 `go func` 数为 0） |
-| **struct 字段竞态** | 无运行时检测；可用"成对写 + 一致性检查"的探针手法（实测不加锁时能检出 8395 次撕裂）。**当前代码库里没有此类竞态**：Core 的事件回调与工具执行完全串行（`TestEventsAreSerialSingleGoroutine` 断言最大并发回调数 = 1）|
+| **struct 字段竞态** | **新增自动化探针（A5）**：`cmd/happy/raceprobe_test.go`。用"成对写 + 一致性检查"检测撕裂读，并**先自证探针有效**（无锁实现检出 5 万+ 次撕裂，加锁实现 0 次；变异验证：去掉锁后 1279 次撕裂即被测出）。据此对 `liveSession` 并发读写做压力检查。Core 的事件回调与工具执行仍完全串行（`TestEventsAreSerialSingleGoroutine` 断言最大并发回调数 = 1）|
 
 有 C 编译器条件时应补跑：`CGO_ENABLED=1 go test -race ./...`。
 

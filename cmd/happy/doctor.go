@@ -132,13 +132,24 @@ func runDoctor(cfg *config.Config, root string) int {
 		line("ok", "data dir", home)
 	}
 
+	// 日志（docs/08 §5）：确认 <HAPPY_HOME>/logs 可写，并显示级别与路径。
+	logDir := filepath.Join(home, "logs")
+	if err := os.MkdirAll(logDir, 0o755); err != nil {
+		line("warn", "log", logDir+" 不可写: "+err.Error()+"（日志将降级为丢弃）")
+	} else {
+		lv := os.Getenv("HAPPY_LOG")
+		if lv == "" {
+			lv = "info"
+		}
+		line("ok", "log", filepath.Join(logDir, "happy.log")+" · 级别 "+lv+" · 10MB×5 滚动")
+	}
+
 	// 工作区
 	if _, err := os.Stat(root); err != nil {
 		line("fail", "workspace", root+" 不存在")
 	} else {
 		line("ok", "workspace", root)
 	}
-
 	// 终端
 	// 颜色关闭有多种原因：NO_COLOR / TERM=dumb（用户主动选择，正常状态），
 	// 或 Windows 传统控制台不支持 ANSI / 输出被重定向（里程碑 178）。
