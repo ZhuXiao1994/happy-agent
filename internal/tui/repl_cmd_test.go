@@ -1376,3 +1376,20 @@ func TestSessionsSnapshotI18n(t *testing.T) {
 		t.Errorf("en /diff 空应为英文，实际:\n%s", got)
 	}
 }
+// en 下 provider 新增流程提示应为英文（走菜单"新增"，第一问是名字）。
+func TestProviderAddI18n(t *testing.T) {
+	i18n.SetLang("en")
+	defer i18n.SetLang("zh")
+	fs := &fakeSession{mode: "default", boundary: "workspace",
+		providerList: []ProviderEntry{{Name: "a", Current: true, Model: "m", BaseURL: "https://a"}}}
+	r, out := newTestREPL(fs, "/provider\n\n/quit\n")
+	// 菜单里选最后一项"新增"
+	r.menuFn = func(title string, options []string, def int) (int, bool) {
+		return len(options) - 1, true
+	}
+	r.Loop(context.Background())
+	got := stripANSI(out.String())
+	if !strings.Contains(got, "new provider name") {
+		t.Errorf("en 下 provider 新增名字提示应为英文，实际:\n%s", got)
+	}
+}

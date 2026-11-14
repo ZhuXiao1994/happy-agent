@@ -1782,7 +1782,7 @@ func (r *REPL) switchProviderByName(name string, isCurrent bool) {
 
 // providerEditFlow 编辑一个已有 provider：逐项问，空回车保持原值。
 func (r *REPL) providerEditFlow(p ProviderEntry) {
-	fmt.Fprintln(r.out, style.FG(style.Muted, "（每项直接回车则保持原值）"))
+	fmt.Fprintln(r.out, style.FG(style.Muted, i18n.T("pe.keep_hint")))
 	e := ProviderEntry{}
 	// 顺序：base_url → api_key → 拉模型列表选。拉模型需要 base_url + key 就绪，
 	// 所以 key 必须在拉列表之前问（里程碑 201 修正：之前先拉模型、key 还没确认，流程错）。
@@ -1794,11 +1794,11 @@ func (r *REPL) providerEditFlow(p ProviderEntry) {
 	}
 
 	// key：允许改明文 / 改环境变量 / 保持。
-	curKeyHint := "未设置"
+	curKeyHint := i18n.T("pe.key_unset")
 	if p.HasKey {
-		curKeyHint = "已设置"
+		curKeyHint = i18n.T("pe.key_set")
 	}
-	kv, err := r.askField(fmt.Sprintf("api_key（当前%s；直接回车保持，填新值覆盖，@ENV 用环境变量）", curKeyHint))
+	kv, err := r.askField(i18n.Tf("pe.key_prompt", curKeyHint))
 	if err != nil {
 		r.providerAbort(err)
 		return
@@ -1844,15 +1844,15 @@ func (r *REPL) providerEditFlow(p ProviderEntry) {
 	}
 
 	if e.BaseURL == "" && e.Model == "" && e.APIKey == "" && e.KeyEnv == "" {
-		fmt.Fprintln(r.out, style.FG(style.Muted, "未做任何修改。"))
+		fmt.Fprintln(r.out, style.FG(style.Muted, i18n.T("pe.no_change")))
 		return
 	}
 	if err := r.Sess.UpdateProvider(p.Name, e); err != nil {
-		fmt.Fprintf(r.out, "%s\n", style.FG(style.Error, "保存失败: "+err.Error()))
+		fmt.Fprintf(r.out, "%s\n", style.FG(style.Error, i18n.Tf("pe.save_failed", err.Error())))
 		return
 	}
 	fmt.Fprintf(r.out, "%s\n", style.FG(style.Accent,
-		fmt.Sprintf("已更新 provider %q", p.Name)))
+		i18n.Tf("pe.updated", p.Name)))
 }
 
 // probeContextSize 探测指定模型的上下文窗口大小（>0 表示拿到）。
@@ -1881,9 +1881,9 @@ func (r *REPL) askFieldDefault(label, cur string) (string, error) {
 	// 备用屏模式：用输入弹窗，把 label 与输入装在一起（里程碑 200）。
 	if r.scr != nil {
 		def := cur
-		s, ok := r.readPrompt("编辑字段", label+" [当前: "+cur+"]", def, isSecretField(label))
+		s, ok := r.readPrompt(i18n.T("pe.field_title"), i18n.Tf("pe.field_cur", label, cur), def, isSecretField(label))
 		if !ok {
-			return "", fmt.Errorf("已取消")
+			return "", fmt.Errorf("%s", i18n.T("pe.cancelled"))
 		}
 		s = strings.TrimSpace(s)
 		if s == "" {
@@ -1918,15 +1918,15 @@ func (r *REPL) switchProviderAt(list []ProviderEntry, idx int) {
 	target := list[idx].Name
 	if list[idx].Current {
 		fmt.Fprintf(r.out, "%s\n", style.FG(style.Muted,
-			fmt.Sprintf("%q 已经是当前 provider", target)))
+			i18n.Tf("pf.already_current", target)))
 		return
 	}
 	if err := r.Sess.SwitchModel(target); err != nil {
-		fmt.Fprintf(r.out, "%s\n", style.FG(style.Error, "切换失败: "+err.Error()))
+		fmt.Fprintf(r.out, "%s\n", style.FG(style.Error, i18n.Tf("pf.switch_failed", err.Error())))
 		return
 	}
 	fmt.Fprintf(r.out, "%s\n", style.FG(style.Accent,
-		fmt.Sprintf("已切换到 provider %q", target)))
+		i18n.Tf("pf.switched", target)))
 }
 
 // providerAddFlow 交互式新增一个 provider（/provider add 与菜单"新增"共用）。
@@ -1935,36 +1935,34 @@ func (r *REPL) providerAddFlow(name string) {
 	name = strings.TrimSpace(name)
 	if name == "" {
 		var err error
-		if name, err = r.askField("新 provider 名字（如 deepseek）"); err != nil {
+		if name, err = r.askField(i18n.T("pa.name_prompt")); err != nil {
 			r.providerAbort(err)
 			return
 		}
 		name = strings.TrimSpace(name)
 	}
 	if name == "" {
-		fmt.Fprintln(r.out, style.FG(style.Error, "名字不能为空，已取消。"))
+		fmt.Fprintln(r.out, style.FG(style.Error, i18n.T("pa.name_empty")))
 		return
 	}
 	// 若已存在，提示将覆盖。
 	for _, p := range r.Sess.ProviderList() {
 		if p.Name == name {
-			fmt.Fprintf(r.out, "%s\n", style.FG(style.Warn,
-				fmt.Sprintf("提示：provider %q 已存在，继续将覆盖其配置。", name)))
+			fmt.Fprintf(r.out, "%s\n", style.FG(style.Warn, i18n.Tf("pa.overwrite", name)))
 		}
 	}
 	e := ProviderEntry{Name: name}
 	var err error
 	// 顺序：base_url → key → 拉模型列表选 → 保存。
-	// key 放在 model 之前，因为拉模型列表需要先有 key 去鉴权。
-	if e.BaseURL, err = r.askField("base_url（如 https://api.deepseek.com/v1）"); err != nil {
+	if e.BaseURL, err = r.askField(i18n.T("pa.baseurl_prompt")); err != nil {
 		r.providerAbort(err)
 		return
 	}
 	if strings.TrimSpace(e.BaseURL) == "" {
-		fmt.Fprintln(r.out, style.FG(style.Error, "base_url 不能为空，已取消。"))
+		fmt.Fprintln(r.out, style.FG(style.Error, i18n.T("pa.baseurl_empty")))
 		return
 	}
-	keyInput, err := r.askField("api_key（直接填 key；输入 @环境变量名 则用环境变量，如 @DEEPSEEK_API_KEY）")
+	keyInput, err := r.askField(i18n.T("pa.key_prompt"))
 	if err != nil {
 		r.providerAbort(err)
 		return
@@ -1972,7 +1970,7 @@ func (r *REPL) providerAddFlow(name string) {
 	keyInput = strings.TrimSpace(keyInput)
 	switch {
 	case keyInput == "":
-		fmt.Fprintln(r.out, style.FG(style.Error, "必须提供 api_key 或 @环境变量名，已取消。"))
+		fmt.Fprintln(r.out, style.FG(style.Error, i18n.T("pa.key_empty")))
 		return
 	case strings.HasPrefix(keyInput, "@"):
 		e.KeyEnv = strings.TrimPrefix(keyInput, "@")
@@ -1982,15 +1980,15 @@ func (r *REPL) providerAddFlow(name string) {
 	// 拉模型列表让人选（不再手打模型名）。
 	e.Model = r.chooseModel(e.BaseURL, e.APIKey, e.KeyEnv)
 	if strings.TrimSpace(e.Model) == "" {
-		fmt.Fprintln(r.out, style.FG(style.Error, "未选择模型，已取消。"))
+		fmt.Fprintln(r.out, style.FG(style.Error, i18n.T("pa.model_empty")))
 		return
 	}
 	if err := r.Sess.AddProvider(e); err != nil {
-		fmt.Fprintf(r.out, "%s\n", style.FG(style.Error, "新增失败: "+err.Error()))
+		fmt.Fprintf(r.out, "%s\n", style.FG(style.Error, i18n.Tf("pa.add_failed", err.Error())))
 		return
 	}
 	fmt.Fprintf(r.out, "%s\n", style.FG(style.Accent,
-		fmt.Sprintf("已新增 provider %q（模型 %s），已写入配置文件。用 /model %s 或 /provider 切换过去。", name, e.Model, name)))
+		i18n.Tf("pa.added", name, e.Model, name)))
 }
 
 // chooseModelEdit 是编辑 provider 时选 model 的流程：拉取网关模型列表让 ↑↓ 选，
@@ -1999,8 +1997,8 @@ func (r *REPL) chooseModelEdit(baseURL, apiKey, keyEnv, cur string) (string, err
 	if apiKey == "" && keyEnv != "" {
 		apiKey = os.Getenv(keyEnv)
 	}
-	keepLabel := "（保持当前值：" + cur + "）"
-	fmt.Fprint(r.out, style.FG(style.Muted, "正在拉取模型列表…（网关不支持 /models 或较慢时会退回手输）"))
+	keepLabel := i18n.Tf("cm.keep_label", cur)
+	fmt.Fprint(r.out, style.FG(style.Muted, i18n.T("cm.fetching")))
 	r.out.Flush()
 	r.render() // 备用屏下立即刷出提示，否则用户干等看不到
 	models, err := r.Sess.FetchModels(baseURL, apiKey)
@@ -2008,9 +2006,9 @@ func (r *REPL) chooseModelEdit(baseURL, apiKey, keyEnv, cur string) (string, err
 		// 拉取失败：明确告知原因，再退回手输（回车保持原值）。
 		r.emitln()
 		if err != nil {
-			r.emitf("%s\n", style.FG(style.Warn, "拉取模型列表失败："+err.Error()))
+			r.emitf("%s\n", style.FG(style.Warn, i18n.Tf("cm.fetch_failed", err.Error())))
 		}
-		r.emitf("%s\n", style.FG(style.Muted, "该网关可能不支持 /models 或网络不通，改为手动输入模型名（回车保持当前值）。"))
+		r.emitf("%s\n", style.FG(style.Muted, i18n.T("cm.fallback_keep")))
 		r.render()
 		return r.askFieldDefault("model", cur)
 	}
@@ -2031,7 +2029,7 @@ func (r *REPL) chooseModelEdit(baseURL, apiKey, keyEnv, cur string) (string, err
 	}
 	opts = append(opts, ordered...)
 
-	if idx, ok := r.menu("选择模型（首项保持当前值）:", opts, 0); ok {
+	if idx, ok := r.menu(i18n.T("cm.keep_title"), opts, 0); ok {
 		if idx == 0 {
 			return cur, nil
 		}
@@ -2041,7 +2039,7 @@ func (r *REPL) chooseModelEdit(baseURL, apiKey, keyEnv, cur string) (string, err
 	for i, o := range opts {
 		fmt.Fprintf(r.out, "%d) %s\n", i+1, o)
 	}
-	fmt.Fprint(r.out, style.FG(style.Muted, fmt.Sprintf("输入编号（1=保持，2~%d 选模型）: ", len(opts))))
+	fmt.Fprint(r.out, style.FG(style.Muted, i18n.Tf("cm.keep_pick", len(opts))))
 	r.out.Flush()
 	var ans string
 	if err := r.readAnswer(&ans); err != nil {
@@ -2053,7 +2051,7 @@ func (r *REPL) chooseModelEdit(baseURL, apiKey, keyEnv, cur string) (string, err
 	}
 	n, perr := strconv.Atoi(ans)
 	if perr != nil || n < 1 || n > len(opts) {
-		return "", fmt.Errorf("无效选择 %q", ans)
+		return "", fmt.Errorf("%s", i18n.Tf("cm.invalid", ans))
 	}
 	if n == 1 {
 		return cur, nil
@@ -2068,32 +2066,32 @@ func (r *REPL) chooseModel(baseURL, apiKey, keyEnv string) string {
 	if apiKey == "" && keyEnv != "" {
 		apiKey = os.Getenv(keyEnv)
 	}
-	r.emitf("%s\n", style.FG(style.Muted, "正在拉取模型列表…（网关不支持 /models 或较慢时会退回手输）"))
+	r.emitf("%s\n", style.FG(style.Muted, i18n.T("cm.fetching")))
 	r.render() // 备用屏下立即刷出提示，避免干等看不到
 	models, err := r.Sess.FetchModels(baseURL, apiKey)
 	if err != nil || len(models) == 0 {
 		if err != nil {
-			r.emitf("%s\n", style.FG(style.Warn, "拉取模型列表失败："+err.Error()))
+			r.emitf("%s\n", style.FG(style.Warn, i18n.Tf("cm.fetch_failed", err.Error())))
 		}
-		r.emitf("%s\n", style.FG(style.Muted, "该网关可能不支持 /models 或网络不通，改为手动输入模型名（可用 /provider 之后调整）。"))
+		r.emitf("%s\n", style.FG(style.Muted, i18n.T("cm.fallback_add")))
 		r.render()
-		m, ferr := r.askField("model（如 deepseek-chat）")
+		m, ferr := r.askField(i18n.T("cm.model_prompt"))
 		if ferr != nil {
 			return ""
 		}
 		return strings.TrimSpace(m)
 	}
-	r.emitf("%s\n", style.FG(style.Muted, fmt.Sprintf("拉到 %d 个模型，请选择：", len(models))))
+	r.emitf("%s\n", style.FG(style.Muted, i18n.Tf("cm.fetched", len(models))))
 	r.render()
 
 	// 优先 ↑↓ 菜单；不可用则数字选择；再不行手输。
-	if idx, ok := r.menu("选择模型:", models, 0); ok {
+	if idx, ok := r.menu(i18n.T("cm.select_title"), models, 0); ok {
 		return models[idx]
 	}
 	for i, m := range models {
 		fmt.Fprintf(r.out, "%d) %s\n", i+1, m)
 	}
-	fmt.Fprint(r.out, style.FG(style.Muted, fmt.Sprintf("输入编号选择模型（1~%d，直接回车则手输）: ", len(models))))
+	fmt.Fprint(r.out, style.FG(style.Muted, i18n.Tf("cm.pick_num", len(models))))
 	r.out.Flush()
 	var ans string
 	if err := r.readAnswer(&ans); err != nil {
@@ -2101,7 +2099,7 @@ func (r *REPL) chooseModel(baseURL, apiKey, keyEnv string) string {
 	}
 	ans = strings.TrimSpace(ans)
 	if ans == "" {
-		m, ferr := r.askField("model（如 deepseek-chat）")
+		m, ferr := r.askField(i18n.T("cm.model_prompt"))
 		if ferr != nil {
 			return ""
 		}
@@ -2110,7 +2108,7 @@ func (r *REPL) chooseModel(baseURL, apiKey, keyEnv string) string {
 	n, perr := strconv.Atoi(ans)
 	if perr != nil || n < 1 || n > len(models) {
 		fmt.Fprintf(r.out, "%s\n", style.FG(style.Error,
-			fmt.Sprintf("无效选择 %q（应为 1~%d）", ans, len(models))))
+			i18n.Tf("cm.invalid_n", ans, len(models))))
 		return ""
 	}
 	return models[n-1]
@@ -2120,9 +2118,9 @@ func (r *REPL) chooseModel(baseURL, apiKey, keyEnv string) string {
 func (r *REPL) askField(label string) (string, error) {
 	// 备用屏模式：输入弹窗（里程碑 200）。
 	if r.scr != nil {
-		s, ok := r.readPrompt("输入", label, "", isSecretField(label))
+		s, ok := r.readPrompt(i18n.T("pa.input_title"), label, "", isSecretField(label))
 		if !ok {
-			return "", fmt.Errorf("已取消")
+			return "", fmt.Errorf("%s", i18n.T("pe.cancelled"))
 		}
 		return strings.TrimSpace(s), nil
 	}
@@ -2137,7 +2135,7 @@ func (r *REPL) askField(label string) (string, error) {
 
 // providerAbort 在读取中断（EOF）时提示并回滚本次操作（未写入即安全）。
 func (r *REPL) providerAbort(err error) {
-	fmt.Fprintf(r.out, "%s\n", style.FG(style.Error, "输入中断，已取消: "+err.Error()))
+	fmt.Fprintf(r.out, "%s\n", style.FG(style.Error, i18n.Tf("pf.abort", err.Error())))
 }
 
 // expandCommand 对以 / 开头的输入做联想处理。
@@ -2166,7 +2164,7 @@ func (r *REPL) expandCommand(text string) (string, bool) {
 		return resolved, true
 	}
 	// 多个候选：展示下拉列表。
-	fmt.Fprintf(r.out, "%s\n", style.FG(style.Muted, fmt.Sprintf("匹配 \"%s\" 的命令:", name)))
+	fmt.Fprintf(r.out, "%s\n", style.FG(style.Muted, i18n.Tf("pf.match_header", name)))
 	for _, m := range matches {
 		fmt.Fprintf(r.out, "  %s\n", m)
 	}
