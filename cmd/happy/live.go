@@ -698,6 +698,19 @@ func (l *liveSession) PendingChanges() []tui.PendingChange {
 	return out
 }
 
+// Compact 手动压缩当前会话上下文（/compact 命令用）。
+// 返回压缩前后的 token 估算量，由 TUI 层展示。
+func (l *liveSession) Compact(ctx context.Context) (before, after int, changed, summarized bool) {
+	l.mu.Lock()
+	s := l.sess
+	l.mu.Unlock()
+	if s == nil {
+		return 0, 0, false, false
+	}
+	r := s.ForceCompact(ctx)
+	return r.Before, r.After, r.Changed, r.Summarized
+}
+
 // SnapshotUsage 返回快照占用（/clean 展示用）。
 func (l *liveSession) SnapshotUsage() (int, int64) {
 	if l.snapDir == "" {

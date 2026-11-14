@@ -52,6 +52,10 @@ type fakeSession struct {
 	defaultErr error
 	lastUpdateEntry ProviderEntry
 	lang            string
+	// /compact 测试用。
+	compactBefore, compactAfter int
+	compactChanged              bool
+	compactSummarized           bool
 }
 
 func (f *fakeSession) Run(ctx context.Context, text string) core.TurnResult {
@@ -156,6 +160,10 @@ func (f *fakeSession) FetchModelCaps(baseURL, apiKey string) ([]ModelCaps, error
 		out = append(out, ModelCaps{ID: id, ContextLimit: f.modelCaps[id]})
 	}
 	return out, nil
+}
+func (f *fakeSession) Compact(ctx context.Context) (int, int, bool, bool) {
+	f.commands = append(f.commands, "Compact")
+	return f.compactBefore, f.compactAfter, f.compactChanged, f.compactSummarized
 }
 func (f *fakeSession) SetProviderDisabled(name string, disabled bool) error {
 	f.commands = append(f.commands, fmt.Sprintf("SetDisabled:%s=%v", name, disabled))
@@ -1133,6 +1141,36 @@ func TestREPLNewResetsContextUsed(t *testing.T) {
 	r.Loop(context.Background())
 	if r.bar.ContextUsed != 0 {
 		t.Errorf("/new 后 ContextUsed 应为 0，实际 %d", r.bar.ContextUsed)
+	}
+}
+
+// /compact 应调用 Compact 并展示 before→after。
+func TestREPLCompact(t *testing.T) {
+	fs := &fakeSession{mode: "default", boundary: "workspace",
+		compactBefore: 12000, compactAfter: 5000, compactChanged: true}
+	r, out := newTestREPL(fs, "/compact\n/quit\n")
+	r.Loop(context.Background())
+	found := false
+	for _, c := range fs.commands {
+		if c == "Compact" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("/compact 应调用 Compact")
+	}
+	if !strings.Contains(out.String(), "12000") || !strings.Contains(out.String(), "5000") {
+		t.Errorf("应展示 12000 → 5000，实际:\n%s", out.String())
+	}
+}
+
+// /compact 无可压内容时应提示"无需压缩"。
+func TestREPLCompactNoop(t *testing.T) {
+	fs := &fakeSession{mode: "default", boundary: "workspace", compactChanged: false}
+	r, out := newTestREPL(fs, "/compact\n/quit\n")
+	r.Loop(context.Background())
+	if !strings.Contains(out.String(), "无需压缩") {
+		t.Errorf("应提示无需压缩，实际:\n%s", out.String())
 	}
 }
 

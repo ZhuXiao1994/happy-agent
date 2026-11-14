@@ -271,6 +271,22 @@ func sanitize(msgs []Message) []Message {
 
 这样无论压缩多少次，摘要始终是完整、结构化的任务状态。
 
+### 3.7 手动触发压缩（`/compact`）
+
+`ensureBudget` 只在上下文到 80% 阈值（§1）时才自动压缩。但用户有时想在长任务中途
+**主动**给历史瘦身，不想等到撞预算——`/compact` 就是这条手动入口。
+
+与自动压缩的区别：**不看阈值，调用就一定尝试压缩**。策略（`core.Session.ForceCompact`）：
+
+1. 目标 = `max(4000, 当前 token × 0.5)`——直接砍到一半左右，下手比自动压缩（0.6）狠。
+2. 先走 MicroCompact（免费、确定性裁剪，§3.2）。
+3. 仍超目标且配了 Summarizer 时，再走模型摘要（付费，§3.3）。
+4. 历史本来就 ≤ 目标 → 无操作，提示"无需压缩"（避免白抹 Read 结果）。
+
+返回 `CompactResult{Before, After, Changed, Summarized}`，UI 展示 `before → after token`；
+底栏 `ctx` 用量同步刷新为压缩后的值。历史太短不会压——与 `ensureBudget` 的
+`minUsefulBudget=4000` 保护同理。
+
 ## 4. Subagent（任务隔离）
 
 ### 4.1 解决的问题

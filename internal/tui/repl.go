@@ -80,6 +80,9 @@ type Session interface {
 	FetchModels(baseURL, apiKey string) ([]string, error)
 	// FetchModelCaps 拉取模型列表及每个模型的上下文容量（设置时自动填 context_window）。
 	FetchModelCaps(baseURL, apiKey string) ([]ModelCaps, error)
+	// Compact 手动压缩当前上下文（/compact）。返回压缩前后 token 估算量，
+	// 以及是否真的压缩了、是否走了模型摘要。
+	Compact(ctx context.Context) (before, after int, changed, summarized bool)
 }
 
 // ModelCaps 是单个模型的容量（tui 层类型，由 liveSession 从 openai 层转来）。
@@ -729,6 +732,26 @@ func (r *REPL) handleCommand(cmd string) bool {
 			fmt.Fprintf(r.out, "%s\n", style.FG(style.Accent,
 				i18n.Tf("clean.done", n, humanBytes(freed))))
 		}
+		r.out.Flush()
+
+	case "/compact":
+		// 手动压缩上下文：不必等撞预算，用户主动给历史"瘦身"。
+		fmt.Fprintln(r.out, style.FG(style.Muted, i18n.T("compact.running")))
+		r.out.Flush()
+		before, after, changed, summarized := r.Sess.Compact(context.Background())
+		if !changed {
+			fmt.Fprintln(r.out, style.FG(style.Muted, i18n.T("compact.noop")))
+			r.out.Flush()
+			break
+		}
+		line := i18n.Tf("compact.done", before, after)
+		if summarized {
+			line += i18n.T("compact.summarized")
+		}
+		fmt.Fprintln(r.out, style.FG(style.Accent, line))
+		// 底栏的 context 用量用压缩后的值刷新，避免仍显示旧的满值。
+		r.bar.ContextUsed = after
+		r.drawBar()
 		r.out.Flush()
 
 	case "/diff":

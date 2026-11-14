@@ -23,6 +23,7 @@ func init() {
 		"cmd.pojia":    {ZH: "切换破甲 / 查看注入计数", EN: "toggle pojia / view injection count"},
 		"cmd.diff":     {ZH: "列出本会话未回滚的文件改动", EN: "list un-rolled-back file changes this session"},
 		"cmd.clean":    {ZH: "清理过期快照备份（需确认）", EN: "clean expired snapshot backups (confirm)"},
+		"cmd.compact":  {ZH: "手动压缩上下文（给历史瘦身）", EN: "manually compact context (shrink history)"},
 		"cmd.undo":     {ZH: "回滚最近 n 轮文件改动（默认 1）", EN: "undo last n turns of file changes (default 1)"},
 		"cmd.sessions": {ZH: "列出 / 删除历史会话（选中可恢复或删除）", EN: "list / delete sessions (select to resume or delete)"},
 		"cmd.new":      {ZH: "开一个新对话（清空当前上下文）", EN: "start a new conversation (clear context)"},
@@ -86,6 +87,12 @@ func init() {
 		"clean.cancelled":  {ZH: "已取消", EN: "cancelled"},
 		"clean.nothing":    {ZH: "没有可清理的内容（都还在保留期内或被 undo 引用）", EN: "nothing to clean (all within retention or referenced by undo)"},
 		"clean.done":       {ZH: "已清理 %d 个文件，释放 %s", EN: "cleaned %d files, freed %s"},
+
+		// ---- /compact ----
+		"compact.running":    {ZH: "正在压缩上下文…", EN: "compacting context…"},
+		"compact.noop":       {ZH: "上下文很小，无需压缩。", EN: "context is small, no compaction needed."},
+		"compact.done":       {ZH: "上下文已压缩：%d → %d token", EN: "context compacted: %d → %d tokens"},
+		"compact.summarized": {ZH: "（含模型摘要）", EN: " (with model summary)"},
 
 		// ---- /diff ----
 		"diff.none":       {ZH: "本会话还没有文件改动", EN: "no file changes this session"},

@@ -150,6 +150,65 @@ func (s *Session) ensureBudget(ctx context.Context) ([]Message, bool) {
 	return s.history.Snapshot(), changed
 }
 
+// CompactResult 是手动 /compact 的执行结果。
+type CompactResult struct {
+	// Before / After 是压缩前后的历史 token 估算量。
+	Before, After int
+	// Changed 表示是否真的发生了压缩（历史太短或已无可压内容时为 false）。
+	Changed bool
+	// Summarized 表示是否走了模型摘要（第二级），false 表示只做了无损裁剪。
+	Summarized bool
+}
+
+// ForceCompact 手动触发一次上下文压缩（/compact 命令用）。
+//
+// 与 ensureBudget 的区别：它不看"是否到 80% 阈值"，只要调用就一定尝试压缩。
+// 用户在执行长任务中途想主动给上下文"瘦身"时用，不必等到撞预算。
+//
+// 策略：
+//  1. MicroCompact 目标 = max(4000, 当前 token * 0.5)——砍掉约一半。
+//     用 0.5 而不是 0.6，是因为手动压缩通常是"我嫌太长了"，下手要狠。
+//  2. MicroCompact 砍完仍剩较多（> MicroCompact 目标）且配了 Summarizer 时，
+//     再走模型摘要，进一步压成"交接摘要 + 最近若干轮原文"。
+//
+// 返回结果供 UI 展示；emit 一条 EvCompacted so 用户看到提示。
+func (s *Session) ForceCompact(ctx context.Context) CompactResult {
+	msgs := s.history.Snapshot()
+	before := tokensOf(msgs)
+	res := CompactResult{Before: before, After: before}
+
+	// 目标：把历史砍到当前的一半左右（下限 4000 token，避免压得太碎丢任务意图）。
+	target := before / 2
+	if target < minUsefulBudget {
+		target = minUsefulBudget
+	}
+	// 历史本来就很小，不压（否则只会白白把 Read 结果抹掉）。
+	if before <= target {
+		return res
+	}
+
+	// 第一级：MicroCompact（不花钱）
+	if compacted, changed := s.compactor.MicroCompact(msgs, target); changed {
+		compacted = Sanitize(compacted)
+		s.history.ReplaceAll(compacted)
+		res.Changed = true
+	}
+
+	// 第二级：仍超目标且配了模型，做摘要交接（付费）。
+	if tokensOf(s.history.Snapshot()) > target && s.cfg.Summarizer != nil {
+		if sum, err := s.compactWithSummary(ctx); err == nil && sum != "" {
+			res.Summarized = true
+			res.Changed = true
+		}
+	}
+
+	res.After = tokensOf(s.history.Snapshot())
+	if res.Changed {
+		s.emit(compactedEvent(s.turn, fmt.Sprintf("上下文已压缩：%d → %d token", before, res.After)))
+	}
+	return res
+}
+
 // compactWithSummary 用模型把旧历史压成交接摘要（docs/04 §3.4）。
 func (s *Session) compactWithSummary(ctx context.Context) (string, error) {
 	msgs := s.history.Snapshot()

@@ -34,6 +34,7 @@ var commandRegistry = []commandSpec{
 	{Name: "/pojia", HelpKey: "cmd.pojia"},
 	{Name: "/diff", HelpKey: "cmd.diff"},
 	{Name: "/clean", HelpKey: "cmd.clean"},
+	{Name: "/compact", HelpKey: "cmd.compact"},
 	{Name: "/undo", HelpKey: "cmd.undo"},
 	{Name: "/sessions", HelpKey: "cmd.sessions"},
 	{Name: "/new", HelpKey: "cmd.new"},
