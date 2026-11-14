@@ -165,6 +165,7 @@ func (f *fakeSession) Compact(ctx context.Context) (int, int, bool, bool) {
 	f.commands = append(f.commands, "Compact")
 	return f.compactBefore, f.compactAfter, f.compactChanged, f.compactSummarized
 }
+func (f *fakeSession) SessionStats() SessionStatsInfo { return SessionStatsInfo{} }
 func (f *fakeSession) SetProviderDisabled(name string, disabled bool) error {
 	f.commands = append(f.commands, fmt.Sprintf("SetDisabled:%s=%v", name, disabled))
 	if f.disableErr != nil {

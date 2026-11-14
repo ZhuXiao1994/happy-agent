@@ -83,6 +83,18 @@ type Session interface {
 	// Compact 手动压缩当前上下文（/compact）。返回压缩前后 token 估算量，
 	// 以及是否真的压缩了、是否走了模型摘要。
 	Compact(ctx context.Context) (before, after int, changed, summarized bool)
+	// SessionStats 返回会话统计（轮/步/模型用时/工具用时/TTFT），供底栏展示。
+	SessionStats() SessionStatsInfo
+}
+
+// SessionStatsInfo 是会话级累计统计（对应 DSH「会话统计」面板）。
+type SessionStatsInfo struct {
+	Turns    int
+	Steps    int
+	ModelDur time.Duration
+	ToolDur  time.Duration
+	TTFT     time.Duration
+	TTFTSeen bool
 }
 
 // ModelCaps 是单个模型的容量（tui 层类型，由 liveSession 从 openai 层转来）。
@@ -408,7 +420,7 @@ func (r *REPL) Loop(ctx context.Context) error {
 			r.out.Flush()
 		}
 		r.syncBarStatic()
-		r.scr.status = renderBottomBar(r.bar)
+		r.scr.status = r.screenStatusText()
 		r.scr.Render()
 	} else {
 		if r.Banner != "" {
@@ -425,7 +437,7 @@ func (r *REPL) Loop(ctx context.Context) error {
 		// 每次读输入前刷新状态栏（供应商/模型/上下文等可能变）。
 		r.syncBarStatic()
 		if r.scr != nil {
-			r.scr.status = renderBottomBar(r.bar)
+			r.scr.status = r.screenStatusText()
 		} else {
 			r.printStatusBar()
 		}
@@ -485,7 +497,7 @@ func (r *REPL) Loop(ctx context.Context) error {
 			// 命令输出已写进 out→screen 缓冲，刷新底栏并重绘整屏。
 			r.syncBarStatic()
 			if r.scr != nil {
-				r.scr.status = renderBottomBar(r.bar)
+				r.scr.status = r.screenStatusText()
 			}
 			r.out.Flush()
 			r.render()
@@ -510,7 +522,7 @@ func (r *REPL) runTurn(ctx context.Context, text string) {
 	// 置 Busy 后立即重绘一次，让用户在首字到达前就知道模型正在跑。
 	if r.scr != nil {
 		r.bar.Busy = true
-		r.scr.status = renderBottomBar(r.bar)
+		r.scr.status = r.screenStatusText()
 		r.render()
 	}
 	stop := r.startSpinner()
@@ -520,7 +532,7 @@ func (r *REPL) runTurn(ctx context.Context, text string) {
 	r.showRunNotice(res)
 	r.syncBarStatic()
 	if r.scr != nil {
-		r.scr.status = renderBottomBar(r.bar)
+		r.scr.status = r.screenStatusText()
 	}
 	r.drawBar()
 	r.render()
@@ -557,6 +569,14 @@ func (r *REPL) syncBarStatic() {
 	} else {
 		r.bar.Thinking = deriveThinking(st.Model)
 	}
+	// 会话统计（轮/步/用时/TTFT）。
+	st2 := r.Sess.SessionStats()
+	r.bar.Turns = st2.Turns
+	r.bar.Steps = st2.Steps
+	r.bar.ModelDur = st2.ModelDur
+	r.bar.ToolDur = st2.ToolDur
+	r.bar.TTFT = st2.TTFT
+	r.bar.TTFTSeen = st2.TTFTSeen
 }
 
 // deriveThinking 从模型名粗略推断思考深度档位（配置无专门字段时的兜底）。
@@ -626,13 +646,21 @@ func (r *REPL) exitBottomBar() {
 }
 
 // drawBar 在终端最底行固定绘制状态栏。
-//
 // 里程碑 198：不用 DECSC/DECRC（\x1b7/\x1b8）。设了滚动区（DECSTBM）后，
 // Windows Terminal 的 DECSC/DECRC 保存的是"相对滚动区"的逻辑位置，恢复时会
 // 错位——底栏虽然画了却看不见/被后续输出冲掉（用户实测 43 行高度正确、滚动区
 // 设置正确，但底栏就是不显示）。改为**纯绝对定位**：
 //   - \x1b[H;1H 定位到底行 H 画底栏；
 //   - 画完显式回到滚动区底部 H-1 行首（主输出就在那里继续），不依赖保存恢复。
+// screenStatusText 生成备用屏状态栏文本（1~2 行，行间用 \n 分隔）。
+func (r *REPL) screenStatusText() string {
+	lines := renderBarLines(r.bar, r.termWidth)
+	if len(lines) == 0 {
+		return ""
+	}
+	return strings.Join(lines, "\n")
+}
+
 func (r *REPL) drawBar() {
 	if r.scr != nil {
 		return // 备用屏模式：状态栏由 screen.Render 统一画，不用旧的 drawBar。
@@ -640,29 +668,43 @@ func (r *REPL) drawBar() {
 	if !r.interactive {
 		return
 	}
-	line := renderBottomBar(r.bar)
-	if line == "" {
+	lines := renderBarLines(r.bar, r.termWidth)
+	if len(lines) == 0 {
 		return
 	}
-	// 按终端宽度截断（"▍"占 1 列，留 1 列余量），避免超宽折行把底栏挤到上一行。
+	// 每行按终端宽度截断（"▍"占 1 列，留 1 列余量）。
 	if r.termWidth > 0 {
-		line = truncateANSI(line, r.termWidth-2)
+		for i := range lines {
+			lines[i] = truncateANSI(lines[i], r.termWidth-2)
+		}
 	}
 
 	var b strings.Builder
 	if r.termHeight > 0 {
-		// 到底行 H：清行 + 画底栏。
-		fmt.Fprintf(&b, "\x1b[%d;1H", r.termHeight)
-		b.WriteString("\x1b[2K")
-		b.WriteString(style.FG(style.Muted, "▍"))
-		b.WriteString(line)
-		// 回到滚动区底部 H-1 行首，让主输出继续在这里流。
-		fmt.Fprintf(&b, "\x1b[%d;1H", r.termHeight-1)
+		// 从底行往上数 len(lines) 行绘制（最后一行在 H）。首行带 ▍ 前缀标识。
+		top := r.termHeight - len(lines) + 1
+		if top < 1 {
+			top = 1
+		}
+		// 按当前状态栏行数重设滚动区 [1..top-1]，使主输出不会冲进状态栏区域。
+		// 状态栏行数会随窗口宽度在 1~2 行间变化，所以每次绘制都同步一次滚动区。
+		fmt.Fprintf(&b, "\x1b[1;%dr", top-1)
+		for i, ln := range lines {
+			row := top + i
+			fmt.Fprintf(&b, "\x1b[%d;1H", row)
+			b.WriteString("\x1b[2K")
+			b.WriteString(style.FG(style.Muted, "▍"))
+			b.WriteString(ln)
+		}
+		// 回到滚动区底部（状态栏上方一行）行首，让主输出继续在这里流。
+		fmt.Fprintf(&b, "\x1b[%d;1H", top-1)
 	} else {
 		// 降级：跳物理最底行画，画完回行首上方。
-		b.WriteString("\x1b[999;1H\x1b[2K")
-		b.WriteString(style.FG(style.Muted, "▍"))
-		b.WriteString(line)
+		for _, ln := range lines {
+			b.WriteString("\x1b[999;1H\x1b[2K")
+			b.WriteString(style.FG(style.Muted, "▍"))
+			b.WriteString(ln)
+		}
 		b.WriteString("\r")
 	}
 	fmt.Fprint(r.out, b.String())
@@ -1047,7 +1089,7 @@ func (r *REPL) applyLang(arg string) {
 	fmt.Fprintf(r.out, "%s\n", style.FG(style.Accent, i18n.Tf("msg.lang_switched", name+" ("+lang+")")))
 	r.syncBarStatic()
 	if r.scr != nil {
-		r.scr.status = renderBottomBar(r.bar)
+		r.scr.status = r.screenStatusText()
 	}
 	r.drawBar()
 	r.render()
@@ -1102,7 +1144,7 @@ func (r *REPL) applyPojia(on bool) {
 	fmt.Fprintf(r.out, "%s\n", i18n.Tf("msg.pojia_set", onOff(on)))
 	r.syncBarStatic()
 	if r.scr != nil {
-		r.scr.status = renderBottomBar(r.bar)
+		r.scr.status = r.screenStatusText()
 	}
 	r.out.Flush()
 	r.render()
@@ -1241,7 +1283,7 @@ func (r *REPL) applyModel(model string) {
 		i18n.Tf("model.switched", ns.Model, ns.Current)))
 	r.syncBarStatic()
 	if r.scr != nil {
-		r.scr.status = renderBottomBar(r.bar)
+		r.scr.status = r.screenStatusText()
 	}
 	r.out.Flush()
 	r.render()

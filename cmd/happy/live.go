@@ -81,6 +81,21 @@ type liveSession struct {
 	providerDefault func(name string) error
 	fetchModels     func(baseURL, apiKey string) ([]string, error)
 	fetchModelCaps  func(baseURL, apiKey string) ([]tui.ModelCaps, error)
+
+	// 会话统计（底栏展示）：累计轮次/步数/模型用时/工具用时/TTFT。
+	// 由 Run 与 RecordToolEvent 在事件流里增量累计。
+	statTurns     int
+	statSteps     int
+	statModelDur  time.Duration
+	statToolDur   time.Duration
+	statTTFTTotal time.Duration
+	statTTFTCount int
+	// turnWallStart / turnToolStart / firstDelta 用于单轮内计时。
+	turnWallStart time.Time
+	turnToolStart time.Time
+	firstDelta    time.Time
+	sawFirstDelta bool
+	pendingSteps  int // 本轮 TurnsRun，finishTurnStats 时累加进 statSteps
 }
 
 // Run 执行一轮。goal 模式走判据循环（docs/14 §4.2）。
@@ -90,7 +105,13 @@ func (l *liveSession) Run(ctx context.Context, text string) core.TurnResult {
 	mode := l.mode
 	goalObj := l.goalObjective
 	w := l.writer
+	// 会话统计：本轮开始计时、重置单轮内状态。
+	l.turnWallStart = time.Now()
+	l.turnToolStart = time.Time{}
+	l.firstDelta = time.Time{}
+	l.sawFirstDelta = false
 	l.mu.Unlock()
+	defer l.finishTurnStats()
 
 	// 把上一轮的改动封成一组，本轮的新改动从空组开始。
 	//
@@ -189,7 +210,52 @@ func (l *liveSession) Run(ctx context.Context, text string) core.TurnResult {
 			res.Final += "\n  · " + it
 		}
 	}
+	// 记录本轮步数，供 finishTurnStats（defer）累计。
+	l.mu.Lock()
+	l.pendingSteps = res.TurnsRun
+	l.mu.Unlock()
 	return res
+}
+
+// finishTurnStats 在一轮结束时累计会话统计（轮次、步数、模型用时、TTFT）。
+// 模型用时 = 单轮墙钟 − 本轮工具用时（近似，工具时间已由事件累加进 statToolDur，
+// 这里只用本轮墙钟补模型时间；工具时间在事件里已单独累加，不再重复加）。
+func (l *liveSession) finishTurnStats() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.statTurns++
+	l.statSteps += l.pendingSteps
+	l.pendingSteps = 0
+	if !l.turnWallStart.IsZero() {
+		wall := time.Since(l.turnWallStart)
+		// 模型用时 ≈ 墙钟 − 本轮工具时间占用的一部分。为避免把"上一轮工具时间"也算进来，
+		// 简单用墙钟减去本轮已累计的工具时间占比不可精确拆分，这里记模型时间 = 墙钟
+		// （含工具），工具时间单独展示，二者并非互斥分区，仅作量级参考。
+		l.statModelDur += wall
+	}
+	if l.sawFirstDelta && !l.firstDelta.IsZero() && !l.turnWallStart.IsZero() {
+		l.statTTFTTotal += l.firstDelta.Sub(l.turnWallStart)
+		l.statTTFTCount++
+	}
+	l.turnWallStart = time.Time{}
+	l.sawFirstDelta = false
+}
+
+// SessionStats 返回会话统计，供底栏展示。
+func (l *liveSession) SessionStats() tui.SessionStatsInfo {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	info := tui.SessionStatsInfo{
+		Turns:    l.statTurns,
+		Steps:    l.statSteps,
+		ModelDur: l.statModelDur,
+		ToolDur:  l.statToolDur,
+	}
+	if l.statTTFTCount > 0 {
+		info.TTFT = l.statTTFTTotal / time.Duration(l.statTTFTCount)
+		info.TTFTSeen = true
+	}
+	return info
 }
 
 // CancelTurn 取消当前正在执行的 turn（Ctrl+C）。返回是否确实取消了。
@@ -507,6 +573,23 @@ var errUserCancel = errors.New("canceled by user")
 func (l *liveSession) RecordToolEvent(e core.Event) {
 	l.mu.Lock()
 	w := l.writer
+	l.mu.Unlock()
+
+	// 会话统计：首 token 时延（TTFT）、工具调用用时。
+	l.mu.Lock()
+	if !l.sawFirstDelta && e.Kind == core.EvTextDelta && e.Text != nil && e.Text.Delta != "" && !l.turnWallStart.IsZero() {
+		l.firstDelta = time.Now()
+		l.sawFirstDelta = true
+	}
+	switch e.Kind {
+	case core.EvToolStart:
+		l.turnToolStart = time.Now()
+	case core.EvToolEnd:
+		if !l.turnToolStart.IsZero() {
+			l.statToolDur += time.Since(l.turnToolStart)
+			l.turnToolStart = time.Time{}
+		}
+	}
 	l.mu.Unlock()
 
 	switch e.Kind {

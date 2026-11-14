@@ -190,6 +190,19 @@ func (s *screen) pageDown() {
 	}
 }
 
+// statusLines 把 status 文本按换行拆成多行（支持 1~2 行状态栏）。
+func (s *screen) statusLines() []string {
+	if s.status == "" {
+		return nil
+	}
+	return strings.Split(s.status, "\n")
+}
+
+// barHeight 返回状态栏占用的行数。
+func (s *screen) barHeight() int {
+	return len(s.statusLines())
+}
+
 // outputRows 返回输出区可用的行数（总高 - 输入区 - 状态栏）。
 func (s *screen) outputRows() int {
 	h := s.height
@@ -208,10 +221,7 @@ func (s *screen) outputRows() int {
 	if s.prompt != nil {
 		inputH = promptHeight
 	}
-	barH := 0
-	if s.status != "" {
-		barH = 1
-	}
+	barH := s.barHeight()
 	rows := h - inputH - barH
 	if rows < 1 {
 		rows = 1
@@ -298,10 +308,11 @@ func (s *screen) Render() {
 		}
 	}
 
-	// 状态栏：始终在最底行 H。
-	if s.status != "" {
+	// 状态栏：占最底部若干行（1~2 行），逐行绘制。
+	barLines := s.statusLines()
+	for _, sl := range barLines {
 		b.WriteString("\r\n")
-		b.WriteString(s.status)
+		b.WriteString(sl)
 		b.WriteString("\x1b[K")
 	}
 
@@ -309,10 +320,7 @@ func (s *screen) Render() {
 	//   输入弹窗态 → 绝对定位到弹窗输入行（renderPrompt 记录了行号/列）。
 	//   普通态     → 上移 候选数+状态栏 行到输入行。
 	//   模态菜单态 → 不显示光标。
-	barH := 0
-	if s.status != "" {
-		barH = 1
-	}
+	barH := len(barLines)
 	if s.prompt != nil {
 		// 弹窗输入行绝对位置（1 基）。col 是输入内容末尾列。
 		fmt.Fprintf(&b, "\x1b[%d;%dH", s.promptRow, s.promptCol)

@@ -12,6 +12,12 @@ func init() {
 		"status.pojia.on":      {ZH: "破甲:开", EN: "pojia:on"},
 		"status.pojia.off":     {ZH: "破甲:关", EN: "pojia:off"},
 		"status.busy":          {ZH: "⏳ 请求中…", EN: "⏳ working…"},
+		"status.turns":         {ZH: "轮", EN: "turn"},
+		"status.turn_unit":     {ZH: "轮", EN: ""},
+		"status.step_unit":     {ZH: "步", EN: "step"},
+		"status.model_time":    {ZH: "模型", EN: "model"},
+		"status.tool_time":     {ZH: "工具", EN: "tool"},
+		"status.ttft":          {ZH: "TTFT", EN: "TTFT"},
 
 		// ---- 命令说明（/help 与联想列表共用）----
 		"cmd.mode":     {ZH: "切换运行模式（plan/default/yolo/goal）", EN: "switch run mode (plan/default/yolo/goal)"},
