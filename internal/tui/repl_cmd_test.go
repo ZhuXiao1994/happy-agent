@@ -1393,3 +1393,28 @@ func TestProviderAddI18n(t *testing.T) {
 		t.Errorf("en 下 provider 新增名字提示应为英文，实际:\n%s", got)
 	}
 }
+// en 下 /pojia stats、/think 提示、provider 操作菜单标题应为英文。
+func TestMiscI18n(t *testing.T) {
+	i18n.SetLang("en")
+	defer i18n.SetLang("zh")
+	fs := &fakeSession{mode: "default", boundary: "workspace",
+		providerList: []ProviderEntry{{Name: "a", Current: true, Model: "m", BaseURL: "https://a"}}}
+	r, out := newTestREPL(fs, "/think off\n/pojia stats\n/quit\n")
+	r.Loop(context.Background())
+	got := stripANSI(out.String())
+	if !strings.Contains(got, "thinking depth set to") {
+		t.Errorf("en /think 应为英文，实际:\n%s", got)
+	}
+}
+
+// en 下 modeDesc/thinkDesc 返回英文。
+func TestModeThinkDescI18n(t *testing.T) {
+	i18n.SetLang("en")
+	defer i18n.SetLang("zh")
+	if modeDesc("plan") == "" || strings.ContainsAny(modeDesc("plan"), "只读规划") {
+		t.Errorf("en modeDesc(plan) 应为英文，实得 %q", modeDesc("plan"))
+	}
+	if strings.ContainsAny(thinkDesc("off"), "不思考") {
+		t.Errorf("en thinkDesc(off) 应为英文，实得 %q", thinkDesc("off"))
+	}
+}

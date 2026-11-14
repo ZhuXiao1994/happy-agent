@@ -108,6 +108,7 @@ func init() {
 		// ---- /sessions ----
 		"sess.none":          {ZH: "本工作区没有历史会话", EN: "no session history in this workspace"},
 		"sess.untitled":      {ZH: "(无标题)", EN: "(untitled)"},
+		"sess.turns":         {ZH: "%d 轮", EN: "%d turns"},
 		"sess.list_header":   {ZH: "历史会话（最近优先），选中后可恢复/删除:", EN: "session history (newest first); select to resume/delete:"},
 		"sess.select_title":  {ZH: "选择会话（↑↓ 选择，Enter 确认）:", EN: "select session (↑↓ to move, Enter to confirm):"},
 		"sess.pick_num":      {ZH: "输入编号操作（1~%d，回车跳过）: ", EN: "enter number to act (1~%d, Enter to skip): "},
@@ -172,5 +173,95 @@ func init() {
 		"pf.switch_failed":   {ZH: "切换失败: %s", EN: "switch failed: %s"},
 		"pf.switched":        {ZH: "已切换到 provider %q", EN: "switched to provider %q"},
 		"pf.match_header":    {ZH: "匹配 \"%s\" 的命令:", EN: "commands matching \"%s\":"},
+
+		// ---- EventSink 运行时状态 ----
+		"ev.compacted":      {ZH: "  ⌁ 上下文已压缩（摘要 %d 字），后续对话基于摘要继续", EN: "  ⌁ context compacted (summary %d chars); continuing on summary"},
+		"ev.pojia_inject":   {ZH: "  %s 破甲注入: %s", EN: "  %s pojia injection: %s"},
+		"ev.stop.maxturn":   {ZH: "\n[已到轮次上限，停止]", EN: "\n[reached max turns, stopped]"},
+		"ev.stop.noprogress": {ZH: "\n[连续无进展，停止]", EN: "\n[no progress, stopped]"},
+		"ev.stop.cancelled": {ZH: "\n[已取消]", EN: "\n[cancelled]"},
+		"ev.stop.userabort": {ZH: "\n[用户中止，任务已停止]", EN: "\n[user aborted, task stopped]"},
+		"ev.stop.blocked":   {ZH: "\n[目标受阻，已停止]", EN: "\n[goal blocked, stopped]"},
+		"ev.stop.goaltime":  {ZH: "\n[goal 已达时长上限，停止]", EN: "\n[goal time limit reached, stopped]"},
+		"ev.stop.turnlong":  {ZH: "\n[本轮已运行过久，停止。长任务请用 /mode goal]", EN: "\n[turn ran too long, stopped. use /mode goal for long tasks]"},
+		"ev.stop.budget":    {ZH: "\n[成本预算已用完，停止]", EN: "\n[cost budget exhausted, stopped]"},
+		"ev.error":          {ZH: "[错误: %v]", EN: "[error: %v]"},
+		"ev.partial":        {ZH: "[回答不完整，以下是已收到的部分]", EN: "[incomplete answer, partial content below]"},
+		"ev.line_mode":      {ZH: "[整行模式] stdin 不是交互终端，逐键联想不可用", EN: "[line mode] stdin is not an interactive terminal; per-key completion unavailable"},
+
+		// ---- /new ----
+		"new.failed":  {ZH: "新建对话失败: %s", EN: "failed to start new conversation: %s"},
+		"new.started": {ZH: "已开始新对话（上下文已清空）", EN: "new conversation started (context cleared)"},
+
+		// ---- goal 判据 ----
+		"goal.criteria_set": {ZH: "已设定判据: %s", EN: "criteria set: %s"},
+
+		// ---- /pojia ----
+		"pojia.usage":    {ZH: "用法: /pojia [on|off|stats]", EN: "usage: /pojia [on|off|stats]"},
+		"pojia.stats_unavail": {ZH: "破甲未启用，没有计数。\n  开启方式：/pojia on（本次会话），或启动时加 --pojia", EN: "pojia disabled, no counters.\n  enable via: /pojia on (this session), or start with --pojia"},
+		"pojia.stats_head": {ZH: "破甲计数（本会话）:", EN: "pojia counters (this session):"},
+		"pojia.stat_refusal":  {ZH: "  拒答恢复  累计 %d 次，本轮 %d 次", EN: "  refusal recover  total %d, this turn %d"},
+		"pojia.stat_continue": {ZH: "  截断续写  累计 %d 次，本轮 %d 次", EN: "  continue write   total %d, this turn %d"},
+		"pojia.stat_none":     {ZH: "  （还没有触发过——模型没有拒答，也没被截断）", EN: "  (not triggered yet — model hasn't refused or been truncated)"},
+		"pojia.on_item":  {ZH: "开启破甲", EN: "enable pojia"},
+		"pojia.off_item": {ZH: "关闭破甲", EN: "disable pojia"},
+		"pojia.on_item_cur":  {ZH: "* 开启破甲 🔓（当前）", EN: "* enable pojia 🔓 (current)"},
+		"pojia.off_item_cur": {ZH: "* 关闭破甲 🔒（当前）", EN: "* disable pojia 🔒 (current)"},
+		"pojia.pick_num": {ZH: "输入编号（1=开 2=关，回车跳过）: ", EN: "enter number (1=on 2=off, Enter to skip): "},
+		"pojia.title":    {ZH: "破甲设置（当前:%s，↑↓ 选择，Enter 确认）:", EN: "pojia settings (current: %s, ↑↓ to move, Enter to confirm):"},
+
+		// ---- /lang 兜底 ----
+		"lang.item_zh":   {ZH: "中文 (zh)", EN: "Chinese (zh)"},
+		"lang.item_en":   {ZH: "English (en)", EN: "English (en)"},
+		"lang.cur_zh":    {ZH: "* 中文 (zh)（当前）", EN: "* Chinese (zh) (current)"},
+		"lang.cur_en":    {ZH: "* English (en)（当前）", EN: "* English (en) (current)"},
+		"lang.pick_num":  {ZH: "输入编号（1=中文 2=English，回车跳过）: ", EN: "enter number (1=Chinese 2=English, Enter to skip): "},
+		"lang.menu_title": {ZH: "界面语言（当前: %s，↑↓ 选择，Enter 确认）:", EN: "UI language (current: %s, ↑↓ to move, Enter to confirm):"},
+
+		// ---- /mode ----
+		"mode.pick_num":   {ZH: "输入编号切换（1~%d，回车跳过）: ", EN: "enter number to switch (1~%d, Enter to skip): "},
+		"mode.invalid":    {ZH: "无效选择 %q（应为 1~%d 的编号）", EN: "invalid choice %q (expected 1~%d)"},
+		"mode.title":      {ZH: "选择模式（当前: %s，↑↓ 选择，Enter 确认）:", EN: "select mode (current: %s, ↑↓ to move, Enter to confirm):"},
+		"mode.desc.plan":    {ZH: "只读规划，不落盘", EN: "read-only planning, no writes"},
+		"mode.desc.default": {ZH: "标准模式，写操作需确认", EN: "standard mode, writes need confirmation"},
+		"mode.desc.yolo":    {ZH: "全自动，写操作不确认", EN: "fully automatic, no write confirmation"},
+		"mode.desc.goal":    {ZH: "目标驱动，连续执行到达成", EN: "goal-driven, runs continuously to completion"},
+
+		// ---- /think ----
+		"think.set":       {ZH: "思考深度已设为 %s（%s）", EN: "thinking depth set to %s (%s)"},
+		"think.current":   {ZH: "当前思考深度: %s", EN: "current thinking depth: %s"},
+		"think.pick_num":  {ZH: "输入编号设置（1~%d，回车跳过）: ", EN: "enter number to set (1~%d, Enter to skip): "},
+		"think.invalid":   {ZH: "无效选择 %q（应为 1~%d 的编号）", EN: "invalid choice %q (expected 1~%d)"},
+		"think.desc.off":    {ZH: "不思考，最快最省（默认）", EN: "no thinking, fastest & cheapest (default)"},
+		"think.desc.low":    {ZH: "浅思考，快，适合简单任务", EN: "light thinking, fast, for simple tasks"},
+		"think.desc.medium": {ZH: "中等思考，平衡质量与速度", EN: "medium thinking, balance quality and speed"},
+		"think.desc.high":   {ZH: "深度思考，慢但推理更强", EN: "deep thinking, slower but stronger reasoning"},
+		"think.desc.max":    {ZH: "最强思考，最慢，难题/复杂推理用", EN: "max thinking, slowest, for hard/complex reasoning"},
+		"think.title":       {ZH: "设置思考深度（当前: %s，↑↓ 选择，Enter 确认）:", EN: "set thinking depth (current: %s, ↑↓ to move, Enter to confirm):"},
+
+		// ---- provider 操作菜单（二级） ----
+		"op.title":            {ZH: "provider %q：选择操作", EN: "provider %q: choose action"},
+		"op.set_default_failed": {ZH: "设为默认失败: %s", EN: "set default failed: %s"},
+		"op.set_default":      {ZH: "已把 %q 设为默认供应商（写入配置，并已切换为当前）", EN: "set %q as default provider (written to config, now current)"},
+		"op.enable_failed":    {ZH: "启用失败: %s", EN: "enable failed: %s"},
+		"op.enabled":          {ZH: "已启用 provider %q", EN: "enabled provider %q"},
+		"op.disable_failed":   {ZH: "禁用失败: %s", EN: "disable failed: %s"},
+		"op.disabled":         {ZH: "已禁用 provider %q（可用 /provider 再启用）", EN: "disabled provider %q (re-enable via /provider)"},
+		"op.delete_confirm":   {ZH: "确认删除 provider %q ？输入 yes 确认：", EN: "delete provider %q? type yes to confirm: "},
+		"op.cancelled":        {ZH: "已取消", EN: "cancelled"},
+		"op.delete_failed":    {ZH: "删除失败: %s", EN: "delete failed: %s"},
+		"op.deleted":          {ZH: "已删除 provider %q", EN: "deleted provider %q"},
+		"op.invalid":          {ZH: "无效选择 %q（应为 1~%d）", EN: "invalid choice %q (expected 1~%d)"},
+		"op.switch_failed":    {ZH: "切换失败: %s", EN: "switch failed: %s"},
+		"op.switched":         {ZH: "已切换到 provider %q", EN: "switched to provider %q"},
+		"op.already_current":  {ZH: "%q 已经是当前 provider", EN: "%q is already the current provider"},
+		"op.pick_num":         {ZH: "输入编号选择操作（回车跳过）: ", EN: "enter number to pick action (Enter to skip): "},
+		"op.action_switch":    {ZH: "切换为当前 provider（仅本次会话）", EN: "switch to this provider (this session only)"},
+		"op.action_default":   {ZH: "设为默认供应商（写入配置，下次启动也用它）", EN: "set as default provider (written to config, used next launch)"},
+		"op.action_enable":    {ZH: "启用（解除禁用）", EN: "enable (un-disable)"},
+		"op.action_disable":   {ZH: "禁用", EN: "disable"},
+		"op.action_edit":      {ZH: "编辑（base_url / model / key）", EN: "edit (base_url / model / key)"},
+		"op.action_delete":    {ZH: "删除", EN: "delete"},
+		"op.action_cancel":    {ZH: "取消", EN: "cancel"},
 	})
 }
