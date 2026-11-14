@@ -1324,3 +1324,37 @@ func TestUnknownCmdZH(t *testing.T) {
 		t.Errorf("zh 下应为中文未知命令，实际:\n%s", stripANSI(out.String()))
 	}
 }
+// en 下 /model 拉取提示与菜单标题应为英文。
+func TestModelMenuI18n(t *testing.T) {
+	i18n.SetLang("en")
+	defer i18n.SetLang("zh")
+	fs := &fakeSession{mode: "default", boundary: "workspace",
+		modelBaseURL: "https://x/v1",
+		fetchModelsResult: []string{"m1", "m2"}}
+	r, out := newTestREPL(fs, "/model\n/quit\n")
+	var seenTitle string
+	r.menuFn = func(title string, options []string, def int) (int, bool) {
+		seenTitle = title
+		return 0, true
+	}
+	r.Loop(context.Background())
+	if !strings.Contains(seenTitle, "select model") {
+		t.Errorf("en 下菜单标题应为英文 select model，实际: %q", seenTitle)
+	}
+	_ = out
+}
+
+// en 下 /provider 列表标题应为英文。
+func TestProviderListI18n(t *testing.T) {
+	i18n.SetLang("en")
+	defer i18n.SetLang("zh")
+	fs := &fakeSession{mode: "default", boundary: "workspace",
+		providerList: []ProviderEntry{{Name: "a", Current: true, Model: "m", BaseURL: "https://a"}}}
+	r, out := newTestREPL(fs, "/provider\n/quit\n")
+	r.menuFn = func(title string, options []string, def int) (int, bool) { return 0, false }
+	r.Loop(context.Background())
+	got := stripANSI(out.String())
+	if !strings.Contains(got, "configured providers:") {
+		t.Errorf("en 下应为 configured providers:，实际:\n%s", got)
+	}
+}

@@ -1111,19 +1111,18 @@ func (r *REPL) modelSelectFlow() {
 	}
 
 	// 拉当前供应商的模型列表。
-	fmt.Fprint(r.out, style.FG(style.Muted,
-		"正在拉取模型列表（"+st.BaseURL+"）…（不支持 /models 或较慢时退回手输）"))
+	fmt.Fprint(r.out, style.FG(style.Muted, i18n.Tf("model.fetching", st.BaseURL)))
 	r.out.Flush()
 	r.render()
 	models, err := r.Sess.FetchModels(st.BaseURL, st.APIKey)
 	if err != nil || len(models) == 0 {
 		r.emitln()
 		if err != nil {
-			r.emitf("%s\n", style.FG(style.Warn, "拉取模型列表失败："+err.Error()))
+			r.emitf("%s\n", style.FG(style.Warn, i18n.Tf("model.fetch_failed", err.Error())))
 		} else {
-			r.emitf("%s\n", style.FG(style.Warn, "网关返回空模型列表。"))
+			r.emitf("%s\n", style.FG(style.Warn, i18n.T("model.empty_list")))
 		}
-		r.emitf("%s\n", style.FG(style.Muted, "改为手动输入模型名（回车保持当前值 " + st.Model + "）。"))
+		r.emitf("%s\n", style.FG(style.Muted, i18n.Tf("model.manual_input", st.Model)))
 		r.render()
 		m, ferr := r.askFieldDefault("model", st.Model)
 		if ferr != nil || strings.TrimSpace(m) == "" {
@@ -1152,13 +1151,13 @@ func (r *REPL) modelSelectFlow() {
 	for i, m := range ordered {
 		if m == st.Model {
 			curIdx = i
-			opts = append(opts, fmt.Sprintf("* %-32s（当前）", m))
+			opts = append(opts, i18n.Tf("model.cur_mark", m))
 		} else {
 			opts = append(opts, fmt.Sprintf("  %-32s", m))
 		}
 	}
 
-	title := fmt.Sprintf("选择模型（供应商 %s，↑↓ 选择，Enter 确认）:", st.Current)
+	title := i18n.Tf("model.title", st.Current)
 	if idx, ok := r.menu(title, opts, curIdx); ok {
 		if idx < 0 || idx >= len(ordered) {
 			return
@@ -1168,8 +1167,8 @@ func (r *REPL) modelSelectFlow() {
 	}
 
 	// 兜底：数字选择。
-	fmt.Fprintf(r.out, "供应商 %s 的模型（当前 %s）:\n",
-		style.FG(style.Accent, st.Current), st.Model)
+	fmt.Fprintf(r.out, "%s\n",
+		i18n.Tf("model.list_header", style.FG(style.Accent, st.Current), st.Model))
 	for i, m := range ordered {
 		line := fmt.Sprintf("%d) %s", i+1, m)
 		if m == st.Model {
@@ -1178,8 +1177,7 @@ func (r *REPL) modelSelectFlow() {
 			fmt.Fprintln(r.out, "  "+line)
 		}
 	}
-	fmt.Fprint(r.out, style.FG(style.Muted,
-		fmt.Sprintf("输入编号切换（1~%d，回车跳过）: ", len(ordered))))
+	fmt.Fprint(r.out, style.FG(style.Muted, i18n.Tf("model.pick_num", len(ordered))))
 	r.out.Flush()
 	var ans string
 	if err := r.readAnswer(&ans); err != nil {
@@ -1193,7 +1191,7 @@ func (r *REPL) modelSelectFlow() {
 	n, perr := strconv.Atoi(ans)
 	if perr != nil || n < 1 || n > len(ordered) {
 		fmt.Fprintf(r.out, "%s\n", style.FG(style.Error,
-			fmt.Sprintf("无效选择 %q（应为 1~%d 的编号）", ans, len(ordered))))
+			i18n.Tf("model.invalid", ans, len(ordered))))
 		r.out.Flush()
 		return
 	}
@@ -1217,13 +1215,13 @@ func (r *REPL) applyModel(model string) {
 		return
 	}
 	if err := r.Sess.SetModel(model); err != nil {
-		fmt.Fprintf(r.out, "%s\n", style.FG(style.Error, "切换模型失败: "+err.Error()))
+		fmt.Fprintf(r.out, "%s\n", style.FG(style.Error, i18n.Tf("model.switch_failed", err.Error())))
 		r.out.Flush()
 		return
 	}
 	ns := r.Sess.ModelStatus()
 	fmt.Fprintf(r.out, "%s\n", style.FG(style.Accent,
-		fmt.Sprintf("已切换模型为 %s（供应商 %s）", ns.Model, ns.Current)))
+		i18n.Tf("model.switched", ns.Model, ns.Current)))
 	r.syncBarStatic()
 	if r.scr != nil {
 		r.scr.status = renderBottomBar(r.bar)
@@ -1584,16 +1582,16 @@ func (r *REPL) handleProvider(parts []string) {
 				mark, p.Name, p.Model, p.BaseURL, keyState))
 		}
 		addIdx := len(opts) // "新增"项的下标
-		opts = append(opts, "+ 新增供应商（填写 base_url / model / key）")
+		opts = append(opts, i18n.T("prov.add_item"))
 
 		if len(list) == 0 {
-			fmt.Fprintln(r.out, style.FG(style.Muted, "尚未配置任何 provider。"))
+			fmt.Fprintln(r.out, style.FG(style.Muted, i18n.T("prov.none")))
 		} else {
-			fmt.Fprintln(r.out, style.FG(style.Accent, "已配置的 provider:"))
+			fmt.Fprintln(r.out, style.FG(style.Accent, i18n.T("prov.list_header")))
 		}
 
 		// 优先走逐键 ↑↓ 菜单。不可用则退回数字输入。
-		if idx, ok := r.menu("选择要切换的 provider，或新增（当前标 *）:", opts, curIdx); ok {
+		if idx, ok := r.menu(i18n.T("prov.select_title"), opts, curIdx); ok {
 			if idx == addIdx {
 				r.providerAddFlow("") // 菜单新增：先问名字
 				return
@@ -1611,8 +1609,7 @@ func (r *REPL) handleProvider(parts []string) {
 				fmt.Fprintln(r.out, line)
 			}
 		}
-		fmt.Fprint(r.out, style.FG(style.Muted,
-			fmt.Sprintf("输入编号切换/新增（1~%d，回车跳过）: ", len(opts))))
+		fmt.Fprint(r.out, style.FG(style.Muted, i18n.Tf("prov.pick_num", len(opts))))
 		r.out.Flush()
 		var ans string
 		if err := r.readAnswer(&ans); err != nil {
@@ -1637,25 +1634,25 @@ func (r *REPL) handleProvider(parts []string) {
 
 	case "add":
 		if len(parts) < 3 {
-			fmt.Fprintln(r.out, "用法: /provider add <名字>")
+			fmt.Fprintln(r.out, i18n.T("prov.usage_add"))
 			return
 		}
 		r.providerAddFlow(parts[2])
 
 	case "rm", "remove", "del", "delete":
 		if len(parts) < 3 {
-			fmt.Fprintln(r.out, "用法: /provider rm <名字>")
+			fmt.Fprintln(r.out, i18n.T("prov.usage_rm"))
 			return
 		}
 		name := parts[2]
 		if err := r.Sess.RemoveProvider(name); err != nil {
-			fmt.Fprintf(r.out, "%s\n", style.FG(style.Error, "删除失败: "+err.Error()))
+			fmt.Fprintf(r.out, "%s\n", style.FG(style.Error, i18n.Tf("prov.remove_failed", err.Error())))
 			return
 		}
-		fmt.Fprintf(r.out, "%s\n", style.FG(style.Accent, fmt.Sprintf("已删除 provider %q 的配置。", name)))
+		fmt.Fprintf(r.out, "%s\n", style.FG(style.Accent, i18n.Tf("prov.removed", name)))
 
 	default:
-		fmt.Fprintln(r.out, "用法: /provider [add <名字>|rm <名字>]")
+		fmt.Fprintln(r.out, i18n.T("prov.usage"))
 	}
 }
 
@@ -1704,7 +1701,7 @@ func (r *REPL) providerActions(list []ProviderEntry, idx int) {
 		for i, l := range labels {
 			fmt.Fprintf(r.out, "%d) %s\n", i+1, l)
 		}
-		fmt.Fprint(r.out, style.FG(style.Muted, "输入编号选择操作（回车跳过）: "))
+		fmt.Fprint(r.out, style.FG(style.Muted, i18n.T("prov.select_action")))
 		r.out.Flush()
 		var ans string
 		if err := r.readAnswer(&ans); err != nil {

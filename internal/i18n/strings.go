@@ -50,5 +50,32 @@ func init() {
 		"msg.mode_set":        {ZH: "模式已切换为 %s", EN: "mode switched to %s"},
 		"msg.on":              {ZH: "开", EN: "on"},
 		"msg.off":             {ZH: "关", EN: "off"},
+
+		// ---- /model 菜单 ----
+		"model.fetching":       {ZH: "正在拉取模型列表（%s）…（不支持 /models 或较慢时退回手输）", EN: "fetching model list (%s)… (falls back to manual input if /models unsupported/slow)"},
+		"model.fetch_failed":   {ZH: "拉取模型列表失败：%s", EN: "failed to fetch model list: %s"},
+		"model.empty_list":     {ZH: "网关返回空模型列表。", EN: "gateway returned an empty model list."},
+		"model.manual_input":   {ZH: "改为手动输入模型名（回车保持当前值 %s）。", EN: "switching to manual model input (Enter keeps current %s)."},
+		"model.cur_mark":       {ZH: "* %-32s（当前）", EN: "* %-32s (current)"},
+		"model.title":          {ZH: "选择模型（供应商 %s，↑↓ 选择，Enter 确认）:", EN: "select model (provider %s, ↑↓ to move, Enter to confirm):"},
+		"model.list_header":    {ZH: "供应商 %s 的模型（当前 %s）:", EN: "models of provider %s (current %s):"},
+		"model.pick_num":       {ZH: "输入编号切换（1~%d，回车跳过）: ", EN: "enter number to switch (1~%d, Enter to skip): "},
+		"model.invalid":        {ZH: "无效选择 %q（应为 1~%d 的编号）", EN: "invalid choice %q (expected 1~%d)"},
+		"model.switched":       {ZH: "已切换模型为 %s（供应商 %s）", EN: "model switched to %s (provider %s)"},
+		"model.switch_failed":  {ZH: "切换模型失败: %s", EN: "failed to switch model: %s"},
+
+		// ---- /provider 菜单 ----
+		"prov.usage":          {ZH: "用法: /provider [add <名字>|rm <名字>]", EN: "usage: /provider [add <name>|rm <name>]"},
+		"prov.select_action":  {ZH: "输入编号选择操作（回车跳过）: ", EN: "enter number to pick action (Enter to skip): "},
+		"prov.num_hint":       {ZH: "输入编号切换 provider（回车跳过）: ", EN: "enter number to switch provider (Enter to skip): "},
+		"prov.add_item":       {ZH: "+ 新增供应商（填写 base_url / model / key）", EN: "+ add provider (enter base_url / model / key)"},
+		"prov.none":           {ZH: "尚未配置任何 provider。", EN: "no provider configured yet."},
+		"prov.list_header":    {ZH: "已配置的 provider:", EN: "configured providers:"},
+		"prov.select_title":   {ZH: "选择要切换的 provider，或新增（当前标 *）:", EN: "select a provider to switch, or add one (current marked *):"},
+		"prov.pick_num":       {ZH: "输入编号切换/新增（1~%d，回车跳过）: ", EN: "enter number to switch/add (1~%d, Enter to skip): "},
+		"prov.usage_add":      {ZH: "用法: /provider add <名字>", EN: "usage: /provider add <name>"},
+		"prov.usage_rm":       {ZH: "用法: /provider rm <名字>", EN: "usage: /provider rm <name>"},
+		"prov.remove_failed":  {ZH: "删除失败: %s", EN: "remove failed: %s"},
+		"prov.removed":        {ZH: "已删除 provider %q 的配置。", EN: "removed provider config %q."},
 	})
 }
