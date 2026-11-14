@@ -271,6 +271,16 @@ func setKey(cfg *Config, section, key, val, path string, ln int) error {
 			cur.Prefix = val
 		case "enabled":
 			cur.Enabled = val == "true" || val == "1"
+		case "env":
+			// 内联表：env = { KEY = "VALUE", KEY2 = "${ENV_VAR}" }
+			// docs/09 §3 承诺支持（如 GITHUB_TOKEN）。此前解析器只有结构体字段
+			// 却没有任何 case 读取 env，导致**配置里写的 env 永远读不进来**——
+			// MCP server 拿不到它需要的令牌/缓存路径，连接失败还看不出原因。
+			m, perr := parseInlineEnv(val)
+			if perr != nil {
+				return fmt.Errorf("%s:%d mcp.servers.env 解析失败: %w", path, ln, perr)
+			}
+			cur.Env = m
 		default:
 			return fmt.Errorf("%s:%d 未知配置项 %q（检查拼写）", path, ln, "mcp.servers."+key)
 		}
@@ -404,8 +414,89 @@ func parseArray(s string) []string {
 	return out
 }
 
-// ApplyFileForTest 供其他包的测试读取配置文件（里程碑 160）。
+// parseInlineEnv 解析内联表 env = { KEY = "VALUE", KEY2 = "${ENV_VAR}" }。
 //
+// 支持：
+//   - 基本形式 KEY = "VALUE"
+//   - ${VAR} 形式的**环境变量展开**（取 os.Getenv；未设置则空串）
+//   - 未加引号的值也接受
+//   - 空表 {} → nil
+//
+// 为什么需要展开：docs/09 的示例正是
+// `env = { GITHUB_TOKEN = "${GITHUB_TOKEN}" }`——把宿主的令牌透传给 server，
+// 而不是把令牌硬编码进配置文件。这是凭据处理的正确姿势。
+func parseInlineEnv(s string) (map[string]string, error) {
+	s = strings.TrimSpace(s)
+	s = strings.TrimPrefix(s, "{")
+	s = strings.TrimSuffix(s, "}")
+	if strings.TrimSpace(s) == "" {
+		return nil, nil
+	}
+	out := map[string]string{}
+	// 按顶层逗号切分（值里若含逗号会被引号包住，这里简单按逗号切再还原引号，
+	// 足够覆盖 env 的常见用法；值内包含裸逗号的情况极少且可用引号规避）。
+	for _, pair := range splitTopLevel(s, ',') {
+		p := strings.TrimSpace(pair)
+		if p == "" {
+			continue
+		}
+		eq := strings.IndexByte(p, '=')
+		if eq < 0 {
+			return nil, fmt.Errorf("环境变量项缺少 = : %q", p)
+		}
+		k := strings.TrimSpace(p[:eq])
+		v := strings.TrimSpace(p[eq+1:])
+		v = strings.Trim(v, `"'`)
+		k = strings.Trim(k, `"'`)
+		if k == "" {
+			return nil, fmt.Errorf("环境变量名为空: %q", p)
+		}
+		out[k] = expandEnvRefs(v)
+	}
+	if len(out) == 0 {
+		return nil, nil
+	}
+	return out, nil
+}
+
+// splitTopLevel 按 sep 切分，但忽略被单/双引号包裹的 sep。
+func splitTopLevel(s string, sep byte) []string {
+	var parts []string
+	var cur strings.Builder
+	var quote byte
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if quote != 0 {
+			cur.WriteByte(c)
+			if c == quote {
+				quote = 0
+			}
+			continue
+		}
+		switch c {
+		case '"', '\'':
+			quote = c
+			cur.WriteByte(c)
+		case sep:
+			parts = append(parts, cur.String())
+			cur.Reset()
+		default:
+			cur.WriteByte(c)
+		}
+	}
+	parts = append(parts, cur.String())
+	return parts
+}
+
+// expandEnvRefs 展开 ${VAR} / $VAR 形式的环境变量引用。
+func expandEnvRefs(s string) string {
+	if !strings.Contains(s, "$") {
+		return s
+	}
+	return os.Expand(s, func(k string) string { return os.Getenv(k) })
+}
+
+// ApplyFileForTest 供其他包的测试读取配置文件（里程碑 160）。//
 // applyFile 是包内函数，cmd/happy 的测试需要验证"配置解析后的状态"，
 // 但它无法直接调用。这里开一个最小出口，只在测试语境用。
 func ApplyFileForTest(cfg *Config, path string) error { return applyFile(cfg, path) }
