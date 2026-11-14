@@ -14,6 +14,7 @@ import (
 
 	"happy-agent/internal/core"
 	"happy-agent/internal/i18n"
+	"happy-agent/internal/logx"
 	"happy-agent/internal/tui/style"
 )
 
@@ -119,13 +120,13 @@ type ProviderEntry struct {
 
 // ModelStatusInfo 是 /model 命令的展示数据。
 type ModelStatusInfo struct {
-	Current    string   // 当前 provider 名
-	Model      string   // 当前模型
-	BaseURL    string   // 当前网关地址
-	APIKey     string   // 当前供应商的 key（/model 拉模型列表用；可能由 env 解析而来）
-	Choices    []string // 可切换的 provider 名（含当前，/provider 用）
-	Switchable bool     // false 表示无法切换（单 provider 场景/未接线）
-	ContextSize int     // 上下文窗口大小（0 表示未配置，底栏占比显示为 n/a）
+	Current     string   // 当前 provider 名
+	Model       string   // 当前模型
+	BaseURL     string   // 当前网关地址
+	APIKey      string   // 当前供应商的 key（/model 拉模型列表用；可能由 env 解析而来）
+	Choices     []string // 可切换的 provider 名（含当前，/provider 用）
+	Switchable  bool     // false 表示无法切换（单 provider 场景/未接线）
+	ContextSize int      // 上下文窗口大小（0 表示未配置，底栏占比显示为 n/a）
 }
 
 // PendingChange 是一条待回滚的改动（/diff 展示用）。
@@ -253,6 +254,41 @@ func (r *REPL) emitln(a ...interface{}) {
 }
 
 // EventSink 返回事件处理器。
+// logEvent 把 UI 事件写入文件日志（docs/08 §5）。
+//
+// 与 cmd/happy 单次任务路径的 logEvent 语义一致：只记有诊断价值的事件，
+// 跳过 token 流。两条渲染路径都调用它，避免"只接一条路径"的老问题。
+func logEvent(e core.Event) {
+	switch e.Kind {
+	case core.EvToolStart:
+		logx.Info("工具调用开始", "工具", e.ToolStart.Name, "轮次", e.Turn)
+	case core.EvToolEnd:
+		logx.Info("工具调用结束", "工具", e.ToolEnd.Name,
+			"退出码", e.ToolEnd.ExitCode, "错误", e.ToolEnd.IsError)
+	case core.EvCompacted:
+		n := 0
+		if e.Text != nil {
+			n = len([]rune(e.Text.Delta))
+		}
+		logx.Info("上下文压缩", "轮次", e.Turn, "摘要字数", n)
+	case core.EvPojiaInjected:
+		preview := ""
+		if e.Text != nil {
+			preview = clipRunes(e.Text.Delta, 40)
+		}
+		logx.Info("破甲注入", "轮次", e.Turn, "预览", preview)
+	case core.EvTurnFinished:
+		if e.Finished != nil {
+			logx.Info("回轮结束", "原因", e.Finished.Reason,
+				"输入token", e.Finished.InputTokens, "输出token", e.Finished.OutputTokens)
+		}
+	case core.EvError:
+		if e.Err != nil {
+			logx.Error("事件错误", "错误", e.Err.Error())
+		}
+	}
+}
+
 func (r *REPL) EventSink() func(core.Event) {
 	streaming := false
 	lastTool := ""
@@ -275,6 +311,7 @@ func (r *REPL) EventSink() func(core.Event) {
 		}
 		// 备用屏下每个事件后重绘一帧。
 		defer r.render()
+		logEvent(e)
 		switch e.Kind {
 		case core.EvTextDelta:
 			if e.Text != nil && e.Text.Delta != "" {
@@ -652,6 +689,7 @@ func (r *REPL) exitBottomBar() {
 // 设置正确，但底栏就是不显示）。改为**纯绝对定位**：
 //   - \x1b[H;1H 定位到底行 H 画底栏；
 //   - 画完显式回到滚动区底部 H-1 行首（主输出就在那里继续），不依赖保存恢复。
+//
 // screenStatusText 生成备用屏状态栏文本（1~2 行，行间用 \n 分隔）。
 func (r *REPL) screenStatusText() string {
 	lines := renderBarLines(r.bar, r.termWidth)
@@ -1011,6 +1049,7 @@ func (r *REPL) handleCommand(cmd string) bool {
 //	/provider                 列出全部 provider
 //	/provider add <名字>      交互式新增（base_url / model / key 或 key_env）
 //	/provider rm <名字>       删除（不能删当前在用的）
+//
 // applyMode 是切换模式的统一入口（带参 /mode 与菜单选择都走这里）。
 // extra 是 /mode goal 后面跟着的判据词（可为空）。
 func (r *REPL) applyMode(mode string, extra []string) {
@@ -1160,7 +1199,7 @@ func (r *REPL) modelSelectFlow() {
 	if st.BaseURL == "" {
 		fmt.Fprintln(r.out, style.FG(style.Muted,
 			"（当前供应商没有网关地址，改为手动输入模型名）"))
-		m, err := r.askField("model（如 "+st.Model+"）")
+		m, err := r.askField("model（如 " + st.Model + "）")
 		if err != nil || strings.TrimSpace(m) == "" {
 			r.out.Flush()
 			return
@@ -1478,6 +1517,7 @@ func (r *REPL) sessionsSelectFlow() {
 	}
 
 	fmt.Fprintln(r.out, style.FG(style.Muted, i18n.T("sess.list_header")))
+	fmt.Fprintln(r.out, style.FG(style.Muted, i18n.T("sess.prefix_hint")))
 	if idx, ok := r.menu(i18n.T("sess.select_title"), opts, 0); ok {
 		if idx < 0 || idx >= len(list) {
 			return

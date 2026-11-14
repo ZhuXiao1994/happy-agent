@@ -47,9 +47,9 @@ type fakeSession struct {
 	lastFetchURL      string
 	lastFetchKey      string
 	// /provider 二级菜单（禁用/编辑）。
-	disableErr error
-	updateErr  error
-	defaultErr error
+	disableErr      error
+	updateErr       error
+	defaultErr      error
 	lastUpdateEntry ProviderEntry
 	lang            string
 	// /compact 测试用。
@@ -97,9 +97,9 @@ func (f *fakeSession) DeleteSessions(prefixes []string) ([]string, error) {
 	f.commands = append(f.commands, "DeleteSessions:"+strings.Join(prefixes, ","))
 	return prefixes, nil
 }
-func (f *fakeSession) Resume(prefix string) error      { return f.resumeErr }
-func (f *fakeSession) SetGoalObjective(obj string)     { f.commands = append(f.commands, "SetGoal:"+obj) }
-func (f *fakeSession) PojiaStats() PojiaStatsInfo      { return PojiaStatsInfo{} }
+func (f *fakeSession) Resume(prefix string) error  { return f.resumeErr }
+func (f *fakeSession) SetGoalObjective(obj string) { f.commands = append(f.commands, "SetGoal:"+obj) }
+func (f *fakeSession) PojiaStats() PojiaStatsInfo  { return PojiaStatsInfo{} }
 
 func (f *fakeSession) ModelStatus() ModelStatusInfo {
 	return ModelStatusInfo{
@@ -325,6 +325,21 @@ func TestREPLHintsReferenceRealCommands(t *testing.T) {
 	}
 }
 
+// /sessions 列表要提示"可复制 id 前缀直接 /resume"（可用性缺口，模型 13 记录）。
+func TestREPLSessionsShowsPrefixHint(t *testing.T) {
+	fs := &fakeSession{mode: "default", boundary: "workspace",
+		sessions: []SessionInfo{{ID: "20260101-000000-abcd", Updated: "01-01 00:00", Turns: 2}}}
+	r, out := newTestREPL(fs, "/sessions\n/quit\n")
+	r.Loop(context.Background())
+	got := stripANSI(out.String())
+	if !strings.Contains(got, "/resume") {
+		t.Errorf("会话列表应提示可用 /resume <前缀> 恢复，实际:\n%s", got)
+	}
+	if !strings.Contains(got, "前缀") {
+		t.Errorf("应提示可复制前缀，实际:\n%s", got)
+	}
+}
+
 // /undo 的三条分支都要能走到。
 //
 // 里程碑 150：fakeSession.Undo 原来固定返回 (0, nil)，
@@ -478,7 +493,7 @@ func TestREPLUndoTotalFailure(t *testing.T) {
 func TestREPLModelShowsStatus(t *testing.T) {
 	fs := &fakeSession{mode: "default", boundary: "workspace",
 		modelProv: "opendesign", modelName: "deepseek-v4.1-flash",
-		lastFetchURL: "https://amr/v1",
+		lastFetchURL:      "https://amr/v1",
 		fetchModelsResult: []string{"deepseek-chat", "deepseek-v4.1-flash"}}
 	fs.modelBaseURL = "https://amr/v1"
 	r, out := newTestREPL(fs, "/model\n/quit\n")
@@ -524,8 +539,8 @@ func TestREPLModelSwitches(t *testing.T) {
 func TestREPLModelFetchFallback(t *testing.T) {
 	fs := &fakeSession{mode: "default", boundary: "workspace",
 		modelProv: "opendesign", modelName: "cur-model",
-		modelBaseURL:      "https://amr/v1",
-		fetchModelsErr:    errors.New("网络不通")}
+		modelBaseURL:   "https://amr/v1",
+		fetchModelsErr: errors.New("网络不通")}
 	r, out := newTestREPL(fs, "/model\nmanual-model\n/quit\n")
 	r.Loop(context.Background())
 
@@ -774,7 +789,7 @@ func TestREPLProviderActionEnable(t *testing.T) {
 // 编辑 provider 改 model 后，应探测该模型的上下文窗口并写入 ContextSize。
 func TestREPLProviderEditProbesContextSize(t *testing.T) {
 	fs := &fakeSession{mode: "default", boundary: "workspace",
-		providerList: []ProviderEntry{{Name: "a", Current: true, Model: "old-m", BaseURL: "https://a"}},
+		providerList:      []ProviderEntry{{Name: "a", Current: true, Model: "old-m", BaseURL: "https://a"}},
 		fetchModelsResult: []string{"old-m", "new-m"},
 		modelCaps:         map[string]int{"new-m": 1048000}}
 	// 选第 1 项 a → 菜单 3 编辑 → base_url 保持 → key 保持 → model 选 3(new-m)
@@ -789,7 +804,7 @@ func TestREPLProviderEditProbesContextSize(t *testing.T) {
 // 探针拿不到（网关无 caps）时 ContextSize 为 0，不影响保存。
 func TestREPLProviderEditNoCapsKeepsZero(t *testing.T) {
 	fs := &fakeSession{mode: "default", boundary: "workspace",
-		providerList: []ProviderEntry{{Name: "a", Current: true, Model: "old-m", BaseURL: "https://a"}},
+		providerList:      []ProviderEntry{{Name: "a", Current: true, Model: "old-m", BaseURL: "https://a"}},
 		fetchModelsResult: []string{"old-m", "new-m"},
 		modelCaps:         map[string]int{}} // new-m 无 caps
 	r, _ := newTestREPL(fs, "/provider\n1\n3\n\n\n3\n/quit\n")
@@ -1308,6 +1323,7 @@ func TestREPLLangMenuFallsBackToNumber(t *testing.T) {
 		t.Errorf("数字 2 应切英文，实际 %q（输出:\n%s）", fs.lang, stripANSI(out.String()))
 	}
 }
+
 // 切英文后 helpText 与联想列表应显示英文说明。
 func TestHelpAndSuggestI18n(t *testing.T) {
 	i18n.SetLang("en")
@@ -1337,6 +1353,7 @@ func TestHelpZHDefault(t *testing.T) {
 		t.Errorf("中文 helpText 应为中文，实际:\n%s", h)
 	}
 }
+
 // en 下未知命令提示应为英文。
 func TestUnknownCmdI18n(t *testing.T) {
 	i18n.SetLang("en")
@@ -1363,12 +1380,13 @@ func TestUnknownCmdZH(t *testing.T) {
 		t.Errorf("zh 下应为中文未知命令，实际:\n%s", stripANSI(out.String()))
 	}
 }
+
 // en 下 /model 拉取提示与菜单标题应为英文。
 func TestModelMenuI18n(t *testing.T) {
 	i18n.SetLang("en")
 	defer i18n.SetLang("zh")
 	fs := &fakeSession{mode: "default", boundary: "workspace",
-		modelBaseURL: "https://x/v1",
+		modelBaseURL:      "https://x/v1",
 		fetchModelsResult: []string{"m1", "m2"}}
 	r, out := newTestREPL(fs, "/model\n/quit\n")
 	var seenTitle string
@@ -1397,6 +1415,7 @@ func TestProviderListI18n(t *testing.T) {
 		t.Errorf("en 下应为 configured providers:，实际:\n%s", got)
 	}
 }
+
 // en 下 /sessions 空列表、/diff 空、/undo 空、/resume 用法 应为英文。
 func TestSessionsSnapshotI18n(t *testing.T) {
 	i18n.SetLang("en")
@@ -1415,6 +1434,7 @@ func TestSessionsSnapshotI18n(t *testing.T) {
 		t.Errorf("en /diff 空应为英文，实际:\n%s", got)
 	}
 }
+
 // en 下 provider 新增流程提示应为英文（走菜单"新增"，第一问是名字）。
 func TestProviderAddI18n(t *testing.T) {
 	i18n.SetLang("en")
@@ -1432,6 +1452,7 @@ func TestProviderAddI18n(t *testing.T) {
 		t.Errorf("en 下 provider 新增名字提示应为英文，实际:\n%s", got)
 	}
 }
+
 // en 下 /pojia stats、/think 提示、provider 操作菜单标题应为英文。
 func TestMiscI18n(t *testing.T) {
 	i18n.SetLang("en")
