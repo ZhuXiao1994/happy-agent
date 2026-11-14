@@ -186,6 +186,67 @@ func splitSubcommands(c string) []string {
 	return out
 }
 
+// EnvVarPaths 从命令里提取"含环境变量引用、无法静态展开"的路径 token。
+//
+// 安全缺口（真实发现）：`javac -d "%TEMP%\build"` 里 %TEMP% 会被 shell 展开成
+// `C:\Users\...\AppData\Local\Temp`（工作区外），但 ExtractPaths 看到的是字面
+// `%TEMP%\build`——无盘符、被当成"工作区内相对路径"，从而绕过 workspace 边界。
+// 同类写法：cmd 的 %VAR%，PowerShell 的 $env:VAR / ${VAR}，bash 的 $VAR / ${VAR}。
+//
+// 这些 token 的真实落点无法在权限判定时确定，必须保守处理（见 pipeline.go）。
+func EnvVarPaths(cmd string) []string {
+	var out []string
+	for _, sub := range splitSubcommands(cmd) {
+		for _, tok := range splitQuoted(sub) {
+			t := strings.Trim(tok, `"'`)
+			if t == "" {
+				continue
+			}
+			if hasEnvVarRef(t) && looksLikePathToken(t) {
+				out = append(out, t)
+			}
+		}
+	}
+	return out
+}
+
+// hasEnvVarRef 判断 token 里是否含环境变量引用。
+func hasEnvVarRef(t string) bool {
+	// cmd：%VAR%
+	if strings.Contains(t, "%") {
+		// 至少要有一对 %...%；单个 % 不算（如 printf 格式串）。
+		if i := strings.Index(t, "%"); i >= 0 {
+			if j := strings.Index(t[i+1:], "%"); j >= 0 {
+				return true
+			}
+		}
+	}
+	// PowerShell：$env:VAR
+	if strings.Contains(strings.ToLower(t), "$env:") {
+		return true
+	}
+	// bash/PowerShell：$VAR 或 ${VAR}
+	if strings.Contains(t, "$") {
+		return true
+	}
+	return false
+}
+
+// looksLikePathToken 判断含变量的 token 是否像路径（而非纯变量引用/字符串）。
+// 只有带路径分隔符或变量后接路径片段的才算，避免把 `$x`、`%PATH%` 单变量误判。
+func looksLikePathToken(t string) bool {
+	// 含路径分隔符（\ 或 /），或含 . 结尾像文件名。
+	if strings.ContainsAny(t, `/\`) {
+		return true
+	}
+	// `%TEMP%.txt` 这种，含变量且带扩展名。
+	if hasEnvVarRef(t) && looksLikeFileName(t) {
+		return true
+	}
+	return false
+}
+
+
 // ExtractPaths 从命令里提取可能的文件路径参数（用于边界检查）。
 //
 // 背景（真实漏洞）：路径边界原本只作用于 Read/Edit/Write 等文件工具，
@@ -294,6 +355,13 @@ func looksLikeSwitchOrPattern(t string) bool {
 	if strings.Contains(t, "://") {
 		return true
 	}
+	// 正则转义序列（单反斜杠 + 元字符/转义字母）：
+	// 如 `\w+`、`\d{3}`、`\.git`、`\bword\b`。这些不是文件路径，常出现在
+	// grep/rg/Select-String/-match/-notmatch 的模式参数里。
+	// 真实路径不会长这样（根路径 `\Windows` 是 `\W` 后接小写普通字母，不命中）。
+	if isRegexEscapeToken(t) {
+		return true
+	}
 	// 带值的开关（/out:C:\x、-o:C:\x）：斜杠前是开关名，之后是路径。
 	// 这类 token **必须**继续往下当路径检查，不能排除。
 	if i := strings.Index(t, ":"); i > 0 && i <= 6 && !isDriveLetter(t) {
@@ -342,6 +410,46 @@ func looksLikeSwitchOrPattern(t string) bool {
 // isDriveLetter 判断是否是盘符形式（C:\ 或 C:/）。
 func isDriveLetter(t string) bool {
 	return len(t) >= 3 && t[1] == ':' && (t[2] == '\\' || t[2] == '/')
+}
+
+// isRegexEscapeToken 判断 token 是否是正则表达式片段（而非文件路径）。
+//
+// 背景（真实误判）：`grep "\w+" repl.go` 里 `\w+` 被 ExtractPaths 当成
+// Windows 路径（含反斜杠）抽出，Guard.Write 判越界 → 正常 grep 被"权限拒绝"。
+//
+// 判据（保守，只认明确的转义形态）：
+//   - 不能是盘符路径（C:\...）、不能是 UNC（\\server）、不能以 . 开头（.\x）
+//   - 含 `\X` 其中 X 是正则转义字母（w/W/d/D/s/S/b/B/A/Z/z）
+//     且该转义后紧跟正则元字符或结尾（如 `\w+`、`\d{3}`、`\b`），
+//     这样 `\node_modules`（\n 后是普通字母 o）不会被误判为路径而放行。
+func isRegexEscapeToken(t string) bool {
+	if t == "" || strings.HasPrefix(t, `\\`) || strings.HasPrefix(t, ".") || isDriveLetter(t) {
+		return false
+	}
+	// 逐字符找 `\X` 形态。
+	for i := 0; i+1 < len(t); i++ {
+		if t[i] != '\\' {
+			continue
+		}
+		next := t[i+1]
+		// 正则转义字母。
+		if strings.ContainsRune("wWdDsSbBAZz", rune(next)) {
+			// 转义后必须紧跟元字符或结尾，才是正则（排除 \node_modules 这类）。
+			after := byte(0)
+			if i+2 < len(t) {
+				after = t[i+2]
+			}
+			if after == 0 || strings.ContainsRune(`+*?[]{}().|^$`, rune(after)) {
+				return true
+			}
+			continue
+		}
+		// `\.` `\+` 这类转义普通元字符，也视为正则。
+		if strings.ContainsRune(`.+*?()[]{}|^$`, rune(next)) {
+			return true
+		}
+	}
+	return false
 }
 
 // isAlphaOnly 判断 s 是否全部是 ASCII 字母（开关名单词部分的判据）。

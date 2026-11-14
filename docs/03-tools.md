@@ -315,7 +315,7 @@ cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 
 ### 7.3 编码问题（Windows 特有）
 
-PowerShell 默认输出编码可能是 GBK/CP936。必须：
+PowerShell 默认输出编码可能是 GBK/CP936。先尽量让子进程输出 UTF-8：
 
 ```go
 cmd.Env = append(os.Environ(),
@@ -327,7 +327,13 @@ cmd.Env = append(os.Environ(),
 // $OutputEncoding = [Text.Encoding]::UTF8
 ```
 
-读取输出时**不要假设是 UTF-8**。用 `golang.org/x/text/encoding/simplifiedchinese` 做探测和回退，否则中文路径和中文错误信息全是乱码。
+但**不能假设一定拿到 UTF-8**——`cmd /c type`、老版 `findstr` 等工具无视上面的设置、照旧输出 GBK。读取输出时若发现不是合法 UTF-8，就做真实转码：
+
+- **实现**：`internal/tools/decode_windows.go` 调 Windows 自带 `MultiByteToWideChar`（codepage 936=GBK，失败退 54936=GB18030）把 ANSI 字节解成 UTF-16 再转 UTF-8。**零外部依赖**（stdlib `syscall`），符合项目红线，因此不再需要 `golang.org/x/text`。
+- **防误判**：GBK 对某些高位字节组合会宽松地映射到 Unicode 私用区（U+E000–U+F8FF），这是乱码而非中文，出现即判解码失败。
+- **回退**：解码失败时保留一段"这不是合法 UTF-8、请勿据此判断内容"的警告，而不是把乱码当真内容交给模型。
+- **非 Windows**：`decode_other.go` 为空桩（Unix 工具基本都输出 UTF-8）。
+- **测试**：单测 `s13_test.go`（GBK 解码为「中文」/ 乱码回退 / UTF-8 不动）+ 端到端 `gbk_e2e_test.go`（真跑 `cmd /c chcp 936 & echo 中文测试`，断言返回「中文测试」）。
 
 ### 7.4 交互式命令防护
 

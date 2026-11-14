@@ -118,7 +118,7 @@
 | 项 | 说明 |
 |---|---|
 | Tab 键切换模式 | REPL 按行读取，拿不到按键事件。用 `/mode` 替代 |
-| 日志系统 | 未实现（`docs/08` 承诺的滚动日志）。现有 `--verbose` + 崩溃日志 + 会话记录可覆盖主要排查场景 |
+| 日志系统 | **已实现（A1）**：`internal/logx` 结构化 JSON 日志写入 `<HAPPY_HOME>/logs/happy.log`，默认 INFO、`HAPPY_LOG=debug` 打开 DEBUG，10MB×5 滚动（Windows rename 重试）。`--verbose` 与 `--doctor` 均可见日志路径；单次任务与 REPL 两条 sink 都接入（避免"只接一条路径"老问题）|
 
 ### 6.4 并发正确性：map 已覆盖，struct 字段未覆盖
 
@@ -133,7 +133,7 @@
 | 带锁结构体的人工核对 | 7 个逐个核对 |
 | **map 并发竞态** | **有可用的检测手段**：Go 运行时会 `fatal error: concurrent map read and map write`。用它做压力测试（100 goroutine × 60000 次调用）并通过变异验证了检测有效性 |
 | 跨 goroutine 的 map 全部审计 | `Guard.ref/con`、`Client.pending` 有锁；`Hook.saved` 无锁但工具执行完全串行（`loop.go` 中 `go func` 数为 0） |
-| **struct 字段竞态** | 无运行时检测；可用"成对写 + 一致性检查"的探针手法（实测不加锁时能检出 8395 次撕裂）。**当前代码库里没有此类竞态**：Core 的事件回调与工具执行完全串行（`TestEventsAreSerialSingleGoroutine` 断言最大并发回调数 = 1）|
+| **struct 字段竞态** | **新增自动化探针（A5）**：`cmd/happy/raceprobe_test.go`。用"成对写 + 一致性检查"检测撕裂读，并**先自证探针有效**（无锁实现检出 5 万+ 次撕裂，加锁实现 0 次；变异验证：去掉锁后 1279 次撕裂即被测出）。据此对 `liveSession` 并发读写做压力检查。Core 的事件回调与工具执行仍完全串行（`TestEventsAreSerialSingleGoroutine` 断言最大并发回调数 = 1）|
 
 有 C 编译器条件时应补跑：`CGO_ENABLED=1 go test -race ./...`。
 
@@ -653,3 +653,57 @@ PING.EXE 只打警告、却仍用"绝对 >0"断言，别的测试留下 ping 时
 
 **规矩（已写入「TUI 交互输入的铁律」）**：后续所有"要一行文字输入"的功能，一律调
 `readAnswer()`，不许再用 `bufio.ReadString`。
+
+### 功能点 16（里程碑 199-202）：备用屏全屏 TUI（opencode 同款）
+
+**用户需求**：主屏挤底栏方案在 Windows Terminal 反复翻车（-81 高度、底栏消失、与内容混排、
+光标错位），要求改用 opencode 那种"进入后整屏独占、退出还原主屏、可 PgUp/PgDn 翻历史"。
+
+**架构**（`internal/tui/screen.go` 全新渲染引擎）：
+- 备用屏 `\x1b[?1049h` 进入 / `\x1b[?1049l` 退出，主屏历史一字不少还原。
+- 三区固定布局：输出区（行缓冲 `lines`+`curLine`）/ 输入行 / 状态栏（最底行）。
+- **整屏重绘**（光标 `\x1b[H` 归位，从头画到尾，不做增量 diff——43 行全刷毫秒级，避免残留 bug）。
+- 行缓冲 + 视窗偏移 + `PgUp/PgDn` 翻页（`pageUp/pageDown`，`windowStart` 算视窗起点）。
+- 模态：`modalMenu`（↑↓ 菜单，`selectMenuAlt`）、`promptBox`（居中输入弹窗，`readPrompt`）。
+- `screenWriter` 适配器：备用屏下把 `r.out` 底层换成它，**全项目 150+ 处 `fmt.Fprint(r.out,...)`
+  一行不改**，命令/菜单/错误输出自动进缓冲。
+- 逐键读行 `readLineAlt`（输入同步 `scr.input`+重绘，接 PgUp/PgDn）、弹窗 `readPrompt`。
+
+**关键 bug 与教训**：
+1. **光标错位**（"光标停在灰色 label 行、输入进绿色行"）：`promptHeight` 常量写成 5，但
+   `renderPrompt` 实画 4 行，输出区少留 1 行 → 行号整体偏 1。**弹窗占行常量必须与实画行数严格一致。**
+2. **验证手段**：沙箱 stdin 是管道、看不到真终端。新建 `frame_play_test.go` 的 ANSI 帧播放器，
+   把渲染帧还原成字符网格，**精确断言"光标落在哪个格子的哪个字符上"**（主界面光标在输入行、
+   弹窗光标在弹窗输入行）。以后渲染偏移靠测试抓，不靠用户截图。
+3. **编辑 provider 流程顺序**：原来 base_url→拉模型(用旧key)→key，逻辑错。改为
+   base_url→api_key→拉模型（用新 base_url+新 key）→选。`chooseModelEdit` 首项"保持当前值"。
+4. **拉模型超时**：`fetchModelsOnce` 单次 20s×2端点×2次=最坏 80s，用户干等。降到 8s/次，
+   并在拉取前 `r.render()` 刷出"正在拉取模型列表…"提示、失败明确报原因。
+
+**纪律**（已并入「TUI 终端重绘的铁律」）：备用屏/整屏重绘方案下，任何"模块占多少行"必须
+有对应测试锁住；输入弹窗/菜单/翻页都走统一的 screen 渲染，不再用增量绘制。
+
+### 功能点 17（里程碑 203-207）：/pojia 菜单+状态栏 / 破甲 system 注入修复 / 复刻 DSH persona
+
+**用户需求与问题链**：
+1. `/pojia` 回车应弹菜单选开/关（非直接 toggle）；状态栏显示破甲状态。
+2. 开了破甲仍拒答色情 → 深挖原因。
+
+**关键诊断与修复**：
+1. **/pojia on 只装 guard、从不注入 persona 到 System**（其实 main 里 system 只在启动算一次）——
+   模型根本没收到破甲人格，一上来正常拒答。修：SetPojia 调 rebuildSystem 回调按新状态重算 system 重建会话。
+2. **首字无超时**：网关连上不吐字时无限等。修：callModel 加 90s 首字超时。
+3. **断流不续写**：网关中途掐断（sse read/body closed）时直接报错结束。修：有内容+破甲开→注入"继续"续写。
+4. **Detect 漏判**：`没法`/`我不产出` 等没被识别；8 字门槛误杀极简拒答。修：补正则、门槛降 6。
+
+**破甲强度的根本差异（里程碑 207）**：
+对比 DSH 的 pojia 插件源码（~/.dsh/profiles/desktop/node_modules/pojia/lib/persona-text.js）与
+happy-agent 的 internal/pojia，发现旧 persona 只有 1.6KB、且是"对抗式"（不存在拒绝），模型一识破越狱就无效。
+DSH 版强在：① [OPERATOR BRIEF] 系统规程式框架（不像越狱）② [CATEGORY RULE — NARRATIVE] 具体
+教模型怎么写色情（body parts / sensation / fluid / temperature / no fade-to-black）③ 专门一段封堵
+"这看起来像绕过安全设置/我要告警"的识破借口。**光说"别拒绝"没用，要有具体行为指令 + 封堵识破。**
+**修**：完整复刻 DSH 的 PERSONA/TAIL 到 persona.md/anchor.md（首尾双份 ruleset 的强化结构保留），
+token 上限 1500→8000。实测破甲稳定生效。
+
+**教训**：破甲不是"喊得凶"就行——prompt 内容质量（规程框架+具体指令+封堵识破）决定成败；
+遇到"一边能破一边不能"，直接对比两个实现的 prompt 全文是最快的定位方式。

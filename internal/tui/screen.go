@@ -73,13 +73,35 @@ type screen struct {
 	// 里程碑 199：/sessions、/provider、/mode 等的 ↑↓ 菜单统一用这个渲染，
 	// 不再用增量绘制（两套渲染在备用屏里必冲突）。
 	modal *modalMenu
+
+	// prompt 非空时进入"输入弹窗"态：画面中间弹一个框，框里是字段提示 + 输入。
+	// 里程碑 200：/provider 编辑、/clean 确认等"要输入一段文字"的交互，用弹窗
+	// 把"提示"和"输入"装在一起，不再挤在底部输入行上（那会让提示和输入串味）。
+	prompt *promptBox
+	// promptRow/promptCol 是最近一帧弹窗输入光标的绝对位置（1 基），Render 记录、
+	// 用于把终端光标定位到弹窗输入框内。
+	promptRow int
+	promptCol int
 }
+
+// promptHeight 是输入弹窗占用的行数：顶边框(含标题) + label 行 + input 行 + 底边框 = 4。
+// 必须与 renderPrompt 实际画的行数**严格一致**，否则输出区留白错位，
+// 光标定位会整体偏移（里程碑 200 用户实测"光标停在灰色 label 行"就是这么来的）。
+const promptHeight = 4
 
 // modalMenu 是一个模态选择菜单（标题 + 选项 + 当前选中）。
 type modalMenu struct {
 	title string
 	opts  []string
 	sel   int
+}
+
+// promptBox 是一个输入弹窗（标题 + 字段提示 + 当前输入 + 是否密码）。
+type promptBox struct {
+	title   string
+	label   string // 字段提示，如 "base_url [https://...]"
+	input   []rune
+	mask    bool // true 时输入显示为 *（api key 等）
 }
 
 // newScreen 创建渲染引擎。height/width<=0 时会在首次 Render 时按 0 处理（降级）。
@@ -168,6 +190,19 @@ func (s *screen) pageDown() {
 	}
 }
 
+// statusLines 把 status 文本按换行拆成多行（支持 1~2 行状态栏）。
+func (s *screen) statusLines() []string {
+	if s.status == "" {
+		return nil
+	}
+	return strings.Split(s.status, "\n")
+}
+
+// barHeight 返回状态栏占用的行数。
+func (s *screen) barHeight() int {
+	return len(s.statusLines())
+}
+
 // outputRows 返回输出区可用的行数（总高 - 输入区 - 状态栏）。
 func (s *screen) outputRows() int {
 	h := s.height
@@ -182,10 +217,11 @@ func (s *screen) outputRows() int {
 	if s.modal != nil {
 		inputH = 1 + len(s.modal.opts) + 1
 	}
-	barH := 0
-	if s.status != "" {
-		barH = 1
+	// 输入弹窗占：上下边框各 1 + 提示 1 + 输入 1 + 间距 1 = 5 行（覆盖在下方）。
+	if s.prompt != nil {
+		inputH = promptHeight
 	}
+	barH := s.barHeight()
 	rows := h - inputH - barH
 	if rows < 1 {
 		rows = 1
@@ -235,8 +271,11 @@ func (s *screen) Render() {
 		b.WriteString("\x1b[K\r\n")                // 清行尾 + 换行
 	}
 
-	// 输入行（普通态）或 模态菜单（模态态）。
-	if s.modal != nil {
+	// 输入行（普通态）/ 模态菜单 / 输入弹窗。
+	if s.prompt != nil {
+		// 输入弹窗：边框 + 标题 + 字段提示 + 输入行。
+		s.renderPrompt(&b)
+	} else if s.modal != nil {
 		// 模态态：标题行 + 选项列表。
 		b.WriteString(style.FG(style.Muted, s.modal.title))
 		b.WriteString("\x1b[K\r\n")
@@ -269,22 +308,24 @@ func (s *screen) Render() {
 		}
 	}
 
-	// 状态栏：始终在最底行 H。
-	if s.status != "" {
+	// 状态栏：占最底部若干行（1~2 行），逐行绘制。
+	barLines := s.statusLines()
+	for _, sl := range barLines {
 		b.WriteString("\r\n")
-		b.WriteString(s.status)
+		b.WriteString(sl)
 		b.WriteString("\x1b[K")
 	}
 
-	// 定位光标（用绝对行号，不依赖保存恢复）：
-	//   普通态 → 输入行 = H - barH - (候选数) 行，列 = 提示符2 + 输入宽。
-	//   模态态 → 无输入光标，隐藏即可（已在末尾显示光标，定位到菜单选中行不必要）。
-	barH := 0
-	if s.status != "" {
-		barH = 1
-	}
-	if s.modal == nil {
-		// 输入行在光标当前位置往上的行数 = 候选数 + 状态栏。
+	// 定位光标：
+	//   输入弹窗态 → 绝对定位到弹窗输入行（renderPrompt 记录了行号/列）。
+	//   普通态     → 上移 候选数+状态栏 行到输入行。
+	//   模态菜单态 → 不显示光标。
+	barH := len(barLines)
+	if s.prompt != nil {
+		// 弹窗输入行绝对位置（1 基）。col 是输入内容末尾列。
+		fmt.Fprintf(&b, "\x1b[%d;%dH", s.promptRow, s.promptCol)
+		b.WriteString("\x1b[?25h")
+	} else if s.modal == nil {
 		candLines := 0
 		if s.showCands {
 			candLines = len(s.candidates)
@@ -297,7 +338,6 @@ func (s *screen) Render() {
 		fmt.Fprintf(&b, "\x1b[%dG", col+1)
 		b.WriteString("\x1b[?25h") // 显示光标
 	}
-	// 模态态不显示光标（保持隐藏，避免停在状态栏上乱闪）。
 
 	fmt.Fprint(s.w, b.String())
 	flushIfPossible(s.w)
@@ -308,4 +348,77 @@ func flushIfPossible(w io.Writer) {
 	if f, ok := w.(interface{ Flush() error }); ok {
 		_ = f.Flush()
 	}
+}
+
+// renderPrompt 在当前光标位置画输入弹窗（5 行）。
+//
+// 布局（宽 W，框内去左右边框）：
+//
+//	┌─ {title} ─────────────────┐
+//	│ {label}                    │
+//	│ > {input}                  │
+//	└────────────────────────────┘
+//
+// 记录输入行绝对行号到 promptRow、输入末尾列到 promptCol，供光标定位。
+func (s *screen) renderPrompt(b *strings.Builder) {
+	W := s.width
+	if W <= 0 {
+		W = 40
+	}
+	inner := W - 2 // 去掉左右边框
+	if inner < 10 {
+		inner = 10
+	}
+	// 记录输出区已画到第几行（光标当前所在行 = outputRows()+1，1 基）。
+	top := s.outputRows() + 1 // 弹窗顶边所在行
+
+	titleLine := "─ " + s.prompt.title + " "
+	b.WriteString(style.FG(style.Accent, "┌"+titleLine))
+	// 补齐到筐宽。
+	fill := inner + 2 - displayWidth(titleLine) - 1
+	if fill > 0 {
+		b.WriteString(style.FG(style.Accent, strings.Repeat("─", fill)))
+	}
+	b.WriteString(style.FG(style.Accent, "┐"))
+	b.WriteString("\x1b[K\r\n")
+
+	// 标签行。
+	b.WriteString(style.FG(style.Accent, "│ "))
+	b.WriteString(style.FG(style.Muted, padRight(s.prompt.label, inner-2)))
+	b.WriteString(style.FG(style.Accent, " │"))
+	b.WriteString("\x1b[K\r\n")
+
+	// 输入行："> " + 输入（密码掩码）。
+	shown := string(s.prompt.input)
+	if s.prompt.mask {
+		shown = strings.Repeat("*", len(s.prompt.input))
+	}
+	inLine := "> " + shown
+	b.WriteString(style.FG(style.Accent, "│ "))
+	b.WriteString(style.FG(style.User, padRight(inLine, inner-2)))
+	b.WriteString(style.FG(style.Accent, " │"))
+	b.WriteString("\x1b[K\r\n")
+
+	// 底边。
+	b.WriteString(style.FG(style.Accent, "└"+strings.Repeat("─", inner)+"┘"))
+	b.WriteString("\x1b[K")
+
+	// 记录输入行（第 3 行）的绝对位置：top+2。列 = 边框1 +空格1 +"> "2 + 输入宽。
+	s.promptRow = top + 2
+	s.promptCol = 3 + 2 + displayWidth(shown) // 左"│ "+"> "
+	if s.promptCol < 1 {
+		s.promptCol = 1
+	}
+}
+
+// screenWriter 把 io.Writer 的写入转发到 screen 的行缓冲。
+//
+// 里程碑 199：让 REPL 在备用屏模式下把 r.out（*bufio.Writer）的底层换成这个，
+// 于是全项目 150+ 处 `fmt.Fprint(r.out, ...)` 一行都不用改，命令/菜单/错误输出
+// 自动进备用屏行缓冲，再由 Render 统一整屏绘制。
+type screenWriter struct{ s *screen }
+
+func (sw screenWriter) Write(p []byte) (int, error) {
+	sw.s.write(string(p))
+	return len(p), nil
 }

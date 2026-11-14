@@ -41,6 +41,13 @@ type LoopConfig struct {
 	Cost *CostTracker
 	// Summarizer 是第二级压缩用的模型（nil 则只做 MicroCompact）。
 	Summarizer *Summarizer
+	// SummarizerFor 是动态摘要路由钩子（可选）。设置后每次摘要优先用它返回的
+	// Summarizer（例如"最后真正答话的那个模型"），返回 nil 则回退到 Summarizer。
+	// 参照 DSH：用最后答话的路由摘要，避免用"首个请求就溢出的模型"总结自己的溢出。
+	SummarizerFor func() *Summarizer
+	// CompactionRetries 是单次压缩最多迭代几轮（0 => 1，即最多压 2 次）。
+	// 每轮压完重新计量，降到阈值以下即停；仍超则再压一轮，直至用尽重试。
+	CompactionRetries int
 	// SessionID 用于 guard 计数隔离。
 	SessionID string
 	MaxTurns  int  // 0 => 200
@@ -102,14 +109,18 @@ func (s *Session) SetReasoningEffort(level string) { s.cfg.ReasoningEffort = lev
 func (s *Session) ReasoningEffort() string { return s.cfg.ReasoningEffort }
 
 // ensureBudget 在请求前做上下文压缩（docs/04 §3.1）。
-// 两级：① MicroCompact（免费）② 模型摘要（付费）。
+//
+// 触发仍由 NeedsCompact 判断（到 80% 才进）——阈值策略不变。
+// 进来之后按 DSH 的结构处理"压得对"：
+//   - 保留尾部按 token 预算（budget × RetainRatio），而非按轮数；
+//   - 切分边界保证 tool 配对平衡，不靠事后 Sanitize 丢消息；
+//   - 压缩目标是"降到阈值以下即止"，用 CompactionRetries 迭代，而非固定砍到 60%；
+//   - 摘要必须真的更小，否则放弃（防越压越大）；
+//   - 摘要失败时尝试再裁狠一点重试一次。
+//
 // 返回发往模型的消息列表。
 //
-// 重要：预算过小时**不压缩**。
-// 真实缺陷：预算 800 token 时，一次 Read 的结果（~1700 token）就超出预算，
-// MicroCompact 会把所有工具结果清空，只留下那条任务消息（12 token）。
-// agent 于是"忘记"已经读过什么，每轮重复同样的读取，最后撞轮次上限。
-// 宁可超预算让 provider 报错，也不要静默破坏上下文。
+// 预算过小时**不压缩**：宁可超预算让 provider 报错，也不要静默破坏上下文。
 const minUsefulBudget = 4000
 
 func (s *Session) ensureBudget(ctx context.Context) ([]Message, bool) {
@@ -124,46 +135,193 @@ func (s *Session) ensureBudget(ctx context.Context) ([]Message, bool) {
 		return msgs, false
 	}
 	before := tokensOf(msgs)
-	target := int(float64(s.cfg.ContextBudget) * 0.6)
-
-	// 第一级：MicroCompact（不花钱）
-	compacted, changed := s.compactor.MicroCompact(msgs, target)
-	if changed {
-		compacted = Sanitize(compacted)
-		s.history.ReplaceAll(compacted)
+	// 阈值线就是"压到这里以下即可"的目标（不再固定砍到 60%）。
+	threshold := int(float64(s.cfg.ContextBudget) * 0.80)
+	if threshold <= 0 {
+		threshold = 1
 	}
+	retain := s.retainTokens()
 
-	// 第二级：仍超预算则做模型摘要（docs/04 §3.3）
-	if tokensOf(s.history.Snapshot()) > target && s.cfg.Summarizer != nil {
-		if sum, err := s.compactWithSummary(ctx); err == nil && sum != "" {
-			s.emit(compactedEvent(s.turn, sum))
+	changed := false
+	// 迭代压缩：每轮先免费裁剪，再（必要时）摘要，然后重新计量。
+	retries := s.cfg.CompactionRetries
+	if retries <= 0 {
+		retries = 1
+	}
+	for attempt := 0; attempt <= retries; attempt++ {
+		// 第一级：MicroCompact（不花钱）。目标 = 阈值线；保留尾部按 token 预算。
+		if compacted, c := s.compactor.MicroCompact(s.history.Snapshot(), threshold, retain); c {
+			compacted = Sanitize(compacted)
+			s.history.ReplaceAll(compacted)
 			changed = true
+		}
+		// 已降到阈值以下 → 停。
+		if tokensOf(s.history.Snapshot()) < threshold {
+			break
+		}
+		// 第二级：仍超阈值则做模型摘要（付费）。若配置了摘要路由/摘要模型。
+		if s.summaryModel() != nil {
+			sum, sumChanged := s.compactWithSummaryChecked(ctx, retain)
+			if sumChanged {
+				s.emit(compactedEvent(s.turn, sum))
+				changed = true
+			}
+			if tokensOf(s.history.Snapshot()) < threshold {
+				break
+			}
+			// 摘要失败或不够小：把保留预算调小（压得更狠）再试一轮。
+			if retain > 2 {
+				retain = retain / 2
+			}
+		} else {
+			// 无摘要模型，纯裁剪也只能到此为止。
+			break
 		}
 	}
 
 	after := tokensOf(s.history.Snapshot())
 	if changed {
 		// 注意：这是"上下文从 before 压到 after"，不是 API 用量。
-		// 早期版本借用 EvUsage 传递，导致成本统计被污染（把 token 数当成计费用量）。
 		s.emit(compactedEvent(s.turn, fmt.Sprintf("上下文已压缩：%d → %d token", before, after)))
 	}
 	return s.history.Snapshot(), changed
 }
 
-// compactWithSummary 用模型把旧历史压成交接摘要（docs/04 §3.4）。
-func (s *Session) compactWithSummary(ctx context.Context) (string, error) {
-	msgs := s.history.Snapshot()
-	head, tail := SplitForSummary(msgs, s.compactor.KeepRecentTurns)
-	if len(head) == 0 {
-		return "", nil
+// retainTokens 返回保留尾部的 token 预算（相对可用预算）。
+func (s *Session) retainTokens() int {
+	ratio := s.compactor.RetainRatio
+	if ratio <= 0 {
+		return 0 // 退化为按轮数
 	}
-	sum, err := s.cfg.Summarizer.Summarize(ctx, s.lastSummary, head)
-	if err != nil {
-		return "", err
+	return int(float64(s.cfg.ContextBudget) * ratio)
+}
+
+// summaryModel 解析当前应使用的摘要模型：优先动态路由 SummarizerFor，其次固定 Summarizer。
+func (s *Session) summaryModel() *Summarizer {
+	if s.cfg.SummarizerFor != nil {
+		if sm := s.cfg.SummarizerFor(); sm != nil && sm.Model != nil {
+			return sm
+		}
+	}
+	if s.cfg.Summarizer != nil && s.cfg.Summarizer.Model != nil {
+		return s.cfg.Summarizer
+	}
+	return nil
+}
+
+// CompactResult 是手动 /compact 的执行结果。
+type CompactResult struct {
+	// Before / After 是压缩前后的历史 token 估算量。
+	Before, After int
+	// Changed 表示是否真的发生了压缩（历史太短或已无可压内容时为 false）。
+	Changed bool
+	// Summarized 表示是否走了模型摘要（第二级），false 表示只做了无损裁剪。
+	Summarized bool
+}
+
+// ForceCompact 手动触发一次上下文压缩（/compact 命令用）。
+//
+// 与 ensureBudget 的区别：它不看"是否到 80% 阈值"，只要调用就一定尝试压缩。
+// 策略同 DSH 的 compactNow：保留预算按 token（默认 = 预算 × RetainRatio），
+// 先免费裁剪，仍超则摘要；摘要必须更小，否则放弃。手动压缩通常"嫌太长"，
+// 因此当历史较大时把保留预算再调小一档，下手略狠。
+func (s *Session) ForceCompact(ctx context.Context) CompactResult {
+	msgs := s.history.Snapshot()
+	before := tokensOf(msgs)
+	res := CompactResult{Before: before, After: before}
+
+	// 手动压缩目标：砍到一半左右（下限 minUsefulBudget，避免压得太碎丢任务意图）。
+	target := before / 2
+	if target < minUsefulBudget {
+		target = minUsefulBudget
+	}
+	if before <= target {
+		return res
+	}
+	retain := s.retainTokens()
+
+	// 迭代：裁剪 + 摘要，直到 <= target 或用尽重试。
+	retries := s.cfg.CompactionRetries
+	if retries <= 0 {
+		retries = 1
+	}
+	for attempt := 0; attempt <= retries; attempt++ {
+		if compacted, c := s.compactor.MicroCompact(s.history.Snapshot(), target, retain); c {
+			compacted = Sanitize(compacted)
+			s.history.ReplaceAll(compacted)
+			res.Changed = true
+		}
+		if tokensOf(s.history.Snapshot()) <= target {
+			break
+		}
+		if s.summaryModel() != nil {
+			sum, sumChanged := s.compactWithSummaryChecked(ctx, retain)
+			if sumChanged {
+				res.Summarized = true
+				res.Changed = true
+				s.emit(compactedEvent(s.turn, sum))
+			}
+			if tokensOf(s.history.Snapshot()) <= target {
+				break
+			}
+			if retain > 2 {
+				retain = retain / 2
+			}
+		} else {
+			break
+		}
+	}
+
+	res.After = tokensOf(s.history.Snapshot())
+	if res.Changed {
+		s.emit(compactedEvent(s.turn, fmt.Sprintf("上下文已压缩：%d → %d token", before, res.After)))
+	}
+	return res
+}
+
+// compactWithSummaryChecked 做一次摘要压缩，并施加"摘要必须更小"的约束：
+// 若"摘要块 + 保留尾部"不比被压掉的 head 更小，就放弃本次摘要（不改历史），
+// 返回 changed=false。这是防止"越压越大"的关键检查（参照 DSH region.ts）。
+//
+// 内部带一次恢复重试：首次摘要失败（返回空/报错）时，把保留预算减半再摘要一次。
+func (s *Session) compactWithSummaryChecked(ctx context.Context, retain int) (string, bool) {
+	first, firstChanged := s.trySummarize(ctx, retain)
+	if firstChanged {
+		return first, true
+	}
+	// 恢复重试：压得更狠（保留更少），给摘要腾出确定性收益空间。
+	if retain > 2 {
+		if smaller, changed := s.trySummarize(ctx, retain/2); changed {
+			return smaller, true
+		}
+	}
+	return "", false
+}
+
+// trySummarize 执行一次"切分 → 摘要 → 校验更小 → 替换"。成功且确实更小才改历史。
+func (s *Session) trySummarize(ctx context.Context, retain int) (string, bool) {
+	sm := s.summaryModel()
+	if sm == nil {
+		return "", false
+	}
+	msgs := s.history.Snapshot()
+	head, tail := SplitForSummaryByTokens(msgs, retain)
+	if len(head) == 0 {
+		return "", false
+	}
+	sum, err := sm.Summarize(ctx, s.lastSummary, head)
+	if err != nil || sum == "" {
+		return "", false
+	}
+	next := ReplaceWithSummary(sum, tail)
+	nextTokens := tokensOf(next)
+	// 摘要必须更小：新历史必须比原历史小，否则放弃本次摘要（防越压越大）。
+	if nextTokens >= tokensOf(msgs) {
+		return "", false
 	}
 	s.lastSummary = sum
-	s.history.ReplaceAll(ReplaceWithSummary(sum, tail))
-	return sum, nil
+	s.history.ReplaceAll(next)
+	return sum, true
 }
 
 // defaultTurnMaxDuration 是单轮任务的默认墙钟上限。
@@ -264,18 +422,33 @@ func (s *Session) Run(ctx context.Context, userText string) TurnResult {
 		turnOutTokens += res.Usage.OutputTokens
 		if err != nil {
 			// 出错/取消时把**这一轮已收到的文本**并入产出。
-			// callModel 在流中途失败时会把已收内容放进 res.Text，
-			// 但正常路径的累积发生在成功之后，这里必须补一次。
 			if res.Text != "" {
 				progress.WriteString(res.Text)
 				progress.WriteString("\n")
 			}
-			// ctx 取消（用户 Ctrl+C）应报"已取消"而不是"错误"，
-			// 否则用户会以为程序出故障（docs/02 §4 T2）。
+			// ctx 取消（用户 Ctrl+C）→ 报"已取消"。
 			if ctx.Err() != nil {
 				r := finish("canceled", "")
 				s.emit(turnFinishedEvent(&r))
 				return r
+			}
+			// 里程碑 206：破甲开启 + 已收到部分内容 + 网关中途断流（sse read / body closed）
+			// → 不直接报错结束，而是注入"继续"续写。很多中转网关对敏感长内容会在写一半时
+			// 掐断连接；直接结束等于交付半截。把它当"截断续写"处理。
+			if s.cfg.Guard != nil && res.Text != "" && !s.hasHumanMessageThisTurn() &&
+				guardShouldContinue(s.cfg.Guard, s.cfg.SessionID, s.turn, "max-tokens") {
+				if next := guardText(s.cfg.Guard); next != "" {
+					// 先把已收到的部分作为 assistant 消息入库，保证续写接得上。
+					s.history.Append(Message{Role: RoleAssistant, Text: res.Text, Meta: Meta{Timestamp: now(), Model: req.Model}})
+					s.history.Append(Message{
+						Role: RoleUser, Text: next,
+						Meta: Meta{Timestamp: now(), Synthetic: true, Origin: Origin{Kind: "pojia", Form: "continue"}},
+					})
+					s.emit(pojiaInjectedEvent(s.turn, next))
+					s.emit(errorEvent(s.turn, fmt.Errorf("连接中途断开，已自动续写：%v", err)))
+					stall.reset()
+					continue
+				}
 			}
 			r := finish("error", "")
 			r.Err = err
@@ -439,7 +612,34 @@ func (s *Session) callModel(ctx context.Context, req ModelRequest, turn int) (Ch
 	var order []int
 	// goal 模式下抑制 <goal_check> 块的流式输出（见 Session.hideGoalCheck）。
 	gc := &goalCheckFilter{}
-	for d := range stream {
+	// 首字超时：网关连上却一个 delta 都不吐时，原来会无限等（只靠 30 分钟墙钟兜底，
+	// 用户盯着"请求中"干等到崩溃）。里程碑 205：首字若在 firstTokenTimeout 内没到，
+	// 主动取消并报错。收到第一个事件后停表（之后靠 HTTP 层的流 idle 超时）。
+	firstTokenTimeout := 90 * time.Second
+	firstTimer := time.NewTimer(firstTokenTimeout)
+	defer firstTimer.Stop()
+	gotFirst := false
+	for {
+		var d ModelDelta
+		var ok bool
+		select {
+		case d, ok = <-stream:
+			if !ok {
+				// 流正常关闭。
+				goto streamDone
+			}
+		case <-firstTimer.C:
+			if !gotFirst {
+				return res, fmt.Errorf("模型首字超时（%s 内无任何输出）——网关可能挂起或过滤了该请求，可换 provider 重试", firstTokenTimeout)
+			}
+			// 已收到过首字则不该走到这（timer 已停），保险继续等。
+			continue
+		}
+		if !gotFirst {
+			gotFirst = true
+			firstTimer.Stop()
+		}
+		_ = d
 		if d.Err != nil {
 			return res, d.Err
 		}
@@ -479,6 +679,7 @@ func (s *Session) callModel(ctx context.Context, req ModelRequest, turn int) (Ch
 			b.args = append(b.args, d.ToolArgs...)
 		}
 	}
+streamDone:
 	// 流结束：吐出 goal 过滤器的暂扣内容（否则末尾几个字符会丢失）
 	if s.hideGoalCheck {
 		if rest := gc.flush(); rest != "" {

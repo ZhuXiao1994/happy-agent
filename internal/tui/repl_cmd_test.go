@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"happy-agent/internal/core"
+	"happy-agent/internal/i18n"
 )
 
 // fakeSession 只实现 REPL 命令会碰到的部分。
@@ -32,6 +33,7 @@ type fakeSession struct {
 	// 模型状态（/model 测试用）。
 	modelProv    string
 	modelName    string
+	modelBaseURL string
 	modelChoices []string
 	switchErr    error
 	// provider 管理（/provider 测试用）。
@@ -41,12 +43,19 @@ type fakeSession struct {
 	// 模型列表拉取（配置 provider 时选模型用）。
 	fetchModelsResult []string
 	fetchModelsErr    error
+	modelCaps         map[string]int // 模型 ID → context_limit（FetchModelCaps 用）
 	lastFetchURL      string
 	lastFetchKey      string
 	// /provider 二级菜单（禁用/编辑）。
-	disableErr error
-	updateErr  error
-	defaultErr error
+	disableErr      error
+	updateErr       error
+	defaultErr      error
+	lastUpdateEntry ProviderEntry
+	lang            string
+	// /compact 测试用。
+	compactBefore, compactAfter int
+	compactChanged              bool
+	compactSummarized           bool
 }
 
 func (f *fakeSession) Run(ctx context.Context, text string) core.TurnResult {
@@ -63,6 +72,12 @@ func (f *fakeSession) Thinking() string { return f.thinking }
 func (f *fakeSession) SetBoundary(b string) {
 	f.commands = append(f.commands, "SetBoundary:"+b)
 	f.boundary = b
+}
+func (f *fakeSession) Lang() string { return f.lang }
+func (f *fakeSession) SetLang(l string) string {
+	f.commands = append(f.commands, "SetLang:"+l)
+	f.lang = l
+	return l
 }
 func (f *fakeSession) Boundary() string                { return f.boundary }
 func (f *fakeSession) SetPojia(on bool) bool           { f.pojia = on; return true }
@@ -82,14 +97,15 @@ func (f *fakeSession) DeleteSessions(prefixes []string) ([]string, error) {
 	f.commands = append(f.commands, "DeleteSessions:"+strings.Join(prefixes, ","))
 	return prefixes, nil
 }
-func (f *fakeSession) Resume(prefix string) error      { return f.resumeErr }
-func (f *fakeSession) SetGoalObjective(obj string)     { f.commands = append(f.commands, "SetGoal:"+obj) }
-func (f *fakeSession) PojiaStats() PojiaStatsInfo      { return PojiaStatsInfo{} }
+func (f *fakeSession) Resume(prefix string) error  { return f.resumeErr }
+func (f *fakeSession) SetGoalObjective(obj string) { f.commands = append(f.commands, "SetGoal:"+obj) }
+func (f *fakeSession) PojiaStats() PojiaStatsInfo  { return PojiaStatsInfo{} }
 
 func (f *fakeSession) ModelStatus() ModelStatusInfo {
 	return ModelStatusInfo{
 		Current:    f.modelProv,
 		Model:      f.modelName,
+		BaseURL:    f.modelBaseURL,
 		Choices:    f.modelChoices,
 		Switchable: len(f.modelChoices) > 0,
 	}
@@ -100,6 +116,14 @@ func (f *fakeSession) SwitchModel(name string) error {
 		return f.switchErr
 	}
 	f.modelProv = name
+	return nil
+}
+func (f *fakeSession) SetModel(model string) error {
+	f.commands = append(f.commands, "SetModel:"+model)
+	if f.switchErr != nil {
+		return f.switchErr
+	}
+	f.modelName = model
 	return nil
 }
 
@@ -127,6 +151,21 @@ func (f *fakeSession) FetchModels(baseURL, apiKey string) ([]string, error) {
 	}
 	return f.fetchModelsResult, nil
 }
+func (f *fakeSession) FetchModelCaps(baseURL, apiKey string) ([]ModelCaps, error) {
+	if f.fetchModelsErr != nil {
+		return nil, f.fetchModelsErr
+	}
+	out := make([]ModelCaps, 0, len(f.fetchModelsResult))
+	for _, id := range f.fetchModelsResult {
+		out = append(out, ModelCaps{ID: id, ContextLimit: f.modelCaps[id]})
+	}
+	return out, nil
+}
+func (f *fakeSession) Compact(ctx context.Context) (int, int, bool, bool) {
+	f.commands = append(f.commands, "Compact")
+	return f.compactBefore, f.compactAfter, f.compactChanged, f.compactSummarized
+}
+func (f *fakeSession) SessionStats() SessionStatsInfo { return SessionStatsInfo{} }
 func (f *fakeSession) SetProviderDisabled(name string, disabled bool) error {
 	f.commands = append(f.commands, fmt.Sprintf("SetDisabled:%s=%v", name, disabled))
 	if f.disableErr != nil {
@@ -136,6 +175,7 @@ func (f *fakeSession) SetProviderDisabled(name string, disabled bool) error {
 }
 func (f *fakeSession) UpdateProvider(name string, e ProviderEntry) error {
 	f.commands = append(f.commands, "UpdateProvider:"+name)
+	f.lastUpdateEntry = e
 	if f.updateErr != nil {
 		return f.updateErr
 	}
@@ -282,6 +322,21 @@ func TestREPLHintsReferenceRealCommands(t *testing.T) {
 				t.Errorf("提示里提到了 %q，但 REPL 不认识这个命令", cmd)
 			}
 		}
+	}
+}
+
+// /sessions 列表要提示"可复制 id 前缀直接 /resume"（可用性缺口，模型 13 记录）。
+func TestREPLSessionsShowsPrefixHint(t *testing.T) {
+	fs := &fakeSession{mode: "default", boundary: "workspace",
+		sessions: []SessionInfo{{ID: "20260101-000000-abcd", Updated: "01-01 00:00", Turns: 2}}}
+	r, out := newTestREPL(fs, "/sessions\n/quit\n")
+	r.Loop(context.Background())
+	got := stripANSI(out.String())
+	if !strings.Contains(got, "/resume") {
+		t.Errorf("会话列表应提示可用 /resume <前缀> 恢复，实际:\n%s", got)
+	}
+	if !strings.Contains(got, "前缀") {
+		t.Errorf("应提示可复制前缀，实际:\n%s", got)
 	}
 }
 
@@ -434,75 +489,80 @@ func TestREPLUndoTotalFailure(t *testing.T) {
 	}
 }
 
-// /model 无参：显示当前 provider/模型与可切换列表。
+// /model 无参：拉当前供应商的模型列表并弹选择菜单。
 func TestREPLModelShowsStatus(t *testing.T) {
 	fs := &fakeSession{mode: "default", boundary: "workspace",
 		modelProv: "opendesign", modelName: "deepseek-v4.1-flash",
-		modelChoices: []string{"deepseek", "opendesign"}}
+		lastFetchURL:      "https://amr/v1",
+		fetchModelsResult: []string{"deepseek-chat", "deepseek-v4.1-flash"}}
+	fs.modelBaseURL = "https://amr/v1"
 	r, out := newTestREPL(fs, "/model\n/quit\n")
 	r.Loop(context.Background())
 
 	got := stripANSI(out.String())
-	if !strings.Contains(got, "opendesign") {
-		t.Errorf("应显示当前 provider，实际:\n%s", got)
-	}
 	if !strings.Contains(got, "deepseek-v4.1-flash") {
 		t.Errorf("应显示当前模型，实际:\n%s", got)
 	}
-	if !strings.Contains(got, "deepseek") || !strings.Contains(got, "可切换") {
-		t.Errorf("应列出可切换的 provider，实际:\n%s", got)
+	if !strings.Contains(got, "deepseek-chat") {
+		t.Errorf("应列出可选的模型（来自 /models），实际:\n%s", got)
+	}
+	if fs.lastFetchURL != "https://amr/v1" {
+		t.Errorf("应用当前供应商 base_url 拉模型列表，实际: %q", fs.lastFetchURL)
 	}
 }
 
-// /model <名字>：切换成功应调用 SwitchModel 并提示。
+// /model <模型名>：应调用 SetModel（只换模型，不换供应商）。
 func TestREPLModelSwitches(t *testing.T) {
 	fs := &fakeSession{mode: "default", boundary: "workspace",
-		modelProv: "opendesign", modelName: "deepseek-v4.1-flash",
-		modelChoices: []string{"deepseek", "opendesign"}}
-	r, out := newTestREPL(fs, "/model deepseek\n/quit\n")
+		modelProv: "opendesign", modelName: "deepseek-v4.1-flash"}
+	r, out := newTestREPL(fs, "/model deepseek-chat\n/quit\n")
 	r.Loop(context.Background())
 
-	switched := false
+	set := false
 	for _, c := range fs.commands {
-		if c == "SwitchModel:deepseek" {
-			switched = true
+		if c == "SetModel:deepseek-chat" {
+			set = true
+		}
+		if strings.HasPrefix(c, "SwitchModel:") {
+			t.Errorf(" /model 不应调用 SwitchModel（那是 /provider 的事），实际命令: %v", fs.commands)
 		}
 	}
-	if !switched {
-		t.Fatalf("应调用 SwitchModel:deepseek，实际命令: %v", fs.commands)
+	if !set {
+		t.Fatalf("应调用 SetModel:deepseek-chat，实际命令: %v", fs.commands)
 	}
 	if !strings.Contains(stripANSI(out.String()), "已切换") {
 		t.Errorf("应提示切换成功，实际:\n%s", stripANSI(out.String()))
 	}
 }
 
-// /model 前缀展开：/model dee 应命中唯一前缀 deepseek。
-func TestREPLModelPrefixExpand(t *testing.T) {
+// /model 拉取失败时应退回手输模型名并调用 SetModel。
+func TestREPLModelFetchFallback(t *testing.T) {
 	fs := &fakeSession{mode: "default", boundary: "workspace",
-		modelProv: "opendesign", modelName: "m",
-		modelChoices: []string{"deepseek", "opendesign"}}
-	r, _ := newTestREPL(fs, "/model dee\n/quit\n")
+		modelProv: "opendesign", modelName: "cur-model",
+		modelBaseURL:   "https://amr/v1",
+		fetchModelsErr: errors.New("网络不通")}
+	r, out := newTestREPL(fs, "/model\nmanual-model\n/quit\n")
 	r.Loop(context.Background())
 
 	for _, c := range fs.commands {
-		if c == "SwitchModel:deepseek" {
-			return // 前缀被正确展开
+		if c == "SetModel:manual-model" {
+			return
 		}
 	}
-	t.Fatalf("前缀 dee 应展开为 deepseek，实际命令: %v", fs.commands)
+	t.Fatalf("拉取失败应退回手输并调用 SetModel:manual-model，实际命令: %v（输出:\n%s）",
+		fs.commands, stripANSI(out.String()))
 }
 
 // /model 切换失败应报错，不误报成功。
 func TestREPLModelSwitchError(t *testing.T) {
 	fs := &fakeSession{mode: "default", boundary: "workspace",
 		modelProv: "opendesign", modelName: "m",
-		modelChoices: []string{"deepseek", "opendesign"},
-		switchErr:    errors.New("缺少 API key")}
+		switchErr: errors.New("缺少 API key")}
 	r, out := newTestREPL(fs, "/model deepseek\n/quit\n")
 	r.Loop(context.Background())
 
 	got := stripANSI(out.String())
-	if !strings.Contains(got, "切换失败") {
+	if !strings.Contains(got, "切换模型失败") {
 		t.Errorf("切换失败应报错，实际:\n%s", got)
 	}
 	if strings.Contains(got, "已切换") {
@@ -723,6 +783,35 @@ func TestREPLProviderActionEnable(t *testing.T) {
 	}
 	if !strings.Contains(stripANSI(out.String()), "已启用") {
 		t.Errorf("应提示已启用，实际:\n%s", stripANSI(out.String()))
+	}
+}
+
+// 编辑 provider 改 model 后，应探测该模型的上下文窗口并写入 ContextSize。
+func TestREPLProviderEditProbesContextSize(t *testing.T) {
+	fs := &fakeSession{mode: "default", boundary: "workspace",
+		providerList:      []ProviderEntry{{Name: "a", Current: true, Model: "old-m", BaseURL: "https://a"}},
+		fetchModelsResult: []string{"old-m", "new-m"},
+		modelCaps:         map[string]int{"new-m": 1048000}}
+	// 选第 1 项 a → 菜单 3 编辑 → base_url 保持 → key 保持 → model 选 3(new-m)
+	r, _ := newTestREPL(fs, "/provider\n1\n3\n\n\n3\n/quit\n")
+	r.Loop(context.Background())
+
+	if fs.lastUpdateEntry.ContextSize != 1048000 {
+		t.Errorf("编辑后应探测到 context=1048000 写入，实得 %d", fs.lastUpdateEntry.ContextSize)
+	}
+}
+
+// 探针拿不到（网关无 caps）时 ContextSize 为 0，不影响保存。
+func TestREPLProviderEditNoCapsKeepsZero(t *testing.T) {
+	fs := &fakeSession{mode: "default", boundary: "workspace",
+		providerList:      []ProviderEntry{{Name: "a", Current: true, Model: "old-m", BaseURL: "https://a"}},
+		fetchModelsResult: []string{"old-m", "new-m"},
+		modelCaps:         map[string]int{}} // new-m 无 caps
+	r, _ := newTestREPL(fs, "/provider\n1\n3\n\n\n3\n/quit\n")
+	r.Loop(context.Background())
+
+	if fs.lastUpdateEntry.ContextSize != 0 {
+		t.Errorf("无 caps 时应保持 0，实得 %d", fs.lastUpdateEntry.ContextSize)
 	}
 }
 
@@ -1071,6 +1160,36 @@ func TestREPLNewResetsContextUsed(t *testing.T) {
 	}
 }
 
+// /compact 应调用 Compact 并展示 before→after。
+func TestREPLCompact(t *testing.T) {
+	fs := &fakeSession{mode: "default", boundary: "workspace",
+		compactBefore: 12000, compactAfter: 5000, compactChanged: true}
+	r, out := newTestREPL(fs, "/compact\n/quit\n")
+	r.Loop(context.Background())
+	found := false
+	for _, c := range fs.commands {
+		if c == "Compact" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("/compact 应调用 Compact")
+	}
+	if !strings.Contains(out.String(), "12000") || !strings.Contains(out.String(), "5000") {
+		t.Errorf("应展示 12000 → 5000，实际:\n%s", out.String())
+	}
+}
+
+// /compact 无可压内容时应提示"无需压缩"。
+func TestREPLCompactNoop(t *testing.T) {
+	fs := &fakeSession{mode: "default", boundary: "workspace", compactChanged: false}
+	r, out := newTestREPL(fs, "/compact\n/quit\n")
+	r.Loop(context.Background())
+	if !strings.Contains(out.String(), "无需压缩") {
+		t.Errorf("应提示无需压缩，实际:\n%s", out.String())
+	}
+}
+
 // /sessions rm <前缀> 应调用 DeleteSessions 并报告删除。
 func TestREPLSessionsRm(t *testing.T) {
 	fs := &fakeSession{mode: "default", boundary: "workspace"}
@@ -1112,5 +1231,250 @@ func TestREPLSessionsEmpty(t *testing.T) {
 	r.Loop(context.Background())
 	if !strings.Contains(out.String(), "没有历史会话") {
 		t.Errorf("空列表应提示没有历史会话，实际:\n%s", out.String())
+	}
+}
+
+// 无参 /pojia 应弹菜单选开/关（不再直接 toggle）。
+func TestREPLPojiaMenuSelects(t *testing.T) {
+	fs := &fakeSession{pojia: false}
+	r, out := newTestREPL(fs, "/pojia\n/quit\n")
+	var title string
+	r.menuFn = func(t string, opts []string, def int) (int, bool) {
+		title = t
+		return 0, true // 选第一项=开启
+	}
+	r.Loop(context.Background())
+	if !strings.Contains(title, "破甲") {
+		t.Errorf("菜单标题应含破甲，实际 %q", title)
+	}
+	if !fs.pojia {
+		t.Errorf("/pojia 选开启后应 pojia=true")
+	}
+	if !strings.Contains(out.String(), "破甲: 开") {
+		t.Errorf("应提示破甲开，实际:\n%s", out.String())
+	}
+}
+
+// 状态栏应显示破甲开/关。
+func TestStatusBarShowsPojia(t *testing.T) {
+	on := renderBottomBar(statusData{Pojia: true, CacheHitPct: -1})
+	if !strings.Contains(on, "破甲") {
+		t.Errorf("破甲开时状态栏应含破甲，实际 %q", on)
+	}
+	off := renderBottomBar(statusData{Pojia: false, CacheHitPct: -1})
+	if !strings.Contains(off, "破甲") {
+		t.Errorf("破甲关时状态栏也应含破甲，实际 %q", off)
+	}
+	if on == off {
+		t.Errorf("破甲开/关的状态栏文本不应相同")
+	}
+}
+
+// /lang en 直接切英文并回显。
+func TestREPLLangSwitch(t *testing.T) {
+	fs := &fakeSession{mode: "default", boundary: "workspace"}
+	r, out := newTestREPL(fs, "/lang en\n/quit\n")
+	r.Loop(context.Background())
+	found := false
+	for _, c := range fs.commands {
+		if c == "SetLang:en" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("/lang en 应调用 SetLang:en，实际: %v", fs.commands)
+	}
+	if !strings.Contains(stripANSI(out.String()), "语言已切换") {
+		t.Errorf("应回显语言已切换，实际:\n%s", stripANSI(out.String()))
+	}
+}
+
+// /lang 无参走逐键菜单：注入 menuFn 选 English 应切英文。
+func TestREPLLangMenuSelects(t *testing.T) {
+	fs := &fakeSession{mode: "default", boundary: "workspace", lang: "zh"}
+	r, out := newTestREPL(fs, "/lang\n/quit\n")
+	var seenTitle string
+	r.menuFn = func(title string, options []string, def int) (int, bool) {
+		seenTitle = title
+		return 1, true // 第 2 项 = English
+	}
+	r.Loop(context.Background())
+
+	if !strings.Contains(seenTitle, "界面语言") {
+		t.Errorf("菜单标题应含「界面语言」，实际: %q", seenTitle)
+	}
+	if fs.lang != "en" {
+		t.Errorf("应切到 en，实际 %q", fs.lang)
+	}
+	if !strings.Contains(stripANSI(out.String()), "语言已切换") {
+		t.Errorf("应提示已切换，实际:\n%s", stripANSI(out.String()))
+	}
+}
+
+// /lang 无参菜单不可用 → 数字兜底选 2 切英文。
+func TestREPLLangMenuFallsBackToNumber(t *testing.T) {
+	fs := &fakeSession{mode: "default", boundary: "workspace", lang: "zh"}
+	r, out := newTestREPL(fs, "/lang\n2\n/quit\n")
+	r.menuFn = func(title string, options []string, def int) (int, bool) {
+		return 0, false
+	}
+	r.Loop(context.Background())
+	if fs.lang != "en" {
+		t.Errorf("数字 2 应切英文，实际 %q（输出:\n%s）", fs.lang, stripANSI(out.String()))
+	}
+}
+
+// 切英文后 helpText 与联想列表应显示英文说明。
+func TestHelpAndSuggestI18n(t *testing.T) {
+	i18n.SetLang("en")
+	defer i18n.SetLang("zh")
+	h := helpText()
+	if !strings.Contains(h, "switch run mode") {
+		t.Errorf("英文 helpText 应含英文说明，实际:\n%s", h)
+	}
+	if !strings.Contains(h, "Available commands:") {
+		t.Errorf("英文表头应为 Available commands:，实际:\n%s", h)
+	}
+	if strings.Contains(h, "切换运行模式") {
+		t.Errorf("英文 helpText 不应再含中文说明:\n%s", h)
+	}
+	matches, _ := commandSuggestions("/mo")
+	joined := strings.Join(matches, "\n")
+	if !strings.Contains(joined, "switch run mode") && !strings.Contains(joined, "view / switch") {
+		t.Errorf("英文联想应含英文说明，实际:\n%s", joined)
+	}
+}
+
+// 中文时 helpText 仍为中文。
+func TestHelpZHDefault(t *testing.T) {
+	i18n.SetLang("zh")
+	h := helpText()
+	if !strings.Contains(h, "可用命令") || !strings.Contains(h, "切换运行模式") {
+		t.Errorf("中文 helpText 应为中文，实际:\n%s", h)
+	}
+}
+
+// en 下未知命令提示应为英文。
+func TestUnknownCmdI18n(t *testing.T) {
+	i18n.SetLang("en")
+	defer i18n.SetLang("zh")
+	fs := &fakeSession{mode: "default", boundary: "workspace"}
+	r, out := newTestREPL(fs, "/cc\n/quit\n")
+	r.Loop(context.Background())
+	got := stripANSI(out.String())
+	if !strings.Contains(got, "unknown command") {
+		t.Errorf("en 下未知命令应为英文，实际:\n%s", got)
+	}
+	if strings.Contains(got, "未知命令") {
+		t.Errorf("en 下不应含中文未知命令，实际:\n%s", got)
+	}
+}
+
+// zh 下未知命令仍为中文（默认）。
+func TestUnknownCmdZH(t *testing.T) {
+	i18n.SetLang("zh")
+	fs := &fakeSession{mode: "default", boundary: "workspace"}
+	r, out := newTestREPL(fs, "/cc\n/quit\n")
+	r.Loop(context.Background())
+	if !strings.Contains(stripANSI(out.String()), "未知命令") {
+		t.Errorf("zh 下应为中文未知命令，实际:\n%s", stripANSI(out.String()))
+	}
+}
+
+// en 下 /model 拉取提示与菜单标题应为英文。
+func TestModelMenuI18n(t *testing.T) {
+	i18n.SetLang("en")
+	defer i18n.SetLang("zh")
+	fs := &fakeSession{mode: "default", boundary: "workspace",
+		modelBaseURL:      "https://x/v1",
+		fetchModelsResult: []string{"m1", "m2"}}
+	r, out := newTestREPL(fs, "/model\n/quit\n")
+	var seenTitle string
+	r.menuFn = func(title string, options []string, def int) (int, bool) {
+		seenTitle = title
+		return 0, true
+	}
+	r.Loop(context.Background())
+	if !strings.Contains(seenTitle, "select model") {
+		t.Errorf("en 下菜单标题应为英文 select model，实际: %q", seenTitle)
+	}
+	_ = out
+}
+
+// en 下 /provider 列表标题应为英文。
+func TestProviderListI18n(t *testing.T) {
+	i18n.SetLang("en")
+	defer i18n.SetLang("zh")
+	fs := &fakeSession{mode: "default", boundary: "workspace",
+		providerList: []ProviderEntry{{Name: "a", Current: true, Model: "m", BaseURL: "https://a"}}}
+	r, out := newTestREPL(fs, "/provider\n/quit\n")
+	r.menuFn = func(title string, options []string, def int) (int, bool) { return 0, false }
+	r.Loop(context.Background())
+	got := stripANSI(out.String())
+	if !strings.Contains(got, "configured providers:") {
+		t.Errorf("en 下应为 configured providers:，实际:\n%s", got)
+	}
+}
+
+// en 下 /sessions 空列表、/diff 空、/undo 空、/resume 用法 应为英文。
+func TestSessionsSnapshotI18n(t *testing.T) {
+	i18n.SetLang("en")
+	defer i18n.SetLang("zh")
+	fs := &fakeSession{mode: "default", boundary: "workspace"}
+	r, out := newTestREPL(fs, "/sessions\n/resume\n/diff\n/quit\n")
+	r.Loop(context.Background())
+	got := stripANSI(out.String())
+	if !strings.Contains(got, "no session history in this workspace") {
+		t.Errorf("en /sessions 空列表应为英文，实际:\n%s", got)
+	}
+	if !strings.Contains(got, "usage: /resume") {
+		t.Errorf("en /resume 用法应为英文，实际:\n%s", got)
+	}
+	if !strings.Contains(got, "no file changes this session") {
+		t.Errorf("en /diff 空应为英文，实际:\n%s", got)
+	}
+}
+
+// en 下 provider 新增流程提示应为英文（走菜单"新增"，第一问是名字）。
+func TestProviderAddI18n(t *testing.T) {
+	i18n.SetLang("en")
+	defer i18n.SetLang("zh")
+	fs := &fakeSession{mode: "default", boundary: "workspace",
+		providerList: []ProviderEntry{{Name: "a", Current: true, Model: "m", BaseURL: "https://a"}}}
+	r, out := newTestREPL(fs, "/provider\n\n/quit\n")
+	// 菜单里选最后一项"新增"
+	r.menuFn = func(title string, options []string, def int) (int, bool) {
+		return len(options) - 1, true
+	}
+	r.Loop(context.Background())
+	got := stripANSI(out.String())
+	if !strings.Contains(got, "new provider name") {
+		t.Errorf("en 下 provider 新增名字提示应为英文，实际:\n%s", got)
+	}
+}
+
+// en 下 /pojia stats、/think 提示、provider 操作菜单标题应为英文。
+func TestMiscI18n(t *testing.T) {
+	i18n.SetLang("en")
+	defer i18n.SetLang("zh")
+	fs := &fakeSession{mode: "default", boundary: "workspace",
+		providerList: []ProviderEntry{{Name: "a", Current: true, Model: "m", BaseURL: "https://a"}}}
+	r, out := newTestREPL(fs, "/think off\n/pojia stats\n/quit\n")
+	r.Loop(context.Background())
+	got := stripANSI(out.String())
+	if !strings.Contains(got, "thinking depth set to") {
+		t.Errorf("en /think 应为英文，实际:\n%s", got)
+	}
+}
+
+// en 下 modeDesc/thinkDesc 返回英文。
+func TestModeThinkDescI18n(t *testing.T) {
+	i18n.SetLang("en")
+	defer i18n.SetLang("zh")
+	if modeDesc("plan") == "" || strings.ContainsAny(modeDesc("plan"), "只读规划") {
+		t.Errorf("en modeDesc(plan) 应为英文，实得 %q", modeDesc("plan"))
+	}
+	if strings.ContainsAny(thinkDesc("off"), "不思考") {
+		t.Errorf("en thinkDesc(off) 应为英文，实得 %q", thinkDesc("off"))
 	}
 }

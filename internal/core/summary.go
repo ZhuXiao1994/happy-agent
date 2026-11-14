@@ -149,3 +149,38 @@ func SplitForSummary(msgs []Message, keepTurns int) (head []Message, tail []Mess
 	cut := userIdx[len(userIdx)-keepTurns]
 	return msgs[:cut], msgs[cut:]
 }
+
+// SplitForSummaryByTokens 按 token 预算切分：从尾部累加 token 直到 >= retainTokens，
+// 保留该段原文，前面全部进 head 待摘要。切分边界会往前退到 tool 配对平衡处，
+// 保证不切断一个 step 的 tool_call/tool_result 配对（替代事后 Sanitize 修复）。
+//
+// 至少保留最后一条消息，避免把整个历史都塞进摘要导致"摘要后没有可继续的上下文"。
+func SplitForSummaryByTokens(msgs []Message, retainTokens int) (head []Message, tail []Message) {
+	if len(msgs) == 0 {
+		return nil, msgs
+	}
+	if retainTokens <= 0 {
+		return nil, msgs
+	}
+	accumulated := 0
+	keepFrom := len(msgs)
+	for i := len(msgs) - 1; i >= 0; i-- {
+		accumulated += estimateMessage(msgs[i], 1.0)
+		keepFrom = i
+		if accumulated >= retainTokens {
+			break
+		}
+	}
+	// 边界落在 tool 消息上则往前退，直到配对平衡。
+	for keepFrom > 0 && !toolPairingBalancedBeforeIndex(msgs, keepFrom) {
+		keepFrom--
+	}
+	// 至少保留最后一条（否则摘要后模型无从继续）。
+	if keepFrom >= len(msgs) {
+		keepFrom = len(msgs) - 1
+	}
+	if keepFrom <= 0 {
+		return nil, msgs
+	}
+	return msgs[:keepFrom], msgs[keepFrom:]
+}

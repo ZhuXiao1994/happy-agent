@@ -271,6 +271,59 @@ func sanitize(msgs []Message) []Message {
 
 这样无论压缩多少次，摘要始终是完整、结构化的任务状态。
 
+### 3.7 手动触发压缩（`/compact`）
+
+`ensureBudget` 只在上下文到 80% 阈值（§1）时才自动压缩。但用户有时想在长任务中途
+**主动**给历史瘦身，不想等到撞预算——`/compact` 就是这条手动入口。
+
+与自动压缩的区别：**不看阈值，调用就一定尝试压缩**。策略（`core.Session.ForceCompact`）：
+
+1. 目标 = `max(4000, 当前 token × 0.5)`——直接砍到一半左右，比自动压缩更狠。
+2. 先走 MicroCompact（免费、确定性裁剪，§3.2），保留尾部按 token 预算。
+3. 仍超目标且配了摘要模型时，再走模型摘要（付费，§3.3）。
+4. 历史本来就 ≤ 目标 → 无操作，提示"无需压缩"（避免白抹 Read 结果）。
+
+返回 `CompactResult{Before, After, Changed, Summarized}`，UI 展示 `before → after token`；
+底栏 `ctx` 用量同步刷新为压缩后的值。历史太短不会压——与 `ensureBudget` 的
+`minUsefulBudget=4000` 保护同理。
+
+### 3.8 压缩质量重构（借鉴 DSH）
+
+触发阈值（80%）不变。重构的是「一旦决定压，就压得对」的六件事：
+
+1. **保留尾部按 token 预算**（`Compactor.RetainRatio`，默认 0.16），不再按轮数
+   `KeepRecentTurns`。长短轮混合时保留量稳定。
+2. **切分边界保证 tool 配对平衡**（`SplitForSummaryByTokens` / `MicroCompact` 的
+   `toolPairingBalancedBeforeIndex`）：从源头不产生孤立 tool 消息，`Sanitize` 退化为保险。
+3. **压缩目标是"降到阈值以下即止"**，用 `CompactionRetries`（默认 1）迭代，不再固定砍到 60%。
+4. **摘要必须更小**（`trySummarize`）：新历史不小于原历史就放弃本次摘要，防越压越大。
+5. **摘要失败恢复**：首次失败时把保留预算减半重试一次。
+6. **动态摘要路由**（`LoopConfig.SummarizerFor`）：优先用"当前模型"摘要，回退到固定 Summarizer。
+
+对照 DSH 的完整差异见 [`docs/compaction-vs-dsh.md`](compaction-vs-dsh.md)。
+
+> **待实测备注（2026-11-14）→ 已于 A3 闭环**：六项正确性原有单元测试
+> （`internal/core/compaction_overhaul_test.go`）。A3 阶段补了**端到端 80% 触发实测**：
+> `internal/core/autocompact_e2e_test.go`
+> - `TestAutoCompact_FiresAt80Percent`：50% 预算不压、**79% 不压 / 81% 压**（精确边界，
+>   直接测 `NeedsCompact`）、90% 必压到阈值以下；并用变异验证（把阈值 0.80 改成 0.70，
+>   79% 用例立即变红）证明边界判定真实生效；
+> - `TestAutoCompact_TurnStillWorksAfterCompact`：压缩后 `Run()` 仍能完成一轮、
+>   序列合法（tool 消息均有配对）。
+>
+> 仍需"真模型 1M 窗口自然撑到 80%"的实机观察（受窗口限制难以自然触达），
+> 但触发/收缩/序列/续跑四件事已由上述测试端到端锁定。降门槛复现方法保留如下：
+> 1. **临时调小 `context_window`**：`ContextBudget` 默认取 `context_window × 70%`
+>    （`main.go`），把该 provider 的 `context_window` 改成小值（如 `20000`，
+>    则预算 14000、80% 阈值 11200）后正常聊几句就会触发自动压缩；也可在配置里
+>    直接设 `context.budget = <tokens>`（`config.toml`，覆盖默认 70% 推算）。
+>    注意预算低于 `minUsefulBudget=4000` 时压缩被禁用，所以别设太小。
+> 2. **用 `/compact` 手动触发**：手动入口不依赖阈值，直接验证压缩动作本身。
+>
+> 验证要点：① 触发后只压到 80% 线下即停（不是砍到 60%）；② 保留的近期原文按 token
+> 量稳定在 `budget × 0.16` 附近；③ 压缩后无孤立 tool 消息；④ 摘要不比原文大；
+> ⑤ 若一次压不下去会再压一轮（`CompactionRetries`）；⑥ 底栏 `ctx` 数值同步下降。
+
 ## 4. Subagent（任务隔离）
 
 ### 4.1 解决的问题

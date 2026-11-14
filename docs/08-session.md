@@ -313,6 +313,14 @@ l := slog.New(slog.NewJSONHandler(f, &slog.HandlerOptions{Level: level}))
 
 **日志文件滚动**：按大小（默认 10MB）轮转，保留 5 个。Windows 上文件被其他进程占用时 rename 会失败，需要 retry 逻辑。
 
+> **实现状态（A1 已完成）**：见 `internal/logx`。写入 `<HAPPY_HOME>/logs/happy.log`
+> （JSON 行，标准库 `log/slog`），默认 INFO、`HAPPY_LOG=debug` 开 DEBUG；
+> 10MB×5 滚动，Windows rename/remove 各 5 次短退避重试。**只写文件不写 stdout**
+> （stdout 属于 TUI）。初始化失败降级为丢弃日志并提示，不让程序起不来。
+> 事件接线在 `cmd/happy`（单次任务 `renderEvent`）与 `internal/tui`（REPL sink）
+> 两处都调用 `logEvent`，避免历史反复出现的"只接一条渲染路径"缺陷。
+> `--verbose` 与 `--doctor` 都会显示日志路径。
+
 ## 6. 数据目录的可移植性
 
 `~/.happy` 要能被完整拷贝到另一台机器并用起来（除了 `snapshots` 和 `sessions` 可以不带）。

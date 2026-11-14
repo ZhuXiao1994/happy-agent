@@ -7,37 +7,93 @@ import (
 
 // Compactor 负责在上下文超限时压缩历史（docs/04 §3）。
 type Compactor struct {
-	// KeepRecentTurns 压缩时保留的最近轮数。
+	// KeepRecentTurns 压缩时保留的最近轮数（仅作兜底；主策略已改为按 token 预算保留）。
 	KeepRecentTurns int
 	// MicroKeepReads 保留最近多少条 Read 结果不被丢弃。
 	MicroKeepReads int
+	// RetainRatio 是保留尾部的 token 预算比例（相对可用预算）。
+	// 参照 DSH：默认保留最近 16% 的原文（按 token，而非按轮数）。
+	// 0 表示退化为按 KeepRecentTurns 轮数保留（旧行为）。
+	RetainRatio float64
 }
 
 // NewCompactor 创建压缩器。
 func NewCompactor() *Compactor {
-	return &Compactor{KeepRecentTurns: 3, MicroKeepReads: 3}
+	return &Compactor{KeepRecentTurns: 3, MicroKeepReads: 3, RetainRatio: 0.16}
+}
+
+// keepFromByTokens 从尾部往前累加 token，返回"从该下标起逐字保留"的边界下标。
+// retainTokens<=0 时退化为按 KeepRecentTurns 轮数（旧行为），兼容纯轮数调用。
+//
+// 返回的边界随后会被 toolPairingBalancedBeforeIndex 再往前退，保证不切断
+// 一个 step 的 tool_call/tool_result 配对——这替代了"压完靠 Sanitize 事后修复"
+// 的做法（Sanitize 会整条丢弃孤立消息，丢信息）。
+func (c *Compactor) keepFromByTokens(msgs []Message, retainTokens int) int {
+	if retainTokens <= 0 {
+		// 退化：按轮数找边界（保持旧语义）。
+		// 返回"最近 KeepRecentTurns 轮起点"；轮次不足时返回 len（表示全部可裁）。
+		userSeen := 0
+		for i := len(msgs) - 1; i >= 0; i-- {
+			if msgs[i].Role == RoleUser && !msgs[i].Meta.Synthetic {
+				userSeen++
+				if userSeen > c.KeepRecentTurns {
+					return i + 1
+				}
+			}
+		}
+		return len(msgs)
+	}
+	accumulated := 0
+	keepFrom := len(msgs)
+	for i := len(msgs) - 1; i >= 0; i-- {
+		accumulated += estimateMessage(msgs[i], 1.0)
+		keepFrom = i
+		if accumulated >= retainTokens {
+			break
+		}
+	}
+	return keepFrom
+}
+
+// toolPairingBalancedBeforeIndex 判断在 msgs[idx] 处切分是否"平衡"：
+// idx 之前的所有 tool 结果都能找到对应 assistant 调用，且 idx 处不会留下
+// 悬空的 tool_call/result 配对。参考 DSH toolPairingBalancedBefore。
+//
+// 简化实现：从 idx 往前扫，若 idx 后紧跟的是 tool 消息，则 idx 必须落在其
+// 所属 assistant（带 tool_calls）之前——即不能把 assistant(tool_call) 留在尾部
+// 之外、却把它的 tool 结果留在尾部之内。做法：若 msgs[idx] 是 tool 消息，
+// 往前退到发起它的 assistant 之前。
+func toolPairingBalancedBeforeIndex(msgs []Message, idx int) bool {
+	if idx <= 0 || idx >= len(msgs) {
+		return true
+	}
+	// 若边界正好落在一条 tool 消息上，说明尾部以 tool 开头却没有对应 assistant，
+	// 不平衡，需继续往前退。
+	return msgs[idx].Role != RoleTool
 }
 
 // MicroCompact 做确定性裁剪，不消耗模型调用（docs/04 §3.2）。
 // 返回裁剪后的历史与是否产生了实际裁剪。
-func (c *Compactor) MicroCompact(msgs []Message, targetTokens int) ([]Message, bool) {
+//
+// retainTokens（可选）是"保留尾部"的 token 预算；给出时按 token 保留近端原文，
+// 并把切分边界向后推到 tool 配对平衡处（不切断一个 step 的 call/result）。
+// 省略时退化为按 KeepRecentTurns 轮数保留（旧行为，供既有测试/调用）。
+func (c *Compactor) MicroCompact(msgs []Message, targetTokens int, retainTokens ...int) ([]Message, bool) {
 	if len(msgs) == 0 {
 		return msgs, false
 	}
 	out := make([]Message, len(msgs))
 	copy(out, msgs)
 
-	// 找最后一条 user 消息的位置作为"最近轮次"边界
-	keepFrom := len(out)
-	userSeen := 0
-	for i := len(out) - 1; i >= 0; i-- {
-		if out[i].Role == RoleUser {
-			userSeen++
-			if userSeen > c.KeepRecentTurns {
-				keepFrom = i + 1
-				break
-			}
-		}
+	// 计算"逐字保留尾部"的边界：优先按 token 预算，退化按轮数。
+	retain := 0
+	if len(retainTokens) > 0 {
+		retain = retainTokens[0]
+	}
+	keepFrom := c.keepFromByTokens(out, retain)
+	// 边界落在 tool 消息上说明会切断配对，继续往前退。
+	for keepFrom > 0 && !toolPairingBalancedBeforeIndex(out, keepFrom) {
+		keepFrom--
 	}
 	if keepFrom > len(out) {
 		keepFrom = len(out)

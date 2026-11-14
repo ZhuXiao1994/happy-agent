@@ -289,6 +289,20 @@ explore  = "deepseek"
 # 想省钱：compact 和 explore 可以指向便宜的模型
 ```
 
+### context_window 自动探测（/provider 设置时）
+
+`/provider` 新增或编辑 provider 时，会调用网关的 `/v1/models` 探测所选模型的上下文窗口，
+并自动写入 `context_window`，无需手填。
+
+- **数据来源**：部分网关（如 amr-link/vela）在模型对象里带私有字段
+  `metadata.context_limit`；探针同时兼容 `context_window` / `context_length` /
+  `max_context_length`（metadata 内或顶层均可）。
+- **标准 OpenAI 不提供**：官方 `/v1/models` 只有 id/object/created/owned_by，
+  不含窗口大小。探测不到时**保持原配置不动**，绝不报错中断。
+- **作用**：底栏 `ctx 已用/上限` 的占比用的就是这个真实上限，而不是默认 64000。
+- 手写 `context_window` 仍有效；探测成功时会覆盖它。
+
+
 **`api_key_env` 而不是 `api_key`**：密钥永不进配置文件。若环境变量缺失，给出明确的设置指引（Windows 用 `setx`，Unix 用 `export`）。
 
 ## 8. 测试要求

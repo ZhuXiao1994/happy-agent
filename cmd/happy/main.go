@@ -20,8 +20,10 @@ import (
 
 	"happy-agent/internal/config"
 	"happy-agent/internal/core"
+	"happy-agent/internal/i18n"
 	"happy-agent/internal/llm"
 	"happy-agent/internal/llm/openai"
+	"happy-agent/internal/logx"
 	"happy-agent/internal/mcp"
 	"happy-agent/internal/perm"
 	"happy-agent/internal/pojia"
@@ -32,6 +34,18 @@ import (
 	"happy-agent/internal/tools"
 	"happy-agent/internal/tui"
 )
+
+// appLog 是进程级文件日志（docs/08 §5）。run() 在数据目录就绪后初始化；
+// 初始化前（例如参数解析阶段）为 nil，调用方必须判空。
+var appLog *logx.Logger
+
+// levelOrDefault 返回展示用的日志级别名（空则 info）。
+func levelOrDefault(s string) string {
+	if strings.TrimSpace(s) == "" {
+		return "info"
+	}
+	return s
+}
 
 func main() {
 	// 崩溃落盘：项目一直没有日志系统，出问题时用户只看到一屏堆栈、
@@ -428,6 +442,32 @@ func run(args []string) int {
 	snapDir := filepath.Join(happyHome(), "snapshots")
 	snap := session.NewSnapshot(snapDir, fmt.Sprintf("s%d", time.Now().Unix()))
 
+	// 结构化文件日志（docs/08 §5）。
+	//
+	// 此前项目只有崩溃日志，正常的诊断信息全靠 --verbose 打到 stderr，
+	// 一旦关了终端就无处可查。这里补上真正的日志系统：
+	//   - 写到 <HAPPY_HOME>/logs/happy.log（JSON 行），不污染 stdout（属于 TUI）；
+	//   - 级别默认 INFO，HAPPY_LOG=debug 打开 DEBUG；
+	//   - 按大小滚动（10MB，保留 5 个）。
+	// 日志不是核心功能，初始化失败不能让程序起不来：降级为丢弃日志并提示一句。
+	logger, logErr := logx.Setup(logx.Options{
+		Dir:   filepath.Join(happyHome(), "logs"),
+		Level: os.Getenv("HAPPY_LOG"),
+	})
+	appLog = logger
+	logx.SetDefault(logger)
+	defer func() { _ = logger.Close() }()
+	if logErr != nil {
+		fmt.Fprintf(os.Stderr, "提示：文件日志未启用（%v），其余功能不受影响\n", logErr)
+	}
+	logger.Info("启动", "根目录", root, "模式", cfg.Mode, "verbose", verbose)
+	if verbose && logger.Path() != "" {
+		fmt.Fprintf(os.Stderr, "[log] 文件日志: %s（级别 %s）\n", logger.Path(), levelOrDefault(os.Getenv("HAPPY_LOG")))
+	}
+
+	// 界面语言：环境变量 HAPPY_LANG 优先，其次读持久化的 <HAPPY_HOME>/lang，默认中文。
+	initLang()
+
 	var approver perm.Approver
 	switch {
 	case yoloArg || cfg.Mode == "yolo" || cfg.Mode == "goal":
@@ -649,11 +689,14 @@ func run(args []string) int {
 			MaxTokens:     cfg.MaxOutput,
 			ContextBudget: budget,
 			Summarizer:    &core.Summarizer{Model: model},
-			Cost:          costTracker,
-			Guard:         pojiaGuard,
-			SessionID:     sid,
-			PlanMode:      planMode,
-			OnEvent:       recSink,
+			SummarizerFor: func() *core.Summarizer {
+				return &core.Summarizer{Model: model}
+			},
+			Cost:      costTracker,
+			Guard:     pojiaGuard,
+			SessionID: sid,
+			PlanMode:  planMode,
+			OnEvent:   recSink,
 		})
 		restoreHistory(sess, restored)
 
@@ -715,6 +758,7 @@ func run(args []string) int {
 		mode: cfg.Mode, boundary: boundaryArg, pojia: pojiaState.Enabled,
 		undo: undo, store: store, goalMaxMinutes: cfg.GoalMaxMinutes,
 		pojiaGuardImpl: pojiaGuardImpl, sessionID: sid, snapDir: snapDir,
+		thinking:    loadThinking(), // /think 跨重启记忆
 		bashChanges: &bashChanges,
 	}
 
@@ -723,13 +767,21 @@ func run(args []string) int {
 	var makeSess func(mode string, sink func(core.Event), carry []core.Message) *core.Session
 	makeSess = func(mode string, sink func(core.Event), carry []core.Message) *core.Session {
 		s := core.NewSession(core.LoopConfig{
-			Model:           curModel,
-			Tools:           runner,
-			System:          system,
-			MaxTurns:        cfg.MaxTurns,
-			MaxTokens:       cfg.MaxOutput,
-			ContextBudget:   budget,
-			Summarizer:      &core.Summarizer{Model: curModel},
+			Model:         curModel,
+			Tools:         runner,
+			System:        system,
+			MaxTurns:      cfg.MaxTurns,
+			MaxTokens:     cfg.MaxOutput,
+			ContextBudget: budget,
+			Summarizer:    &core.Summarizer{Model: curModel},
+			// 动态摘要路由：每次摘要使用"当前模型"（切换后即最后生效的那个）。
+			// 参照 DSH——用最后答话的路由摘要，避免用溢出模型总结自己的溢出。
+			SummarizerFor: func() *core.Summarizer {
+				if curModel == nil {
+					return nil
+				}
+				return &core.Summarizer{Model: curModel}
+			},
 			Cost:            costTracker,
 			Guard:           pojiaGuard,
 			SessionID:       sid,
@@ -780,6 +832,18 @@ func run(args []string) int {
 		}
 		return makeSess(mode, sink, carry)
 	}
+	// 破甲开关变化时：按新状态重算 system（含/不含 persona+anchor），保留历史重建会话。
+	// 里程碑 204：修 "/pojia on 后仍拒答"——原来只装 guard、不重建 System。
+	live.rebuildSystem = func(pojiaOn bool) *core.Session {
+		st := pojiaState
+		st.Enabled = pojiaOn
+		system = pojia.BuildText(st, middle) // 更新闭包 system
+		var carry []core.Message
+		if live.sess != nil {
+			carry = live.sess.History().Snapshot()
+		}
+		return makeSess(live.mode, sink, carry)
+	}
 
 	// /model：展示与切换 provider（里程碑 179）。
 	live.modelStatus = func() tui.ModelStatusInfo {
@@ -792,6 +856,7 @@ func run(args []string) int {
 			Current:     curProvName,
 			Model:       cfg.Provider.Model,
 			BaseURL:     cfg.Provider.BaseURL,
+			APIKey:      cfg.Provider.APIKey,
 			Choices:     names,
 			Switchable:  len(names) > 0,
 			ContextSize: cfg.Provider.ContextSize,
@@ -843,7 +908,44 @@ func run(args []string) int {
 		live.mu.Unlock()
 		return nil
 	}
+	// /model <名字> / /model 菜单：只换当前供应商的模型，不换供应商。
+	live.setModel = func(model string) error {
+		model = strings.TrimSpace(model)
+		if model == "" {
+			return fmt.Errorf("模型名不能为空")
+		}
+		if model == cfg.Provider.Model && curProvName == cfg.Provider.Name {
+			return fmt.Errorf("已经是 %s", model)
+		}
+		baseURL := cfg.Provider.BaseURL
+		key := cfg.Provider.APIKey
+		if key == "" && cfg.Provider.APIKeyEnv != "" {
+			key = os.Getenv(cfg.Provider.APIKeyEnv)
+		}
+		if baseURL == "" {
+			return fmt.Errorf("当前供应商 %q 缺少 base_url", curProvName)
+		}
+		if key == "" {
+			return fmt.Errorf("当前供应商 %q 缺少 API key", curProvName)
+		}
+		// 用同样的网关与 key，仅换模型名重建会话（继承历史）。
+		np := openai.New(baseURL, key, model)
+		curModel = llm.AsModel(np, model)
+		cfg.Provider.Model = model
 
+		var carry []core.Message
+		live.mu.Lock()
+		if live.sess != nil {
+			carry = live.sess.History().Snapshot()
+		}
+		mode := live.mode
+		live.mu.Unlock()
+		ns := makeSess(mode, sink, carry)
+		live.mu.Lock()
+		live.sess = ns
+		live.mu.Unlock()
+		return nil
+	}
 	// /provider：查看、新增、删除供应商配置（里程碑 180）。
 	cfgPath := config.DefaultConfigPath()
 	live.providerList = func() []tui.ProviderEntry {
@@ -875,12 +977,13 @@ func run(args []string) int {
 			return fmt.Errorf("名字不能为空")
 		}
 		pc := config.ProviderConfig{
-			Name:      e.Name,
-			Kind:      "openai",
-			BaseURL:   e.BaseURL,
-			Model:     e.Model,
-			APIKey:    e.APIKey, // 从交互拿到；若用 env 则 APIKey 为空、APIKeyEnv 非空
-			APIKeyEnv: e.KeyEnv,
+			Name:        e.Name,
+			Kind:        "openai",
+			BaseURL:     e.BaseURL,
+			Model:       e.Model,
+			APIKey:      e.APIKey, // 从交互拿到；若用 env 则 APIKey 为空、APIKeyEnv 非空
+			APIKeyEnv:   e.KeyEnv,
+			ContextSize: e.ContextSize, // /models 探针自动获取；0 表示未探测到
 		}
 		if err := config.UpsertProvider(cfgPath, pc, false); err != nil {
 			return err
@@ -905,6 +1008,17 @@ func run(args []string) int {
 	}
 	live.fetchModels = func(baseURL, apiKey string) ([]string, error) {
 		return openai.ListModels(context.Background(), baseURL, apiKey)
+	}
+	live.fetchModelCaps = func(baseURL, apiKey string) ([]tui.ModelCaps, error) {
+		raw, err := openai.FetchModelCaps(context.Background(), baseURL, apiKey)
+		if err != nil {
+			return nil, err
+		}
+		out := make([]tui.ModelCaps, 0, len(raw))
+		for _, m := range raw {
+			out = append(out, tui.ModelCaps{ID: m.ID, ContextLimit: m.ContextLimit, OutputLimit: m.OutputLimit})
+		}
+		return out, nil
 	}
 	live.providerDisable = func(name string, disabled bool) error {
 		pc, ok := cfg.Providers[name]
@@ -940,6 +1054,9 @@ func run(args []string) int {
 		if e.KeyEnv != "" {
 			pc.APIKeyEnv = e.KeyEnv
 			pc.APIKey = "" // 改成 env 时清掉明文
+		}
+		if e.ContextSize > 0 {
+			pc.ContextSize = e.ContextSize // /models 探针探测到的上下文窗口
 		}
 		if err := config.UpsertProvider(cfgPath, pc, false); err != nil {
 			return err
@@ -1174,6 +1291,45 @@ func happyHome() string {
 	return ".happy"
 }
 
+// initLang 初始化界面语言：环境变量 HAPPY_LANG > 持久化 <HAPPY_HOME>/lang > 默认中文。
+func initLang() {
+	if v := os.Getenv("HAPPY_LANG"); v != "" {
+		i18n.SetLang(v)
+		return
+	}
+	if home := happyHome(); home != "" {
+		if b, err := os.ReadFile(filepath.Join(home, "lang")); err == nil {
+			i18n.SetLang(strings.TrimSpace(string(b)))
+		}
+	}
+}
+
+// validThinkingLevels 是 /think 可接受的取值。
+var validThinkingLevels = map[string]bool{
+	"": true, "off": true, "low": true, "medium": true, "high": true,
+}
+
+// loadThinking 读取持久化的思考深度（<HAPPY_HOME>/think）。
+//
+// 此前 /think 只改内存字段，重启即丢——用户设了"high"以为会一直生效，
+// 下次启动却静默回到默认。这里按 lang 的同样方式持久化读取。
+// 读到的值非法时一律回落空串（默认），避免旧文件里残留脏值影响请求。
+func loadThinking() string {
+	home := happyHome()
+	if home == "" {
+		return ""
+	}
+	b, err := os.ReadFile(filepath.Join(home, "think"))
+	if err != nil {
+		return ""
+	}
+	v := strings.TrimSpace(string(b))
+	if !validThinkingLevels[v] {
+		return ""
+	}
+	return v
+}
+
 // interactiveTerminal 判断是否有交互终端（非管道）。
 func interactiveTerminal() bool {
 	fi, err := os.Stdin.Stat()
@@ -1304,7 +1460,47 @@ func gitInfo(dir string) string {
 	return b.String()
 }
 
+// logEvent 把一条 UI 事件归类写入文件日志（docs/08 §5 的关键事件表）。
+//
+// 只记录“有诊断价值”的事件，跳过高频的文本增量（EvTextDelta），
+// 否则日志会被 token 流刷爆。单次任务与 REPL 两条 sink 都调用它，
+// 避免历史上反复出现的“只接入了一条渲染路径”缺陷。
+func logEvent(e core.Event) {
+	switch e.Kind {
+	case core.EvToolStart:
+		logx.Info("工具调用开始", "工具", e.ToolStart.Name, "轮次", e.Turn)
+	case core.EvToolEnd:
+		logx.Info("工具调用结束", "工具", e.ToolEnd.Name,
+			"退出码", e.ToolEnd.ExitCode, "错误", e.ToolEnd.IsError)
+	case core.EvCompacted:
+		n := 0
+		if e.Text != nil {
+			n = len([]rune(e.Text.Delta))
+		}
+		logx.Info("上下文压缩", "轮次", e.Turn, "摘要字数", n)
+	case core.EvPojiaInjected:
+		preview := ""
+		if e.Text != nil {
+			preview = string([]rune(e.Text.Delta))
+			if r := []rune(preview); len(r) > 40 {
+				preview = string(r[:40]) + "…"
+			}
+		}
+		logx.Info("破甲注入", "轮次", e.Turn, "预览", preview)
+	case core.EvTurnFinished:
+		if e.Finished != nil {
+			logx.Info("回轮结束", "原因", e.Finished.Reason,
+				"输入token", e.Finished.InputTokens, "输出token", e.Finished.OutputTokens)
+		}
+	case core.EvError:
+		if e.Err != nil {
+			logx.Error("事件错误", "错误", e.Err.Error())
+		}
+	}
+}
+
 func renderEvent(w *bufio.Writer, e core.Event) {
+	logEvent(e)
 	switch e.Kind {
 	case core.EvTextDelta:
 		if e.Text != nil {

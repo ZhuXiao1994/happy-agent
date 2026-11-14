@@ -3,35 +3,44 @@ package tui
 import (
 	"sort"
 	"strings"
+
+	"happy-agent/internal/i18n"
 )
 
 // commandSpec 是一条命令的元数据，供联想补全与帮助共用。
-// Aliases 是别名（如 /q → /quit）；Help 是简短说明。
+// Aliases 是别名（如 /q → /quit）；HelpKey 是 i18n 文案 key。
 type commandSpec struct {
 	Name    string
 	Aliases []string
-	Help    string
+	HelpKey string
 }
+
+// help 返回当前语言下的命令说明。
+func (c commandSpec) help() string { return i18n.T(c.HelpKey) }
 
 // commandRegistry 是所有可联想命令的单一事实源。
 //
 // 里程碑 180：新增命令时只改这里，联想与 /help 都从它派生，
 // 避免"加了命令但联想列表里没有"的不一致。
+//
+// i18n：Help 改为 HelpKey，运行时按 /lang 取对应语言文案。
 var commandRegistry = []commandSpec{
-	{Name: "/mode", Help: "切换运行模式（plan/default/yolo/goal）"},
-	{Name: "/model", Help: "查看 / 切换 provider 与模型"},
-	{Name: "/provider", Help: "查看 / 新增 / 删除供应商配置"},
-	{Name: "/perm", Help: "切换文件边界（global/workspace）"},
-	{Name: "/think", Help: "设置思考深度（off/low/medium/high）"},
-	{Name: "/pojia", Help: "切换破甲 / 查看注入计数"},
-	{Name: "/diff", Help: "列出本会话未回滚的文件改动"},
-	{Name: "/clean", Help: "清理过期快照备份（需确认）"},
-	{Name: "/undo", Help: "回滚最近 n 轮文件改动"},
-	{Name: "/sessions", Help: "列出历史会话"},
-	{Name: "/new", Help: "开一个新对话（清空当前上下文）"},
-	{Name: "/resume", Help: "恢复指定会话"},
-	{Name: "/help", Aliases: []string{"/h"}, Help: "查看帮助"},
-	{Name: "/quit", Aliases: []string{"/exit", "/q"}, Help: "退出"},
+	{Name: "/mode", HelpKey: "cmd.mode"},
+	{Name: "/model", HelpKey: "cmd.model"},
+	{Name: "/provider", HelpKey: "cmd.provider"},
+	{Name: "/perm", HelpKey: "cmd.perm"},
+	{Name: "/lang", HelpKey: "cmd.lang"},
+	{Name: "/think", HelpKey: "cmd.think"},
+	{Name: "/pojia", HelpKey: "cmd.pojia"},
+	{Name: "/diff", HelpKey: "cmd.diff"},
+	{Name: "/clean", HelpKey: "cmd.clean"},
+	{Name: "/compact", HelpKey: "cmd.compact"},
+	{Name: "/undo", HelpKey: "cmd.undo"},
+	{Name: "/sessions", HelpKey: "cmd.sessions"},
+	{Name: "/new", HelpKey: "cmd.new"},
+	{Name: "/resume", HelpKey: "cmd.resume"},
+	{Name: "/help", Aliases: []string{"/h"}, HelpKey: "cmd.help"},
+	{Name: "/quit", Aliases: []string{"/exit", "/q"}, HelpKey: "cmd.quit"},
 }
 
 // commandSuggestions 返回以 prefix 开头的命令（含别名命中）。
@@ -57,7 +66,7 @@ func commandSuggestions(prefix string) (matches []string, resolved string) {
 		}
 		if hit && !seen[c.Name] {
 			seen[c.Name] = true
-			matches = append(matches, c.Name+"  "+c.Help)
+			matches = append(matches, c.Name+"  "+c.help())
 		}
 	}
 	sort.Strings(matches)

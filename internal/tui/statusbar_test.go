@@ -19,7 +19,7 @@ func TestRenderBottomBar_AllFields(t *testing.T) {
 	}
 	got := renderBottomBar(d)
 	for _, want := range []string{
-		"opendesign", "deepseek-v4.1-flash", "think:", "off",
+		"opendesign", "deepseek-v4.1-flash", "思考深度:", "off",
 		"211 tok/s", "12k/64k", "19%", "缓存 99%",
 	} {
 		if !strings.Contains(got, want) {
@@ -32,10 +32,11 @@ func TestRenderBottomBar_AllFields(t *testing.T) {
 	}
 }
 
-// 空数据不渲染（避免空白噪音）。
+// 破甲状态是常显的：即便其它字段全空，也应显示"破甲关"而非空串。
 func TestRenderBottomBar_Empty(t *testing.T) {
-	if got := renderBottomBar(statusData{CacheHitPct: -1}); got != "" {
-		t.Errorf("全空应返回空串，实际: %q", got)
+	got := renderBottomBar(statusData{CacheHitPct: -1})
+	if !strings.Contains(got, "破甲") {
+		t.Errorf("破甲状态应常显，实际: %q", got)
 	}
 }
 
@@ -142,4 +143,79 @@ func stripTestANSI(s string) string {
 		b.WriteRune(rs[i])
 	}
 	return b.String()
+}
+
+// Busy=true 时状态栏应显示"请求中"。
+func TestStatusBarBusy(t *testing.T) {
+	busy := renderBottomBar(statusData{Busy: true, Provider: "p", Model: "m", CacheHitPct: -1})
+	if !strings.Contains(busy, "请求中") {
+		t.Errorf("Busy 时状态栏应显示请求中，实际 %q", busy)
+	}
+	idle := renderBottomBar(statusData{Busy: false, Provider: "p", Model: "m", CacheHitPct: -1})
+	if strings.Contains(idle, "请求中") {
+		t.Errorf("非 Busy 不应显示请求中，实际 %q", idle)
+	}
+}
+
+// 底栏应显示当前权限边界：当前目录 与 所有目录 都能看到，且区分明显。
+func TestStatusBarShowsPermBoundary(t *testing.T) {
+	ws := renderBottomBar(statusData{Boundary: "workspace", CacheHitPct: -1})
+	if !strings.Contains(ws, "权限：当前目录") {
+		t.Errorf("workspace 边界应在底栏显示「权限：当前目录」，实际 %q", ws)
+	}
+	gl := renderBottomBar(statusData{Boundary: "global", CacheHitPct: -1})
+	if !strings.Contains(gl, "权限：所有目录") {
+		t.Errorf("global 边界应在底栏显示「权限：所有目录」，实际 %q", gl)
+	}
+	// 空边界按当前目录处理（默认态也要能看到）。
+	empty := renderBottomBar(statusData{CacheHitPct: -1})
+	if !strings.Contains(empty, "权限：当前目录") {
+		t.Errorf("边界为空时应默认显示「权限：当前目录」，实际 %q", empty)
+	}
+}
+
+// 宽窗口：状态栏应为一行。
+func TestRenderBarLines_WideIsOneLine(t *testing.T) {
+	d := statusData{
+		Provider: "opendesign", Model: "deepseek-v4.1-flash", Thinking: "off",
+		TokPerSec: 211, ContextUsed: 12300, ContextMax: 64000, CacheHitPct: 99,
+		Turns: 318, Steps: 6999, ModelDur: 750*time.Minute + 55*time.Second,
+		ToolDur: 1956*time.Minute + 4*time.Second, TTFT: 4600 * time.Millisecond, TTFTSeen: true,
+	}
+	lines := renderBarLines(d, 400) // 足够宽
+	if len(lines) != 1 {
+		t.Fatalf("宽窗口应为 1 行，实得 %d 行: %v", len(lines), lines)
+	}
+}
+
+// 窄窗口：状态栏应拆成两行，且第二行含用量/统计。
+func TestRenderBarLines_NarrowIsTwoLines(t *testing.T) {
+	d := statusData{
+		Provider: "opendesign", Model: "deepseek-v4.1-flash", Thinking: "off",
+		TokPerSec: 211, ContextUsed: 12300, ContextMax: 64000, CacheHitPct: 99,
+		Turns: 318, Steps: 6999, TTFT: 4600 * time.Millisecond, TTFTSeen: true,
+	}
+	lines := renderBarLines(d, 40) // 很窄
+	if len(lines) != 2 {
+		t.Fatalf("窄窗口应为 2 行，实得 %d 行: %v", len(lines), lines)
+	}
+	// 第一行含模型，第二行含上下文/缓存/统计。
+	if !strings.Contains(lines[0], "deepseek-v4.1-flash") {
+		t.Errorf("第一行应含模型: %q", lines[0])
+	}
+	joined := lines[0] + lines[1]
+	for _, want := range []string{"12k/64k", "缓存 99%", "318", "6999"} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("两行合计缺少 %q", want)
+		}
+	}
+}
+
+// 未知宽度（0）时保守用一行，交给上层截断。
+func TestRenderBarLines_UnknownWidthOneLine(t *testing.T) {
+	d := statusData{Provider: "p", Model: "m", CacheHitPct: -1}
+	lines := renderBarLines(d, 0)
+	if len(lines) != 1 {
+		t.Fatalf("未知宽度应为 1 行，实得 %d", len(lines))
+	}
 }

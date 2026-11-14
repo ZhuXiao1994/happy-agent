@@ -10058,6 +10058,38 @@ if specific := bodyHint(body); specific != "" {
 - 自造测试：验证"我以为会发生的"
 - 真实使用：暴露"我不知道会发生"
 
+## IME 候选窗丢失：控制台宿主实锤无解，留待 GUI 阶段
+
+**现象**：TUI（alt-screen 与主屏都试过）里切中文输入法打拼音，**候选字选字框不出现**，只能盲打。
+
+**实证**（`cmd/imeprobe`，真实终端跑出来的，不是推的）：
+
+| 模式 | 做法 | 候选窗 |
+|---|---|---|
+| mode1 | alt-screen + 纯 `ReadConsoleInputW` | ✗ 无 |
+| mode2 | 主屏 + 每帧 `SetConsoleCursorPosition` 钉光标 | ✗ 无 |
+| mode3 | 诊断 `ImmGetContext` / `ImmGetCandidateList` | `ImmGetContext(HWND)=0x0 → nil` |
+
+mode3 关键输出（PowerShell 7.6.2 / 经典 ConHost 独立窗口，`WT_SESSION` 为空）：
+
+```
+GetConsoleWindow HWND = 0x280ED2
+ImmGetContext(HWND) = 0x0 → nil   ← IME 上下文根本挂不上
+key vk=0x10 char=0x4F60 | buf="ni你"   | comp=<no context> | cands=<no context>
+```
+
+敲 `nihao` 时 buf 逐字变 `ni你` `ni你"` `ni你"好"` —— **汉字确实通过 ConHost 的 WM_CHAR 上屏了**，
+但 `ImmGetContext` 始终 nil，`ImmGetCandidateList` 连调用都无从谈起。
+
+**根因**：ConHost 这个控制台宿主**故意不向控制台窗口暴露 IMM 上下文**。候选窗它自己管、在自己的层里画，
+但在 raw-input 管线（关掉 `ENABLE_LINE_INPUT`/`ENABLE_ECHO_INPUT`，保留 `ENABLE_PROCESSED_INPUT`）下它不画；
+应用想接管自绘又拿不到上下文。三条路（A alt-screen / B 钉光标 / C 自绘候选窗）**全部证伪**。
+
+**决策（用户拍板）**：不在控制台阶段死磕。等整体完成后做 **GUI 版本**，真正的 TSF/GUI 窗口天然带 IME 候选窗，
+届时此问题自然消失。当前控制台形态下接受"行内输入、无候选预览"的已知限制，文档如实标注。
+
+`cmd/imeprobe` 三个模式保留，作为日后复查 IME 上下文的诊断工具（`go run ./cmd/imeprobe mode1|mode2|mode3`）。
+
 ## 已知缺口（后续里程碑）
 
 - ~~会话持久化与 `--last`~~（第 4 周已完成）
@@ -10066,3 +10098,4 @@ if specific := bodyHint(body); specific != "" {
 - ~~repo map、上下文压缩~~（第 4 周）；~~subagent~~（第 6 周）
 - ~~破甲栈、MCP~~（第 5 周已完成）
 - ~~四个运行模式~~（第 6 周完成：plan 只读、yolo 不问写入、goal 判据、default 询问）
+- **IME 候选窗（中文选字框）** —— 控制台宿主无解，实锤见上节；随 **GUI 版本**一并解决

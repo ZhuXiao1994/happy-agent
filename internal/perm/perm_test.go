@@ -167,13 +167,13 @@ func TestGate_YoloSkipsAsk(t *testing.T) {
 	}
 }
 
-// Gate: default 模式需要确认，无 approver 时拒绝
-func TestGate_DefaultNeedsApproval(t *testing.T) {
+// Gate: default 模式工作区内写入直接放行（新规格：当前目录内增删改查全允许，不逐次询问）
+func TestGate_DefaultAllowsInsideWorkspace(t *testing.T) {
 	root := t.TempDir()
 	g, _ := NewGuard(Policy{Root: root, Boundary: BoundaryWorkspace})
 	gate := NewGate(g, nil, ModeDefault)
-	if err := gate.CheckWrite(context.Background(), "Edit", "a.go", ""); err == nil {
-		t.Fatal("default 模式无 approver 时应拒绝")
+	if err := gate.CheckWrite(context.Background(), "Edit", "a.go", ""); err != nil {
+		t.Fatalf("default 模式工作区内写应直接放行，实得: %v", err)
 	}
 }
 

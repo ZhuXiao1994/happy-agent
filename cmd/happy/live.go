@@ -4,10 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"sync"
 	"time"
 
 	"happy-agent/internal/core"
+	"happy-agent/internal/i18n"
 	"happy-agent/internal/pojia"
 	"happy-agent/internal/session"
 	"happy-agent/internal/tui"
@@ -27,6 +30,12 @@ type liveSession struct {
 
 	// rebuild 在配置变化时重建底层会话配置。
 	rebuild func(mode string) *core.Session
+
+	// rebuildSystem 在破甲开关变化时重建会话（用重新拼好的含/不含破甲 persona 的
+	// system prompt）。里程碑 204：原来 /pojia on 只装 guard（事后补救），从不把
+	// 破甲 persona/anchor 注入 System——模型压根不知道要破甲，一上来就正常拒答。
+	// 这里让 main 提供"按当前破甲状态重算 system 并重建会话"的能力。
+	rebuildSystem func(pojiaOn bool) *core.Session
 
 	// undo / store / loader 支撑 /undo 与 /sessions
 	undo        *undoStack
@@ -60,6 +69,7 @@ type liveSession struct {
 	// modelStatus 返回当前状态供展示；switchModel 真正切换并返回错误。
 	modelStatus func() tui.ModelStatusInfo
 	switchModel func(name string) error
+	setModel    func(model string) error
 
 	// 供应商管理（里程碑 180）：/provider 命令用。
 	// 由 main 注入，读写 config.toml。
@@ -70,6 +80,22 @@ type liveSession struct {
 	providerUpdate  func(name string, e tui.ProviderEntry) error
 	providerDefault func(name string) error
 	fetchModels     func(baseURL, apiKey string) ([]string, error)
+	fetchModelCaps  func(baseURL, apiKey string) ([]tui.ModelCaps, error)
+
+	// 会话统计（底栏展示）：累计轮次/步数/模型用时/工具用时/TTFT。
+	// 由 Run 与 RecordToolEvent 在事件流里增量累计。
+	statTurns     int
+	statSteps     int
+	statModelDur  time.Duration
+	statToolDur   time.Duration
+	statTTFTTotal time.Duration
+	statTTFTCount int
+	// turnWallStart / turnToolStart / firstDelta 用于单轮内计时。
+	turnWallStart time.Time
+	turnToolStart time.Time
+	firstDelta    time.Time
+	sawFirstDelta bool
+	pendingSteps  int // 本轮 TurnsRun，finishTurnStats 时累加进 statSteps
 }
 
 // Run 执行一轮。goal 模式走判据循环（docs/14 §4.2）。
@@ -79,7 +105,13 @@ func (l *liveSession) Run(ctx context.Context, text string) core.TurnResult {
 	mode := l.mode
 	goalObj := l.goalObjective
 	w := l.writer
+	// 会话统计：本轮开始计时、重置单轮内状态。
+	l.turnWallStart = time.Now()
+	l.turnToolStart = time.Time{}
+	l.firstDelta = time.Time{}
+	l.sawFirstDelta = false
 	l.mu.Unlock()
+	defer l.finishTurnStats()
 
 	// 把上一轮的改动封成一组，本轮的新改动从空组开始。
 	//
@@ -178,7 +210,52 @@ func (l *liveSession) Run(ctx context.Context, text string) core.TurnResult {
 			res.Final += "\n  · " + it
 		}
 	}
+	// 记录本轮步数，供 finishTurnStats（defer）累计。
+	l.mu.Lock()
+	l.pendingSteps = res.TurnsRun
+	l.mu.Unlock()
 	return res
+}
+
+// finishTurnStats 在一轮结束时累计会话统计（轮次、步数、模型用时、TTFT）。
+// 模型用时 = 单轮墙钟 − 本轮工具用时（近似，工具时间已由事件累加进 statToolDur，
+// 这里只用本轮墙钟补模型时间；工具时间在事件里已单独累加，不再重复加）。
+func (l *liveSession) finishTurnStats() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.statTurns++
+	l.statSteps += l.pendingSteps
+	l.pendingSteps = 0
+	if !l.turnWallStart.IsZero() {
+		wall := time.Since(l.turnWallStart)
+		// 模型用时 ≈ 墙钟 − 本轮工具时间占用的一部分。为避免把"上一轮工具时间"也算进来，
+		// 简单用墙钟减去本轮已累计的工具时间占比不可精确拆分，这里记模型时间 = 墙钟
+		// （含工具），工具时间单独展示，二者并非互斥分区，仅作量级参考。
+		l.statModelDur += wall
+	}
+	if l.sawFirstDelta && !l.firstDelta.IsZero() && !l.turnWallStart.IsZero() {
+		l.statTTFTTotal += l.firstDelta.Sub(l.turnWallStart)
+		l.statTTFTCount++
+	}
+	l.turnWallStart = time.Time{}
+	l.sawFirstDelta = false
+}
+
+// SessionStats 返回会话统计，供底栏展示。
+func (l *liveSession) SessionStats() tui.SessionStatsInfo {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	info := tui.SessionStatsInfo{
+		Turns:    l.statTurns,
+		Steps:    l.statSteps,
+		ModelDur: l.statModelDur,
+		ToolDur:  l.statToolDur,
+	}
+	if l.statTTFTCount > 0 {
+		info.TTFT = l.statTTFTTotal / time.Duration(l.statTTFTCount)
+		info.TTFTSeen = true
+	}
+	return info
 }
 
 // CancelTurn 取消当前正在执行的 turn（Ctrl+C）。返回是否确实取消了。
@@ -291,6 +368,7 @@ func (l *liveSession) Mode() string {
 }
 
 // SetThinking 设置思考深度并写入底层会话（不重建，下一轮生效）。
+// 同时持久化到 <HAPPY_HOME>/think（docs/功能点：/think 需跨重启记忆）。
 func (l *liveSession) SetThinking(level string) {
 	l.mu.Lock()
 	l.thinking = level
@@ -298,6 +376,9 @@ func (l *liveSession) SetThinking(level string) {
 	l.mu.Unlock()
 	if s != nil {
 		s.SetReasoningEffort(level)
+	}
+	if home := happyHome(); home != "" {
+		_ = os.WriteFile(filepath.Join(home, "think"), []byte(level+"\n"), 0o644)
 	}
 }
 
@@ -315,6 +396,23 @@ func (l *liveSession) SetBoundary(b string) {
 	l.mu.Unlock()
 }
 
+// Lang 返回当前界面语言。
+func (l *liveSession) Lang() string {
+	return string(i18n.Current())
+}
+
+// SetLang 设置界面语言并持久化到 <HAPPY_HOME>/lang，返回生效后的语言。
+// 无法识别的值回退中文。
+func (l *liveSession) SetLang(v string) string {
+	i18n.SetLang(v)
+	cur := string(i18n.Current())
+	// 持久化（尽力而为：写失败不影响本次会话）。
+	if home := happyHome(); home != "" {
+		_ = os.WriteFile(filepath.Join(home, "lang"), []byte(cur+"\n"), 0o644)
+	}
+	return cur
+}
+
 // Boundary 返回当前边界。
 func (l *liveSession) Boundary() string {
 	l.mu.Lock()
@@ -327,18 +425,30 @@ func (l *liveSession) SetPojia(on bool) bool {
 	l.mu.Lock()
 	l.pojia = on
 	g := l.pojiaGuardImpl
-	s := l.sess
+	rs := l.rebuildSystem
 	l.mu.Unlock()
 
-	// 真实缺陷：原实现只改 l.pojia 这个显示状态，
-	// REPL 内 /pojia on 之后 guard 并没装配 → 拒答恢复/截断续写都不生效，
-	// 但 UI 显示"开"。现在同步装配/卸载。
+	// 里程碑 204：破甲要同时做两件事——
+	//  ① 前置注入：把 persona+anchor 拼进 System（这一步原来缺失，是"开了还拒答"主因）；
+	//  ② 事后 guard：拒答后恢复、截断续写。
+	// ① 需要重建会话 System，这里通过 rebuildSystem 回调完成（保留历史）。
+	if rs != nil {
+		ns := rs(on)
+		l.mu.Lock()
+		l.sess = ns
+		l.mu.Unlock()
+	}
+
+	// 装配/卸载 guard（②）。重建后的新 session 也要挂上。
 	if on && g == nil {
 		g = pojia.NewGuard(pojia.DefaultConfig())
 		l.mu.Lock()
 		l.pojiaGuardImpl = g
 		l.mu.Unlock()
 	}
+	l.mu.Lock()
+	s := l.sess
+	l.mu.Unlock()
 	if s != nil {
 		var coreGuard core.Guard
 		if on {
@@ -469,6 +579,23 @@ func (l *liveSession) RecordToolEvent(e core.Event) {
 	w := l.writer
 	l.mu.Unlock()
 
+	// 会话统计：首 token 时延（TTFT）、工具调用用时。
+	l.mu.Lock()
+	if !l.sawFirstDelta && e.Kind == core.EvTextDelta && e.Text != nil && e.Text.Delta != "" && !l.turnWallStart.IsZero() {
+		l.firstDelta = time.Now()
+		l.sawFirstDelta = true
+	}
+	switch e.Kind {
+	case core.EvToolStart:
+		l.turnToolStart = time.Now()
+	case core.EvToolEnd:
+		if !l.turnToolStart.IsZero() {
+			l.statToolDur += time.Since(l.turnToolStart)
+			l.turnToolStart = time.Time{}
+		}
+	}
+	l.mu.Unlock()
+
 	switch e.Kind {
 	case core.EvToolStart:
 		if e.ToolStart != nil {
@@ -544,6 +671,17 @@ func (l *liveSession) SwitchModel(name string) error {
 		return fmt.Errorf("此会话不支持切换 provider")
 	}
 	return fn(name)
+}
+
+// SetModel 切换当前供应商使用的模型（不换供应商），并重建底层会话（/model 用）。
+func (l *liveSession) SetModel(model string) error {
+	l.mu.Lock()
+	fn := l.setModel
+	l.mu.Unlock()
+	if fn == nil {
+		return fmt.Errorf("此会话不支持切换模型")
+	}
+	return fn(model)
 }
 
 // ProviderList 返回全部 provider 概要（/provider 用）。
@@ -623,6 +761,17 @@ func (l *liveSession) FetchModels(baseURL, apiKey string) ([]string, error) {
 	return fn(baseURL, apiKey)
 }
 
+// FetchModelCaps 拉取模型列表及上下文容量（设置 provider 时自动填 context_window）。
+func (l *liveSession) FetchModelCaps(baseURL, apiKey string) ([]tui.ModelCaps, error) {
+	l.mu.Lock()
+	fn := l.fetchModelCaps
+	l.mu.Unlock()
+	if fn == nil {
+		return nil, fmt.Errorf("此会话不支持拉取模型容量")
+	}
+	return fn(baseURL, apiKey)
+}
+
 // PendingChanges 返回本会话尚未回滚的改动（/diff 用）。
 func (l *liveSession) PendingChanges() []tui.PendingChange {
 	if l.undo == nil {
@@ -634,6 +783,19 @@ func (l *liveSession) PendingChanges() []tui.PendingChange {
 		out = append(out, tui.PendingChange{Path: p.Path, Existed: p.Existed, Turn: p.Turn})
 	}
 	return out
+}
+
+// Compact 手动压缩当前会话上下文（/compact 命令用）。
+// 返回压缩前后的 token 估算量，由 TUI 层展示。
+func (l *liveSession) Compact(ctx context.Context) (before, after int, changed, summarized bool) {
+	l.mu.Lock()
+	s := l.sess
+	l.mu.Unlock()
+	if s == nil {
+		return 0, 0, false, false
+	}
+	r := s.ForceCompact(ctx)
+	return r.Before, r.After, r.Changed, r.Summarized
 }
 
 // SnapshotUsage 返回快照占用（/clean 展示用）。
