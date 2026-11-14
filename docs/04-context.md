@@ -302,6 +302,23 @@ func sanitize(msgs []Message) []Message {
 
 对照 DSH 的完整差异见 [`docs/compaction-vs-dsh.md`](compaction-vs-dsh.md)。
 
+> **待实测备注（2026-11-14）**：以上六项的正确性目前由单元测试覆盖
+> （`internal/core/compaction_overhaul_test.go`：token 切分 / 配对平衡 / token 保留 /
+> 更小检查 / 恢复重试 / 动态路由）。但**端到端自动压缩链路尚未实机验证**——
+> 因为当前模型窗口是 1M，正常任务很难让上下文撑到 80% 阈值，无法自然触达。
+>
+> 后续要实机验证时，用以下任一方式降低门槛即可复现（不改代码）：
+> 1. **临时调小 `context_window`**：`ContextBudget` 默认取 `context_window × 70%`
+>    （`main.go`），把该 provider 的 `context_window` 改成小值（如 `20000`，
+>    则预算 14000、80% 阈值 11200）后正常聊几句就会触发自动压缩；也可在配置里
+>    直接设 `context.budget = <tokens>`（`config.toml`，覆盖默认 70% 推算）。
+>    注意预算低于 `minUsefulBudget=4000` 时压缩被禁用，所以别设太小。
+> 2. **用 `/compact` 手动触发**：手动入口不依赖阈值，直接验证压缩动作本身。
+>
+> 验证要点：① 触发后只压到 80% 线下即停（不是砍到 60%）；② 保留的近期原文按 token
+> 量稳定在 `budget × 0.16` 附近；③ 压缩后无孤立 tool 消息；④ 摘要不比原文大；
+> ⑤ 若一次压不下去会再压一轮（`CompactionRetries`）；⑥ 底栏 `ctx` 数值同步下降。
+
 ## 4. Subagent（任务隔离）
 
 ### 4.1 解决的问题
