@@ -653,6 +653,9 @@ func run(args []string) int {
 			MaxTokens:     cfg.MaxOutput,
 			ContextBudget: budget,
 			Summarizer:    &core.Summarizer{Model: model},
+			SummarizerFor: func() *core.Summarizer {
+				return &core.Summarizer{Model: model}
+			},
 			Cost:          costTracker,
 			Guard:         pojiaGuard,
 			SessionID:     sid,
@@ -734,6 +737,14 @@ func run(args []string) int {
 			MaxTokens:       cfg.MaxOutput,
 			ContextBudget:   budget,
 			Summarizer:      &core.Summarizer{Model: curModel},
+			// 动态摘要路由：每次摘要使用"当前模型"（切换后即最后生效的那个）。
+			// 参照 DSH——用最后答话的路由摘要，避免用溢出模型总结自己的溢出。
+			SummarizerFor: func() *core.Summarizer {
+				if curModel == nil {
+					return nil
+				}
+				return &core.Summarizer{Model: curModel}
+			},
 			Cost:            costTracker,
 			Guard:           pojiaGuard,
 			SessionID:       sid,

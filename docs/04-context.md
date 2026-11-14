@@ -278,14 +278,29 @@ func sanitize(msgs []Message) []Message {
 
 与自动压缩的区别：**不看阈值，调用就一定尝试压缩**。策略（`core.Session.ForceCompact`）：
 
-1. 目标 = `max(4000, 当前 token × 0.5)`——直接砍到一半左右，下手比自动压缩（0.6）狠。
-2. 先走 MicroCompact（免费、确定性裁剪，§3.2）。
-3. 仍超目标且配了 Summarizer 时，再走模型摘要（付费，§3.3）。
+1. 目标 = `max(4000, 当前 token × 0.5)`——直接砍到一半左右，比自动压缩更狠。
+2. 先走 MicroCompact（免费、确定性裁剪，§3.2），保留尾部按 token 预算。
+3. 仍超目标且配了摘要模型时，再走模型摘要（付费，§3.3）。
 4. 历史本来就 ≤ 目标 → 无操作，提示"无需压缩"（避免白抹 Read 结果）。
 
 返回 `CompactResult{Before, After, Changed, Summarized}`，UI 展示 `before → after token`；
 底栏 `ctx` 用量同步刷新为压缩后的值。历史太短不会压——与 `ensureBudget` 的
 `minUsefulBudget=4000` 保护同理。
+
+### 3.8 压缩质量重构（借鉴 DSH）
+
+触发阈值（80%）不变。重构的是「一旦决定压，就压得对」的六件事：
+
+1. **保留尾部按 token 预算**（`Compactor.RetainRatio`，默认 0.16），不再按轮数
+   `KeepRecentTurns`。长短轮混合时保留量稳定。
+2. **切分边界保证 tool 配对平衡**（`SplitForSummaryByTokens` / `MicroCompact` 的
+   `toolPairingBalancedBeforeIndex`）：从源头不产生孤立 tool 消息，`Sanitize` 退化为保险。
+3. **压缩目标是"降到阈值以下即止"**，用 `CompactionRetries`（默认 1）迭代，不再固定砍到 60%。
+4. **摘要必须更小**（`trySummarize`）：新历史不小于原历史就放弃本次摘要，防越压越大。
+5. **摘要失败恢复**：首次失败时把保留预算减半重试一次。
+6. **动态摘要路由**（`LoopConfig.SummarizerFor`）：优先用"当前模型"摘要，回退到固定 Summarizer。
+
+对照 DSH 的完整差异见 [`docs/compaction-vs-dsh.md`](compaction-vs-dsh.md)。
 
 ## 4. Subagent（任务隔离）
 
