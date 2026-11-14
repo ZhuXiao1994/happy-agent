@@ -708,37 +708,35 @@ func (r *REPL) handleCommand(cmd string) bool {
 		// docs/08 §1.4：删除必须二次确认并显示将删除的文件总大小。
 		files, bytes := r.Sess.SnapshotUsage()
 		if files == 0 {
-			fmt.Fprintln(r.out, style.FG(style.Muted, "没有快照文件"))
+			fmt.Fprintln(r.out, style.FG(style.Muted, i18n.T("clean.no_files")))
 			r.out.Flush()
 			break
 		}
-		fmt.Fprintf(r.out, "快照目录：%d 个文件，共 %s\n", files, humanBytes(bytes))
-		fmt.Fprintf(r.out, "将清理：超过 14 天且未被 undo 索引引用的备份\n")
-		fmt.Fprintf(r.out, "确认清理？输入 yes 继续：")
+		fmt.Fprintf(r.out, "%s\n", i18n.Tf("clean.usage_head", files, humanBytes(bytes)))
+		fmt.Fprintln(r.out, i18n.T("clean.will_clean"))
+		fmt.Fprint(r.out, i18n.T("clean.confirm"))
 		r.out.Flush()
 
 		var answer string
 		if err := r.readAnswer(&answer); err != nil || answer != "yes" {
-			fmt.Fprintln(r.out, style.FG(style.Muted, "已取消"))
+			fmt.Fprintln(r.out, style.FG(style.Muted, i18n.T("clean.cancelled")))
 			r.out.Flush()
 			break
 		}
 		n, freed := r.Sess.CleanSnapshots()
 		if n == 0 {
-			fmt.Fprintln(r.out, style.FG(style.Muted, "没有可清理的内容（都还在保留期内或被 undo 引用）"))
+			fmt.Fprintln(r.out, style.FG(style.Muted, i18n.T("clean.nothing")))
 		} else {
 			fmt.Fprintf(r.out, "%s\n", style.FG(style.Accent,
-				fmt.Sprintf("已清理 %d 个文件，释放 %s", n, humanBytes(freed))))
+				i18n.Tf("clean.done", n, humanBytes(freed))))
 		}
 		r.out.Flush()
 
 	case "/diff":
 		// docs/08 §3.4：显示本会话所有未回滚的改动。
-		// 痛点：/undo 存在，但用户不知道"现在攒了几轮、改了哪些文件"，
-		// 只能盲敲 /undo 1 试。
 		changes := r.Sess.PendingChanges()
 		if len(changes) == 0 {
-			fmt.Fprintln(r.out, style.FG(style.Muted, "本会话还没有文件改动"))
+			fmt.Fprintln(r.out, style.FG(style.Muted, i18n.T("diff.none")))
 			r.out.Flush()
 			break
 		}
@@ -753,9 +751,9 @@ func (r *REPL) handleCommand(cmd string) bool {
 		}
 		sort.Sort(sort.Reverse(sort.IntSlice(turns)))
 
-		fmt.Fprintf(r.out, "本会话改动：%d 个文件，%d 轮可回滚\n", len(changes), len(turns))
+		fmt.Fprintf(r.out, "%s\n", i18n.Tf("diff.summary", len(changes), len(turns)))
 		for _, tn := range turns {
-			fmt.Fprintf(r.out, "  [第 %d 轮]\n", tn)
+			fmt.Fprintf(r.out, "%s\n", i18n.Tf("diff.turn", tn))
 			for _, ch := range byTurn[tn] {
 				rel := ch.Path
 				if wd, err := os.Getwd(); err == nil {
@@ -763,14 +761,14 @@ func (r *REPL) handleCommand(cmd string) bool {
 						rel = rp
 					}
 				}
-				mark := style.FG(style.Muted, "(新建)")
+				mark := style.FG(style.Muted, i18n.T("diff.new"))
 				if ch.Existed {
-					mark = style.FG(style.Muted, "(修改)")
+					mark = style.FG(style.Muted, i18n.T("diff.modified"))
 				}
 				fmt.Fprintf(r.out, "    %s %s\n", rel, mark)
 			}
 		}
-		fmt.Fprintln(r.out, style.FG(style.Muted, "用 /undo [n] 回滚最近 n 轮"))
+		fmt.Fprintln(r.out, style.FG(style.Muted, i18n.T("diff.undo_hint")))
 		r.out.Flush()
 
 	case "/undo":
@@ -783,20 +781,18 @@ func (r *REPL) handleCommand(cmd string) bool {
 		cnt, err := r.Sess.Undo(n)
 		if err != nil {
 			// "没有可回滚的改动"是正常状态，不是错误。
-			// 用 "回滚失败 + 红色" 会让用户以为出了问题。
 			msg := err.Error()
 			if strings.Contains(msg, "没有可回滚") {
-				fmt.Fprintf(r.out, "%s\n", style.FG(style.Muted, "没有可回滚的改动（本会话还没改过文件，或已经全部回滚）"))
+				fmt.Fprintf(r.out, "%s\n", style.FG(style.Muted, i18n.T("undo.none")))
 			} else if cnt > 0 {
 				// 部分成功：里程碑 171。
-				// 只说"回滚失败"会让用户以为一个都没恢复。
 				fmt.Fprintf(r.out, "%s\n",
-					style.FG(style.Warn, fmt.Sprintf("已回滚 %d 个文件，其余失败: %s", cnt, msg)))
+					style.FG(style.Warn, i18n.Tf("undo.partial", cnt, msg)))
 			} else {
-				fmt.Fprintf(r.out, "%s\n", style.FG(style.Error, "回滚失败: "+msg))
+				fmt.Fprintf(r.out, "%s\n", style.FG(style.Error, i18n.Tf("undo.failed", msg)))
 			}
 		} else {
-			fmt.Fprintf(r.out, "%s\n", style.FG(style.Accent, fmt.Sprintf("已回滚 %d 个文件（最近 %d 轮）", cnt, n)))
+			fmt.Fprintf(r.out, "%s\n", style.FG(style.Accent, i18n.Tf("undo.done", cnt, n)))
 		}
 		r.out.Flush()
 
@@ -812,11 +808,11 @@ func (r *REPL) handleCommand(cmd string) bool {
 
 	case "/resume":
 		if arg == "" {
-			fmt.Fprintln(r.out, "用法: /resume <id前缀>")
+			fmt.Fprintln(r.out, i18n.T("resume.usage"))
 		} else if err := r.Sess.Resume(arg); err != nil {
 			fmt.Fprintf(r.out, "%s\n", style.FG(style.Error, err.Error()))
 		} else {
-			fmt.Fprintf(r.out, "%s\n", style.FG(style.Accent, "已恢复会话 "+arg))
+			fmt.Fprintf(r.out, "%s\n", style.FG(style.Accent, i18n.Tf("resume.done", arg)))
 		}
 		r.out.Flush()
 
@@ -1407,7 +1403,7 @@ func curDisplayThinking(s string) string {
 func (r *REPL) sessionsSelectFlow() {
 	list := r.Sess.Sessions()
 	if len(list) == 0 {
-		fmt.Fprintln(r.out, style.FG(style.Muted, "本工作区没有历史会话"))
+		fmt.Fprintln(r.out, style.FG(style.Muted, i18n.T("sess.none")))
 		return
 	}
 
@@ -1415,13 +1411,13 @@ func (r *REPL) sessionsSelectFlow() {
 	for _, s := range list {
 		title := s.Title
 		if title == "" {
-			title = "(无标题)"
+			title = i18n.T("sess.untitled")
 		}
 		opts = append(opts, fmt.Sprintf("%-20s %s  %d轮  %s", s.ID, s.Updated, s.Turns, title))
 	}
 
-	fmt.Fprintln(r.out, style.FG(style.Muted, "历史会话（最近优先），选中后可恢复/删除:"))
-	if idx, ok := r.menu("选择会话（↑↓ 选择，Enter 确认）:", opts, 0); ok {
+	fmt.Fprintln(r.out, style.FG(style.Muted, i18n.T("sess.list_header")))
+	if idx, ok := r.menu(i18n.T("sess.select_title"), opts, 0); ok {
 		if idx < 0 || idx >= len(list) {
 			return
 		}
@@ -1436,7 +1432,7 @@ func (r *REPL) sessionsSelectFlow() {
 			s.Turns, style.FG(style.Assistant, s.Title))
 	}
 	fmt.Fprint(r.out, style.FG(style.Muted,
-		fmt.Sprintf("输入编号操作（1~%d，回车跳过）: ", len(list))))
+		i18n.Tf("sess.pick_num", len(list))))
 	r.out.Flush()
 	var ans string
 	if err := r.readAnswer(&ans); err != nil {
@@ -1450,7 +1446,7 @@ func (r *REPL) sessionsSelectFlow() {
 	n, perr := strconv.Atoi(ans)
 	if perr != nil || n < 1 || n > len(list) {
 		fmt.Fprintf(r.out, "%s\n", style.FG(style.Error,
-			fmt.Sprintf("无效选择 %q（应为 1~%d 的编号）", ans, len(list))))
+			i18n.Tf("sess.invalid", ans, len(list))))
 		r.out.Flush()
 		return
 	}
@@ -1464,18 +1460,18 @@ func (r *REPL) sessionActions(list []SessionInfo, idx int) {
 	}
 	s := list[idx]
 	opts := []string{
-		"恢复该会话（接着聊）",
-		"删除该会话",
-		"取消",
+		i18n.T("sess.action_resume"),
+		i18n.T("sess.action_delete"),
+		i18n.T("sess.action_cancel"),
 	}
 	choice := -1
-	if ci, ok := r.menu(fmt.Sprintf("会话 %s：", s.ID), opts, 0); ok {
+	if ci, ok := r.menu(i18n.Tf("sess.action_title", s.ID), opts, 0); ok {
 		choice = ci
 	} else {
 		for i, o := range opts {
 			fmt.Fprintf(r.out, "  %d) %s\n", i+1, o)
 		}
-		fmt.Fprint(r.out, style.FG(style.Muted, "输入编号（1~3，回车跳过）: "))
+		fmt.Fprint(r.out, style.FG(style.Muted, i18n.T("sess.action_pick")))
 		r.out.Flush()
 		var ans string
 		if err := r.readAnswer(&ans); err != nil {
@@ -1489,7 +1485,7 @@ func (r *REPL) sessionActions(list []SessionInfo, idx int) {
 		n, perr := strconv.Atoi(ans)
 		if perr != nil || n < 1 || n > len(opts) {
 			fmt.Fprintf(r.out, "%s\n", style.FG(style.Error,
-				fmt.Sprintf("无效选择 %q", ans)))
+				i18n.Tf("sess.invalid", ans, len(opts))))
 			r.out.Flush()
 			return
 		}
@@ -1499,32 +1495,32 @@ func (r *REPL) sessionActions(list []SessionInfo, idx int) {
 	switch choice {
 	case 0: // 恢复
 		if err := r.Sess.Resume(s.ID); err != nil {
-			fmt.Fprintf(r.out, "%s\n", style.FG(style.Error, "恢复失败: "+err.Error()))
+			fmt.Fprintf(r.out, "%s\n", style.FG(style.Error, i18n.Tf("sess.resume_failed", err.Error())))
 		} else {
-			fmt.Fprintf(r.out, "%s\n", style.FG(style.Accent, "已恢复会话 "+s.ID))
+			fmt.Fprintf(r.out, "%s\n", style.FG(style.Accent, i18n.Tf("sess.resumed", s.ID)))
 		}
 	case 1: // 删除（二次确认）
 		// 提示与输入同一行：readLineRaw 逐字符回显、不擦行，提示会自然保留。
-		fmt.Fprintf(r.out, "确认删除会话 %s「%s」？删除后不可恢复。输入 yes 确认：",
-			style.FG(style.Accent, s.ID), s.Title)
+		fmt.Fprint(r.out, i18n.Tf("sess.delete_confirm",
+			style.FG(style.Accent, s.ID), s.Title))
 		r.out.Flush()
 		var ans string
 		if err := r.readAnswer(&ans); err != nil || strings.TrimSpace(ans) != "yes" {
-			fmt.Fprintln(r.out, style.FG(style.Muted, "已取消"))
+			fmt.Fprintln(r.out, style.FG(style.Muted, i18n.T("sess.cancelled")))
 			r.out.Flush()
 			return
 		}
 		deleted, err := r.Sess.DeleteSessions([]string{s.ID})
 		if err != nil && len(deleted) == 0 {
-			fmt.Fprintf(r.out, "%s\n", style.FG(style.Error, "删除失败: "+err.Error()))
+			fmt.Fprintf(r.out, "%s\n", style.FG(style.Error, i18n.Tf("sess.delete_failed", err.Error())))
 		} else if len(deleted) == 0 {
-			fmt.Fprintln(r.out, style.FG(style.Muted, "没有匹配的会话可删"))
+			fmt.Fprintln(r.out, style.FG(style.Muted, i18n.T("sess.delete_none")))
 		} else {
 			fmt.Fprintf(r.out, "%s\n", style.FG(style.Accent,
-				fmt.Sprintf("已删除会话 %s", strings.Join(deleted, ", "))))
+				i18n.Tf("sess.deleted", strings.Join(deleted, ", "))))
 		}
 	default:
-		fmt.Fprintln(r.out, style.FG(style.Muted, "已取消"))
+		fmt.Fprintln(r.out, style.FG(style.Muted, i18n.T("sess.cancelled")))
 	}
 	r.out.Flush()
 }
@@ -1532,24 +1528,23 @@ func (r *REPL) sessionActions(list []SessionInfo, idx int) {
 // sessionsDeleteFlow 处理 /sessions rm <id前缀...>：批量删除。
 func (r *REPL) sessionsDeleteFlow(prefixes []string) {
 	if len(prefixes) == 0 {
-		fmt.Fprintln(r.out, style.FG(style.Error,
-			"用法: /sessions rm <id前缀> [<id前缀>...]（可先用 /sessions 看 id）"))
+		fmt.Fprintln(r.out, style.FG(style.Error, i18n.T("sess.rm_usage")))
 		return
 	}
 	deleted, err := r.Sess.DeleteSessions(prefixes)
 	if err != nil && len(deleted) == 0 {
-		fmt.Fprintf(r.out, "%s\n", style.FG(style.Error, "删除失败: "+err.Error()))
+		fmt.Fprintf(r.out, "%s\n", style.FG(style.Error, i18n.Tf("sess.delete_failed", err.Error())))
 		return
 	}
 	if len(deleted) == 0 {
 		fmt.Fprintf(r.out, "%s\n", style.FG(style.Muted,
-			"没有匹配的会话（前缀: "+strings.Join(prefixes, ", ")+"）"))
+			i18n.Tf("sess.rm_none", strings.Join(prefixes, ", "))))
 		return
 	}
 	fmt.Fprintf(r.out, "%s\n", style.FG(style.Accent,
-		fmt.Sprintf("已删除 %d 个会话: %s", len(deleted), strings.Join(deleted, ", "))))
+		i18n.Tf("sess.rm_done", len(deleted), strings.Join(deleted, ", "))))
 	if err != nil {
-		fmt.Fprintf(r.out, "%s\n", style.FG(style.Warn, "（部分文件删除失败: "+err.Error()+"）"))
+		fmt.Fprintf(r.out, "%s\n", style.FG(style.Warn, i18n.Tf("sess.rm_partial", err.Error())))
 	}
 }
 

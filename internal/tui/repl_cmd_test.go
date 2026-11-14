@@ -1358,3 +1358,21 @@ func TestProviderListI18n(t *testing.T) {
 		t.Errorf("en 下应为 configured providers:，实际:\n%s", got)
 	}
 }
+// en 下 /sessions 空列表、/diff 空、/undo 空、/resume 用法 应为英文。
+func TestSessionsSnapshotI18n(t *testing.T) {
+	i18n.SetLang("en")
+	defer i18n.SetLang("zh")
+	fs := &fakeSession{mode: "default", boundary: "workspace"}
+	r, out := newTestREPL(fs, "/sessions\n/resume\n/diff\n/quit\n")
+	r.Loop(context.Background())
+	got := stripANSI(out.String())
+	if !strings.Contains(got, "no session history in this workspace") {
+		t.Errorf("en /sessions 空列表应为英文，实际:\n%s", got)
+	}
+	if !strings.Contains(got, "usage: /resume") {
+		t.Errorf("en /resume 用法应为英文，实际:\n%s", got)
+	}
+	if !strings.Contains(got, "no file changes this session") {
+		t.Errorf("en /diff 空应为英文，实际:\n%s", got)
+	}
+}

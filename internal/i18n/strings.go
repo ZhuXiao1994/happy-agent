@@ -77,5 +77,56 @@ func init() {
 		"prov.usage_rm":       {ZH: "用法: /provider rm <名字>", EN: "usage: /provider rm <name>"},
 		"prov.remove_failed":  {ZH: "删除失败: %s", EN: "remove failed: %s"},
 		"prov.removed":        {ZH: "已删除 provider %q 的配置。", EN: "removed provider config %q."},
+
+		// ---- /clean ----
+		"clean.no_files":   {ZH: "没有快照文件", EN: "no snapshot files"},
+		"clean.usage_head": {ZH: "快照目录：%d 个文件，共 %s", EN: "snapshot dir: %d files, %s total"},
+		"clean.will_clean": {ZH: "将清理：超过 14 天且未被 undo 索引引用的备份", EN: "will clean: backups older than 14 days not referenced by undo index"},
+		"clean.confirm":    {ZH: "确认清理？输入 yes 继续：", EN: "confirm cleanup? type yes to continue: "},
+		"clean.cancelled":  {ZH: "已取消", EN: "cancelled"},
+		"clean.nothing":    {ZH: "没有可清理的内容（都还在保留期内或被 undo 引用）", EN: "nothing to clean (all within retention or referenced by undo)"},
+		"clean.done":       {ZH: "已清理 %d 个文件，释放 %s", EN: "cleaned %d files, freed %s"},
+
+		// ---- /diff ----
+		"diff.none":       {ZH: "本会话还没有文件改动", EN: "no file changes this session"},
+		"diff.summary":    {ZH: "本会话改动：%d 个文件，%d 轮可回滚", EN: "changes this session: %d files, %d turns undoable"},
+		"diff.turn":       {ZH: "  [第 %d 轮]", EN: "  [turn %d]"},
+		"diff.new":        {ZH: "(新建)", EN: "(new)"},
+		"diff.modified":   {ZH: "(修改)", EN: "(modified)"},
+		"diff.undo_hint":  {ZH: "用 /undo [n] 回滚最近 n 轮", EN: "use /undo [n] to roll back the last n turns"},
+
+		// ---- /undo ----
+		"undo.none":         {ZH: "没有可回滚的改动（本会话还没改过文件，或已经全部回滚）", EN: "nothing to undo (no changes yet, or all already reverted)"},
+		"undo.partial":      {ZH: "已回滚 %d 个文件，其余失败: %s", EN: "reverted %d files, rest failed: %s"},
+		"undo.failed":       {ZH: "回滚失败: %s", EN: "undo failed: %s"},
+		"undo.done":         {ZH: "已回滚 %d 个文件（最近 %d 轮）", EN: "reverted %d files (last %d turns)"},
+
+		// ---- /resume ----
+		"resume.usage":   {ZH: "用法: /resume <id前缀>", EN: "usage: /resume <id-prefix>"},
+		"resume.done":    {ZH: "已恢复会话 %s", EN: "resumed session %s"},
+
+		// ---- /sessions ----
+		"sess.none":          {ZH: "本工作区没有历史会话", EN: "no session history in this workspace"},
+		"sess.untitled":      {ZH: "(无标题)", EN: "(untitled)"},
+		"sess.list_header":   {ZH: "历史会话（最近优先），选中后可恢复/删除:", EN: "session history (newest first); select to resume/delete:"},
+		"sess.select_title":  {ZH: "选择会话（↑↓ 选择，Enter 确认）:", EN: "select session (↑↓ to move, Enter to confirm):"},
+		"sess.pick_num":      {ZH: "输入编号操作（1~%d，回车跳过）: ", EN: "enter number to act (1~%d, Enter to skip): "},
+		"sess.invalid":       {ZH: "无效选择 %q（应为 1~%d 的编号）", EN: "invalid choice %q (expected 1~%d)"},
+		"sess.action_title":  {ZH: "会话 %s：", EN: "session %s:"},
+		"sess.action_resume": {ZH: "恢复该会话（接着聊）", EN: "resume this session (continue chatting)"},
+		"sess.action_delete": {ZH: "删除该会话", EN: "delete this session"},
+		"sess.action_cancel": {ZH: "取消", EN: "cancel"},
+		"sess.action_pick":   {ZH: "输入编号（1~3，回车跳过）: ", EN: "enter number (1~3, Enter to skip): "},
+		"sess.resume_failed": {ZH: "恢复失败: %s", EN: "resume failed: %s"},
+		"sess.resumed":       {ZH: "已恢复会话 %s", EN: "resumed session %s"},
+		"sess.delete_confirm": {ZH: "确认删除会话 %s「%s」？删除后不可恢复。输入 yes 确认：", EN: "delete session %s \"%s\"? this cannot be undone. type yes to confirm: "},
+		"sess.cancelled":     {ZH: "已取消", EN: "cancelled"},
+		"sess.delete_failed": {ZH: "删除失败: %s", EN: "delete failed: %s"},
+		"sess.delete_none":   {ZH: "没有匹配的会话可删", EN: "no matching sessions to delete"},
+		"sess.deleted":       {ZH: "已删除会话 %s", EN: "deleted session %s"},
+		"sess.rm_usage":      {ZH: "用法: /sessions rm <id前缀> [<id前缀>...]（可先用 /sessions 看 id）", EN: "usage: /sessions rm <id-prefix> [<id-prefix>...] (use /sessions to see ids)"},
+		"sess.rm_none":       {ZH: "没有匹配的会话（前缀: %s）", EN: "no matching sessions (prefix: %s)"},
+		"sess.rm_done":       {ZH: "已删除 %d 个会话: %s", EN: "deleted %d sessions: %s"},
+		"sess.rm_partial":    {ZH: "（部分文件删除失败: %s）", EN: "(some deletions failed: %s)"},
 	})
 }
