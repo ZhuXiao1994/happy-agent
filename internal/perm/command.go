@@ -355,6 +355,13 @@ func looksLikeSwitchOrPattern(t string) bool {
 	if strings.Contains(t, "://") {
 		return true
 	}
+	// 正则转义序列（单反斜杠 + 元字符/转义字母）：
+	// 如 `\w+`、`\d{3}`、`\.git`、`\bword\b`。这些不是文件路径，常出现在
+	// grep/rg/Select-String/-match/-notmatch 的模式参数里。
+	// 真实路径不会长这样（根路径 `\Windows` 是 `\W` 后接小写普通字母，不命中）。
+	if isRegexEscapeToken(t) {
+		return true
+	}
 	// 带值的开关（/out:C:\x、-o:C:\x）：斜杠前是开关名，之后是路径。
 	// 这类 token **必须**继续往下当路径检查，不能排除。
 	if i := strings.Index(t, ":"); i > 0 && i <= 6 && !isDriveLetter(t) {
@@ -403,6 +410,46 @@ func looksLikeSwitchOrPattern(t string) bool {
 // isDriveLetter 判断是否是盘符形式（C:\ 或 C:/）。
 func isDriveLetter(t string) bool {
 	return len(t) >= 3 && t[1] == ':' && (t[2] == '\\' || t[2] == '/')
+}
+
+// isRegexEscapeToken 判断 token 是否是正则表达式片段（而非文件路径）。
+//
+// 背景（真实误判）：`grep "\w+" repl.go` 里 `\w+` 被 ExtractPaths 当成
+// Windows 路径（含反斜杠）抽出，Guard.Write 判越界 → 正常 grep 被"权限拒绝"。
+//
+// 判据（保守，只认明确的转义形态）：
+//   - 不能是盘符路径（C:\...）、不能是 UNC（\\server）、不能以 . 开头（.\x）
+//   - 含 `\X` 其中 X 是正则转义字母（w/W/d/D/s/S/b/B/A/Z/z）
+//     且该转义后紧跟正则元字符或结尾（如 `\w+`、`\d{3}`、`\b`），
+//     这样 `\node_modules`（\n 后是普通字母 o）不会被误判为路径而放行。
+func isRegexEscapeToken(t string) bool {
+	if t == "" || strings.HasPrefix(t, `\\`) || strings.HasPrefix(t, ".") || isDriveLetter(t) {
+		return false
+	}
+	// 逐字符找 `\X` 形态。
+	for i := 0; i+1 < len(t); i++ {
+		if t[i] != '\\' {
+			continue
+		}
+		next := t[i+1]
+		// 正则转义字母。
+		if strings.ContainsRune("wWdDsSbBAZz", rune(next)) {
+			// 转义后必须紧跟元字符或结尾，才是正则（排除 \node_modules 这类）。
+			after := byte(0)
+			if i+2 < len(t) {
+				after = t[i+2]
+			}
+			if after == 0 || strings.ContainsRune(`+*?[]{}().|^$`, rune(after)) {
+				return true
+			}
+			continue
+		}
+		// `\.` `\+` 这类转义普通元字符，也视为正则。
+		if strings.ContainsRune(`.+*?()[]{}|^$`, rune(next)) {
+			return true
+		}
+	}
+	return false
 }
 
 // isAlphaOnly 判断 s 是否全部是 ASCII 字母（开关名单词部分的判据）。
