@@ -113,6 +113,11 @@
 
 ### 4.1 20 个基准任务
 
+> **落地实况（2026-11-16）**：实际建了 **25** 个用例（`testdata/bench/01..25`），
+> 跑法用 Go 工具 `go run ./tools/benchrun -all`（非本文设计稿里的 `bench.ps1`），
+> 校验逻辑内联在 `tools/benchrun/main.go` 的 `verifyWithOutput`（不用 `verify.sh`）。
+> 当前首次成功率基线见 `15-acceptance.md` §2.1（21/25 = 84%）。
+
 在 `testdata/bench/` 下准备 20 个真实任务（覆盖 `00-vision.md` §3 的 6 类场景）：
 
 ```

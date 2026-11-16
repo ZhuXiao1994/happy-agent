@@ -78,3 +78,7 @@ internal/tools/leak2-*/
 internal/tools/bashleak-*/
 internal/tools/.happy-bash-*/
 internal/tools/t6-*/
+
+# E3 基准实测的临时 HAPPY_HOME（含 api_key，绝不能入库）与原始 JSON
+/.bench-home/
+/bench-e3-baseline.json
