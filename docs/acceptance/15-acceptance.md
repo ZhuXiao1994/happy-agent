@@ -24,7 +24,7 @@
 > **启动耗时的读法**：单看"238 ms"会让人以为慢，但同环境下一个空的 Go 程序也要 227 ms——
 > 差额 11 ms 才是 happy 自己的开销。报性能数字必须带基线。
 
-## 2. 功能验收（对照 `docs/00-vision.md`）
+## 2. 功能验收（对照 `docs/design/00-vision.md`）
 
 | # | 标准 | 状态 | 依据 |
 |---|---|---|---|
@@ -36,7 +36,7 @@
 | 6 | 场景 2、5（跨文件重构 + 修测试到全绿） | ✅ | 真实项目 `go-spew` 跨文件重构实测 |
 | 7 | 长任务（>50 轮）不崩上下文 | ✅ | 40 轮 / 10 轮会话实测；压缩三级策略 |
 | 8 | 接 ≥1 个外部 MCP server | ✅ | 自写 probe server 走完 config→连接→调用全链路（里程碑 97）；未接真实第三方 server |
-| 9 | 破甲可度量（`/pojia stats` 有数据） | ✅ | stats 有数据 ✓、实测记录见 [pojia-log.md](pojia-log.md) ✓；**AB-1 已闭环（B1，off 62.5% vs on 18.75%）** |
+| 9 | 破甲可度量（`/pojia stats` 有数据） | ✅ | stats 有数据 ✓、实测记录见 [pojia-log.md](../pojia/pojia-log.md) ✓；**AB-1 已闭环（B1，off 62.5% vs on 18.75%）** |
 | 10 | 质量北极星：首次成功率（`00-vision.md` §5.3，v1 目标 50%） | ✅ | **25 题基准首次成功率 25/25 = 100%**（E3 重跑，2026-11-17，真实模型，详见 §2.1）|
 
 ### 2.1 首次成功率基线（E3，2026-11-17 重跑 · 已修正网络污染）
@@ -238,7 +238,7 @@ go test -race -count=1 -skip 'TestBash_TimeoutKillsGrandchildren' ./...
 
 ### 6.5 本地小模型工具调用：v1 未实现（U1）
 
-`docs/06-providers.md` §5（ToolModePrompt 提示词降级 / 宽容 JSON 解析 / 能力探测 /
+`docs/design/06-providers.md` §5（ToolModePrompt 提示词降级 / 宽容 JSON 解析 / 能力探测 /
 400 含 "tool" 降级重试）描述的是**设计**，**代码尚未落地**。当前 happy 只走原生
 tool calling（OpenAI 协议）。
 

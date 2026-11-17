@@ -3,7 +3,7 @@
 > **本文件回答"代码实际上是怎么组织的、从启动到一次对话怎么走"**，全部对照当前源码写，
 > 与代码不符时以代码为准。
 >
-> 与 [`01-architecture.md`](01-architecture.md) 的分工：`01` 是**早期设计愿景**
+> 与 [`01-architecture.md`](../design/01-architecture.md) 的分工：`01` 是**早期设计愿景**
 > （Bubble Tea Model、`lenient.go`、`planner.go` 等多为设想，**并非最终实现**）；
 > 本文件是**实现镜像**——描述真正存在的包、真正的装配链路、真正的调用关系。
 
