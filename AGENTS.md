@@ -25,6 +25,7 @@
 | 工具 / 上下文压缩 / 权限 / provider / TUI / 会话 / MCP / 模式 | `docs/design/03~10,14` |
 | 破甲：设计 / 实测 / 当前实现 | `docs/pojia/11,12,pojia-log,pojia-impl`（⚠️ impl 勿读，见上） |
 | 验收报告（功能/安全/性能/已知缺口） | `docs/acceptance/15-acceptance.md` |
+| 性能基线（context 热路径 benchmark 实测） | `docs/acceptance/17-performance-baseline.md` |
 
 ## 硬红线（违反即方向错）
 
