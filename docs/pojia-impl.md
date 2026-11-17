@@ -138,4 +138,10 @@ ResetTurn(sessionID)
 
 - `docs/11` 与代码有滞后（§2.2「取消分类」但代码仍留 CATEGORY RULE 段）。**以代码为准**。
 - `persona.md`/`anchor.md` 里的「小码酱/小P 自检」身份字样是从 DSH 搬来的，尚未本土化为 happy 专属（保留原样是为维持破甲强度）。
-- IME 候选框在 alt-screen 下丢失（与控制台 caret 相关），与破甲无关，见另案。
+- IME 候选框在终端（conhost）下不可用——**已调查结论，代码层不可解，v1 不做**。实测证据：
+  记事本等 GUI 程序候选框正常；但 cmd.exe（行缓冲）、PowerShell、happy alt-screen（raw 逐键）
+  三种 conhost 场景**都没有候选框**，且 `ImmGetContext(HWND)` 恒返回 nil（conhost 不向
+  控制台窗口暴露 IME 上下文）。这是 conhost 宿主的能力缺失，**不是 happy 的 bug**，任何
+  "在终端里自绘/干预候选框"的方案都走不通（`cmd/imeprobe` 可随时复现诊断）。**待后续新 UI**
+  （GUI/自绘输入窗口天然带完整 IME，如记事本）时一并解决——届时输入通道整体重设计，
+  不再依赖 conhost 的输入。当前临时手段：中文在别处打好再粘贴。
