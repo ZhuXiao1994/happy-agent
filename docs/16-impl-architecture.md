@@ -1,0 +1,206 @@
+# 16 · 实现架构与入口手册（以代码为准）
+
+> **本文件回答"代码实际上是怎么组织的、从启动到一次对话怎么走"**，全部对照当前源码写，
+> 与代码不符时以代码为准。
+>
+> 与 [`01-architecture.md`](01-architecture.md) 的分工：`01` 是**早期设计愿景**
+> （Bubble Tea Model、`lenient.go`、`planner.go` 等多为设想，**并非最终实现**）；
+> 本文件是**实现镜像**——描述真正存在的包、真正的装配链路、真正的调用关系。
+
+> ⚠️ 破甲相关的敏感文本资产见 `pojia-impl.md`（AI 助手勿读其文本资产部分）；本文只讲结构、不涉及破甲文案。
+
+---
+
+## 1. 真实包结构（`internal/` 下 14 个包）
+
+| 包 | 职责 | 关键文件 |
+|---|---|---|
+| `core` | 系统心脏：会话状态机、主循环、上下文压缩、事件/消息类型、subagent、goal、cost、stall、redact | `loop.go`（`Session`/`LoopConfig`/`Run`/`RunGoal`）、`compact.go`、`event.go`、`message.go`、`history.go`、`goal.go`、`subagent.go` |
+| `llm` | Provider 抽象 + OpenAI 兼容实现 + 测试用 fake | `provider.go`（接口）、`adapter.go`、`openai/client.go`（手写 SSE）、`openai/models.go` |
+| `tools` | 6 个工具 + 输出截断 + 参数提示 + 密钥扫描 | `tool.go`（接口/Registry）、`read/glob/grep/edit/write/bash.go`、`truncate.go`、`adapter.go` |
+| `perm` | 权限：路径守卫、命令分析、三级决策、只读判定、管道/重定向检查 | `guard.go`、`command.go`、`pipeline.go`、`readonly.go` |
+| `policy` | 把 gate + 快照 + 钩子串成"执行前"策略 | `hook.go`、`fingerprint.go` |
+| `session` | 会话持久化（JSONL）、快照、undo 索引、清理策略 | `store.go`、`snapshot.go`、`sessionclean.go` |
+| `repomap` | 符号地图（tree-sitter 可选；无则降级），注入 system prompt | `map.go`、`parser.go` 等 |
+| `prompt` | system prompt 中间块组装、构建环境探测 | `build.go`、`buildenv.go` |
+| `config` | 配置加载/合并、provider 增删改、MCP env 解析、原子写 | `config.go`、`save.go` |
+| `mcp` | MCP 客户端（JSON-RPC over stdio）、工具桥接 | `client.go`、`bridge.go`、`proc.go` |
+| `pojia` | 破甲：guard、状态持久化、文本组装（文案见 `pojia-impl.md`） | `guard.go`、`state.go`、`text.go` |
+| `i18n` | 界面文案表、`T`/`Tf`/`SetLang` | `strings.go` |
+| `logx` | 结构化 JSON 文件日志、滚动、`HAPPY_LOG` 级别 | `logx.go`、`sleep.go` |
+| `tui` | 自写 REPL + 备用屏渲染 + 逐键读行（非 Bubble Tea） | 见 §2 |
+
+> `01-architecture.md §3` 里列出的 `planner.go`、`lenient.go`、`registry.go`、
+> `discover.go`、`session/dir.go`、`tui/app.go`/`update.go`/`view.go`、`comp/*`
+> **均不存在**——它们是设计阶段的名字。真实 REPL 是 `tui/repl.go` 一个单体（见 §2）。
+
+---
+
+## 2. `internal/tui` 真实构成
+
+| 文件 | 职责 |
+|---|---|
+| `repl.go` | **REPL 主体**（~2400 行）：`REPL` 类型、命令分发 `handleCommand`、各种 `*SelectFlow`（model/provider/mode/sessions/think/pojia/lang）、状态栏、`Loop` |
+| `screen.go` | 备用屏（alt-screen）整屏渲染引擎 `screen`：三区布局、`Render`、`pageUp/Down` |
+| `interactive_reader_windows.go` | Windows 逐键读行 `readLineAlt`/`readLineKeys`/`readPrompt`、`vkTab` 补全等 |
+| `interactive_reader_other.go` | 非 Windows 空实现（回退 bufio） |
+| `menu_windows.go` / `menu_other.go` | 菜单键处理（平台分叉） |
+| `term_windows.go` / `term_other.go` | 控制台模式/尺寸探测、ANSI 能力 |
+| `approver.go` | `ConsoleApprover`（权限确认，同步阻塞）/ `AutoApprover` / `DenyApprover` |
+| `completion.go` / `cmdcomplete.go` | 命令补全与公共前缀 |
+| `render.go` / `statusbar.go` / `spinner.go` | 渲染辅助、状态栏、加载动画 |
+| `interactive.go` | `isInteractiveInput` |
+
+**关键**：`REPL` 通过一个 `Session` 接口与 core 交互（见 `repl.go` 顶部 `type Session interface`）。
+REPL **不直接** import `cmd/happy`，也不直接构造 `core.Session`——所有"要碰 core/main 内部状态"的动作
+（切模型、改配置、重建会话）都通过**注入的回调**（见 `liveSession`，§4）完成。
+
+---
+
+## 3. 启动链路（入口 → 装配 → 运行）
+
+```
+main()  [cmd/happy/main.go]
+  └─ 装 defer recover()：panic → writeCrashLog(<HAPPY_HOME>/crash-*.log) → os.Exit(70)
+  └─ os.Exit(run(os.Args[1:]))
+
+run(args)  [cmd/happy/main.go]  ← 总装配入口，分 6 个阶段（详见函数头注释）
+  【阶段0】参数解析：--mode/--root/--boundary/--provider/--yolo/--plan/--last/--pojia… 
+  【阶段1】提前退出：--version / --help / --pojia-detect（读 stdin，输出 guard 判定）
+  【阶段2】工作区校验：--root 不存在/非目录 → 启动即报错
+  【阶段3】config.Load(root) → 命令行 --mode/--provider/--boundary 覆盖并校验
+  【阶段4】旁路：--doctor(runDoctor) / --dump-config(dump) / 缺 key 引导 → 都 return
+  【阶段5】核心组装（依赖顺序）：
+        provider := openai.New(...)              // OpenAI 兼容客户端
+        model    := llm.AsModel(provider, ...)   // llm 适配
+        registry := tools.NewRegistry(); Add(Read/Glob/Grep/Edit/Write/Bash)
+        [subagent 开启] 独立只读工具集 → subagentTool
+        [mcp] 逐个 Connect → bridge.Tools() 并入 registry
+        guard := perm.NewGuard(Policy{Root,Boundary,ReadOnly=plan})
+        resolveDataDir(root)                      // 数据目录（不可写则回退）
+        snap := session.NewSnapshot(...)          // 快照
+        logger := logx.Setup(...)                 // 文件日志（失败降级）
+        initLang()
+        approver := Auto/Deny/Console（按 yolo/交互）
+        gate := perm.NewGate(guard, approver, mode)
+        hook := policy.NewHook(gate, snap, root)  // 执行前：权限+快照
+        undo := NewUndoStack(...); hook.SetObserver(undo.Note)   // 快照→undo
+        hook.SetBashChangeObserver(...)           // Bash 改动事后告知
+        pojiaState := pojiaStore.Get(); pojia.BuildText(...)      // 破甲 system
+        middle := prompt.Build(Env{...}); +repomap（非 plan 且开启时）
+        system := pojia.BuildText(pojiaState, middle)
+        cost/budget/store 准备；[--last] store.LoadRecords 恢复历史
+  【阶段6】分两条路：
+        ├─ single != ""  → 单次任务：core.NewSession(Run/RunGoal) → renderEvent → 收尾落盘 → return
+        └─ 否则          → REPL：构造 liveSession + 注入回调 + tui.New(live) → repl.Loop()
+```
+
+### 3.1 两条运行路径的区别（重要）
+
+| 维度 | 单次任务（有任务文本） | REPL（无任务文本） |
+|---|---|---|
+| 会话对象 | 直接 `core.NewSession`，跑完即弃 | `liveSession` 持有一个可重建的 `core.Session` |
+| 事件渲染 | `renderEvent(w, e)`（纯文本到 stdout） | `repl.EventSink()`（TUI 渲染）+ `live.RecordToolEvent`（落盘） |
+| 交互 | 无 | alt-screen 逐键 / 主屏逐键 / bufio 降级 |
+| 打断 | Ctrl+C 直接退出 | 一次取消当前 turn，两次退出 |
+| 会话记录 | 手动 recSink 即时落盘 | `liveSession` + `session.Writer` |
+
+> **两条渲染路径是独立的**：改事件展示时，`renderEvent`（单次）和 `repl.EventSink`（REPL）
+> 都要动——历史上多次踩"只改一条"的坑。
+
+---
+
+## 4. `liveSession`：REPL 与 main 的边界
+
+`cmd/happy/live.go` 的 `liveSession` 实现 `tui` 的 `Session` 接口，是 REPL 操作外部世界的**唯一通道**：
+
+- **基础状态**：`mode/boundary/pojia/undo/store/snapDir/sessionID/thinking` 等直接字段。
+- **可重建会话**：`sess *core.Session` 由 `makeSess` 造；切模式/切模型/改 provider 时**重建但继承历史**
+  （`carry = live.sess.History().Snapshot()`）——否则切模式会丢上下文。
+- **注入的回调**（由 `run()` 阶段6②挂上，REPL 调用）：
+  - `rebuild(mode)` / `rebuildSystem(pojiaOn)`：重建会话（继承历史）。
+  - `modelStatus` / `switchModel(name)` / `setModel(model)`：/model。
+  - `providerList/Add/Remove/Disable/Update/Default`、`fetchModels/fetchModelCaps`：/provider（读写 config.toml）。
+  - `onGoalSet(obj)` / `onGoalDone(met)`：/mode goal。
+  - `loader(recs)`：/resume。
+- **并发**：`live.mu` 保护 `sess/mode/boundary/cancelTurn` 等；`SetMode/SetBoundary/Mode/Boundary` 都加锁
+  （见 `cmd/happy/raceprobe_test.go` 的 A5 并发探针）。
+
+**设计要点**：REPL 包对 core/main 的内部结构**零知识**；它只知道 `tui.Session` 接口 + 这些回调签名。
+这样 `tui` 不 import `cmd`，`core` 不 import `tui`，满足 `01 §1` 的分层红线。
+
+---
+
+## 5. 一次对话的数据流（REPL 路径，对照代码）
+
+```
+用户敲键
+  → readLineAlt（逐键） / readAnswer
+  → REPL.Loop 拿到整行 → handleCommand（是 /命令 就分发）或 runTurn
+  → liveSession.Run(ctx, text)
+      → l.undo.BeginTurn()（封上一轮快照组）
+      → 建 turnCtx（Ctrl+C 可取消）
+      → core.Session.Run(ctx, text)
+           → 组装 Request（system + history + tools schema）
+           → provider.Stream() 逐块 Delta
+           → 转成 core.Event 经 OnEvent( sink ) 冒上来
+               sink = func(e){ live.RecordToolEvent(e); repl.EventSink()(e) }
+           → 遇 tool_call：perm gate 判定 → (Ask→approver 阻塞) → snapshot → tools.Exec
+           → 无 tool_call 的纯文本 → 本轮结束（TurnResult）
+      → finishTurnStats()（累计 token/耗时/TTFT 到底栏）
+```
+
+`core.Session.Run` 内部（`loop.go`）：主循环按 `LoopConfig` 推进状态机，发射 `EvToolStart/EvToolEnd/
+EvTextDelta/EvTextDone/EvTurnFinished/EvCompacted/EvError` 等事件；上下文超预算时经 `compact.go`
+两级压缩（MicroCompact + 模型摘要）。终止条件见 `02-agent-loop.md §4`（T 系列）。
+
+---
+
+## 6. 关键接口（真实签名，节选）
+
+```go
+// internal/core/loop.go
+type LoopConfig struct { Model llm.Model; Tools tools.Runner; System string;
+    MaxTurns, MaxTokens, ContextBudget int; Summarizer *Summarizer; SummarizerFor func() *Summarizer;
+    Cost *CostTracker; Guard Guard; SessionID string; PlanMode bool;
+    OnEvent func(Event); ReasoningEffort string }
+func NewSession(cfg LoopConfig) *Session
+func (s *Session) Run(ctx context.Context, userText string) TurnResult
+func (s *Session) RunGoal(ctx context.Context, userText string, gcfg GoalConfig) (TurnResult, bool)  // goal.go
+
+// internal/tui/repl.go（REPL 依赖的接口，由 liveSession 实现）
+type Session interface { Run(ctx, text) core.TurnResult; Mode() string; Boundary() string;
+    Pojia() bool; /* SetMode/SetBoundary/SetPojia/History/... */ }
+```
+
+> 具体接口以 `internal/tui/repl.go` 顶部 `type Session interface` 为准（字段较多，不在此重复，避免漂移）。
+
+---
+
+## 7. 并发与 goroutine 归属
+
+- **main goroutine**：`repl.Loop` 的读键循环；REPL 内部状态只在此修改。
+- **core 会话 goroutine**：`Session.Run` 同步执行（由 `liveSession.Run` 在 REPL 的 turn goroutine 里调）；
+  同一时刻只有一个 turn（无并发 history 写）。
+- **provider 流**：`openai/client.go` 起 goroutine 读 SSE，经 channel 回传 Delta；`streamIdleTimeout`（90s）兜底。
+- **Bash**：`internal/tools/bash.go` 起 goroutine `cmd.Wait()` + 超时 `taskkill /T` 杀进程树。
+- **spinner**：`tui/spinner.go` 独立 ticker goroutine 画加载动画。
+- **Ctrl+C**：`run()` 装 `signal.Notify`；`liveSession.CancelTurn()` 第一次取消当前 turn，第二次退进程。
+
+`-race` 全量通过（见 `15-acceptance.md §6.4`）。
+
+---
+
+## 8. 想改某功能，去哪找
+
+| 想改什么 | 去这里 |
+|---|---|
+| 加一个命令 `/xxx` | `tui/cmdcomplete.go` 的命令注册表 + `repl.go` 的 `handleCommand` |
+| 加一个工具 | `internal/tools/` 新建，`run()` 阶段5 `registry.Add(...)`；先在真实任务里验证需要它（`README` 红线5） |
+| 改 system prompt | `internal/prompt/build.go`（中间块）+ `pojia`（首尾） |
+| 改上下文压缩 | `internal/core/compact.go`（触发 `NeedsCompact`）、`summary.go` |
+| 改权限规则 | `internal/perm/guard.go`（路径）、`command.go`（命令）、`pipeline.go`（管道/重定向） |
+| 改配置项 | `internal/config/config.go`（加载/合并）+ `save.go`（原子写、provider 增删） |
+| 改 TUI 渲染 | `internal/tui/screen.go`（备用屏）/ `repl.go`（主屏、命令流） |
+| 改日志 | `internal/logx/`；事件→日志在 `cmd/happy/main.go logEvent` + `tui/repl.go logEvent`（两处！） |
+| 改 provider 协议 | `internal/llm/openai/client.go`（SSE/重试/超时）、`models.go`（拉模型列表/能力探测） |
