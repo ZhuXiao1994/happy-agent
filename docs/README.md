@@ -35,7 +35,7 @@
 | [11-poijia.md](11-poijia.md) | 破甲栈移植：人格/锚点/交付契约/guard/七道闸/长任务 |
 | [12-abtest.md](12-abtest.md) | 破甲度量、A/B 实验（AB-1~4）、版本流程、G1–G17 |
 | [13-morality.md](13-morality.md) | 操作性收敛 vs 边界列举、内容层与操作层的分工 |
-| [14-modes.md](14-modes.md) | plan / default / yolo / goal 四模式、Tab 切换、模式×权限交叉 |
+| [14-modes.md](14-modes.md) | plan / default / yolo / goal 四模式（`/mode` 切换）、模式×权限交叉 |
 | [15-acceptance.md](15-acceptance.md) | **验收报告**：功能/安全/可靠性/性能的核查记录与已知缺口 |
 | [pojia-log.md](pojia-log.md) | **破甲实测记录**：真实运行的五组观测与结论边界 |
 | [pojia-impl.md](pojia-impl.md) | **破甲当前实现**（以代码为准）：组装顺序、guard、七道闸、开关接线、已知滞后。⚠️ 文本资产敏感，AI 助手勿读 |

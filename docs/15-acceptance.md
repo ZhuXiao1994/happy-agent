@@ -202,7 +202,7 @@
 
 | 项 | 说明 |
 |---|---|
-| Tab 键切换模式 | REPL 按行读取，拿不到按键事件。用 `/mode` 替代 |
+| Tab 键切换模式 | 用 `/mode <name>` 替代。早期记"按行读拿不到按键"已过时——现为 alt-screen 逐键读取，但 Tab 已分配给命令补全，空框 Tab 切模式未做（避免一键两义），见 `14-modes.md` §M8/M9 |
 | 日志系统 | **已实现（A1）**：`internal/logx` 结构化 JSON 日志写入 `<HAPPY_HOME>/logs/happy.log`，默认 INFO、`HAPPY_LOG=debug` 打开 DEBUG，10MB×5 滚动（Windows rename 重试）。`--verbose` 与 `--doctor` 均可见日志路径；单次任务与 REPL 两条 sink 都接入（避免"只接一条路径"老问题）|
 
 ### 6.4 并发正确性：map 已覆盖，struct 字段未覆盖

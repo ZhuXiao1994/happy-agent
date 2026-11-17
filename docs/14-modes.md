@@ -1,6 +1,6 @@
 # 14 · 运行模式：plan / default / yolo / goal
 
-> 四个**持久状态**，用 `Tab` 循环切换。不是「命令」，不是「叠加开关」。
+> 四个**持久状态**，通过 `/mode <name>` 命令切换（原设计用 `Tab` 循环，实际未实现 Tab 切换，见 §2 校正框）。不是「叠加开关」。
 > 之前几轮讨论过很多形态（一次性指令、正交开关、`/goal quiet` 子选项），
 > 最终收敛到这个最简单、最传统的模型。理由见 §6「设计演进」。
 >
@@ -39,7 +39,11 @@
 | 「不用问我，自己跑」 | `yolo` |
 | 「修到 `go test` 全绿为止」 | `goal` + 判据 `go test ./... 全绿` |
 
-## 2. 切换：Tab 循环
+## 2. 切换（实战用 `/mode`；原设计为 Tab 循环，未实现）
+
+> ⚠️ **实现校正（以本框为准）**：本节 §2.1 描述的「空输入框按 Tab 切模式」**实际未实现**。
+> 逐键读取下 Tab 已分配给命令补全，空框 Tab 切模式没做（避免同一键两义）。
+> **实际操作统一用 `/mode <name>` 命令**（§2.2）。下面保留原设计作参考，结论见 §M8/M9。
 
 ```
 default ──Tab──▶ plan ──Tab──▶ yolo ──Tab──▶ goal ──Tab──▶ default ──▶ …
@@ -59,9 +63,9 @@ default ──Tab──▶ plan ──Tab──▶ yolo ──Tab──▶ goal 
 
 > 若你希望反向（Tab 永远切模式，补全改用 `Ctrl+Space`），改一行判断即可，但默认按上表。
 
-### 2.2 也支持命令直达
+### 2.2 命令直达（这是实际可用的切换方式）
 
-循环切到 `goal` 要按 3 下，所以保留命令直达：
+> **实战就用这套 `/mode` 命令**（Tab 切模式未实现，见 §2 校正框）。
 
 | 命令 | 作用 |
 |---|---|
@@ -134,9 +138,9 @@ default ──Tab──▶ plan ──Tab──▶ yolo ──Tab──▶ goal 
 
 ```
 用户: /perm rw          → read_write
-用户: Tab               → 模式 = plan
+用户: /mode plan        → 模式 = plan
       /perm 显示: read_only (plan 覆盖) · workspace
-用户: Tab               → 模式 = default
+用户: /mode default     → 模式 = default
       /perm 显示: read_write · workspace   ← 恢复
 ```
 
@@ -260,8 +264,8 @@ max_budget_usd = 0        # 0 = 不限制
 | M5 | `yolo` 询问 | Edit/Bash 不确认，且快照仍生成 |
 | M6 | `yolo` 越界（`Read("../../etc/passwd")`，边界=workspace） | **Ask 或 Deny**，不被 yolo 放行 |
 | M7 | `yolo` 危险命令（`rm -rf /`） | **仍 Deny**（硬 Deny 不可绕） |
-| M8 | Tab 空输入框 | 切换到下一个模式 |
-| M9 | Tab 有内容 | 不切模式，执行补全 |
+| M8 | Tab 空输入框 | ⛔ 未实现——改用 `/mode` 命令切模式（见下方说明） |
+| M9 | Tab 有内容 | 不切模式，执行补全（补全功能本身已实现） |
 | M10 | 切模式保留权限 | `/perm global` 后切 `yolo`，边界仍为 global |
 | M11 | `goal` 带判据进入 | 判据立即生效，写入会话 |
 | M12 | `goal` 不带判据 | 进入后追问「完成判据是什么」 |
@@ -271,9 +275,11 @@ max_budget_usd = 0        # 0 = 不限制
 | M16 | `goal` + 破甲同开 | 自动续跑不介入；拒绝自愈仍生效 |
 | M17 | `plan` + `global` | 只读，可读全盘；`/perm` 显示 `(plan 覆盖)` |
 
-> **M8 / M9 未实现**：REPL 目前按行读取（`bufio.ReadString('\n')`），拿不到按键级事件，
-> 无法实现「空输入框按 Tab 切模式」。替代方式是 `/mode <name>` 命令，功能等价。
-> 要支持 Tab 需换成 raw-mode 终端库，属于架构改动。
+> **M8 / M9 未实现（结论不变，理由已更新）**：早期理由是"REPL 按行读取、拿不到按键级事件"，
+> 但**该理由已过时**——项目后来上了 alt-screen 逐键读取（`readLineAlt`，`ReadConsoleInputW`）。
+> 现在逐键读是有的，但 **Tab 已被分配给命令补全**（`/mo` → 补成 `/mode`/`/model`）。
+> 若再让"空框按 Tab 切模式"，会与补全语义冲突、且用户无法预测（同一键两种行为）。
+> 故仍采用 **`/mode <name>` 命令**作等价替代，不实现 Tab 切模式。这是有意的设计取舍，非遗漏。
 
 **M6 / M7 是核心**：它们证明「切换到 yolo/plan」不会削弱 `05` 的硬边界。
 **M3 是本文档的语义基石**：`default` 不是一轮一停。
