@@ -81,6 +81,13 @@ func (p *pairedStruct) get() (int64, int64) {
 // 如果这条测试抓不到任何撕裂，说明探针本身失效——那么下面用它检测
 // liveSession"没抓到"就毫无意义。这是"检测器的检测器"。
 func TestRaceProbe_DetectsUnlockedTear(t *testing.T) {
+	// 在 `go test -race` 下跳过：本测试**故意制造数据竞争**（无锁成对写）来证明
+	// 自制探针有效。但 `-race` 的官方检测器看到这段必然报 DATA RACE 并判 FAIL——
+	// 那会污染"产品代码零竞态"的结论。race 模式下官方检测器已接管，不需要这个
+	// 自制探针自证，故 skip。非 race 模式（普通 `go test`）仍完整运行本测试。
+	if raceEnabled {
+		t.Skip("在 -race 模式下跳过：本测试刻意制造 race 以自证探针，会干扰官方检测器")
+	}
 	torn := probeUnlocked(2_000_000)
 	if torn == 0 {
 		t.Fatal("探针未能检出无锁成对写的撕裂——探针失效，后续 A5 结论不可信")

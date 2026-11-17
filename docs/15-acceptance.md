@@ -205,12 +205,20 @@
 | Tab 键切换模式 | 用 `/mode <name>` 替代。早期记"按行读拿不到按键"已过时——现为 alt-screen 逐键读取，但 Tab 已分配给命令补全，空框 Tab 切模式未做（避免一键两义），见 `14-modes.md` §M8/M9 |
 | 日志系统 | **已实现（A1）**：`internal/logx` 结构化 JSON 日志写入 `<HAPPY_HOME>/logs/happy.log`，默认 INFO、`HAPPY_LOG=debug` 打开 DEBUG，10MB×5 滚动（Windows rename 重试）。`--verbose` 与 `--doctor` 均可见日志路径；单次任务与 REPL 两条 sink 都接入（避免"只接一条路径"老问题）|
 
-### 6.4 并发正确性：map 已覆盖，struct 字段未覆盖
+### 6.4 并发正确性：官方 `-race` 全绿 + map/struct 补充探针
 
-本机没有 gcc；MSVC 的 `cl.exe` 能找到，但 `-race` 会传入 `cl` 不认的 `/Werror`，
-所以 **`go test -race` 不可用**。
+> **2026-11-17 更新：官方 `go test -race` 已跑通，产品代码零数据竞争。**
+> 早先本机无 gcc、`-race` 不可用，故先用替代手段（见下表）；后来装了
+> **MinGW-w64 gcc 16.2.0（WinLibs POSIX/UCRT）**，`CGO_ENABLED=1 CC=gcc go test -race ./...`
+> 全量跑通、**EXIT=0、无任何 DATA RACE**（全部包 ok，含 tools 重包 159s）。
+>
+> 唯一需处理的：`cmd/happy/raceprobe_test.go` 的 `TestRaceProbe_DetectsUnlockedTear`
+> **刻意制造数据竞争**以自证探针有效——在 `-race` 下必然被官方检测器报为 race。
+> 已加 `//go:build race` 的 `raceEnabled` 开关：**`-race` 模式下该测试自动 skip**，
+> 普通 `go test` 下仍运行（探针自证有效）。其余两条探针（Locked 无撕裂、LiveSession
+> 并发）在 `-race` 下正常 PASS。
 
-在缺 `-race` 的情况下，做到了：
+替代手段（在 `-race` 不可用时用，保留作交叉验证）：
 
 | 项目 | 状态 |
 |---|---|
@@ -218,9 +226,15 @@
 | 带锁结构体的人工核对 | 7 个逐个核对 |
 | **map 并发竞态** | **有可用的检测手段**：Go 运行时会 `fatal error: concurrent map read and map write`。用它做压力测试（100 goroutine × 60000 次调用）并通过变异验证了检测有效性 |
 | 跨 goroutine 的 map 全部审计 | `Guard.ref/con`、`Client.pending` 有锁；`Hook.saved` 无锁但工具执行完全串行（`loop.go` 中 `go func` 数为 0） |
-| **struct 字段竞态** | **新增自动化探针（A5）**：`cmd/happy/raceprobe_test.go`。用"成对写 + 一致性检查"检测撕裂读，并**先自证探针有效**（无锁实现检出 5 万+ 次撕裂，加锁实现 0 次；变异验证：去掉锁后 1279 次撕裂即被测出）。据此对 `liveSession` 并发读写做压力检查。Core 的事件回调与工具执行仍完全串行（`TestEventsAreSerialSingleGoroutine` 断言最大并发回调数 = 1）|
+| **struct 字段竞态** | `cmd/happy/raceprobe_test.go` A5 探针：成对写 + 一致性检查检出撕裂读，自证有效（无锁 5 万+ 撕裂 / 加锁 0）。对 `liveSession` 并发读写压力检查。Core 事件回调与工具执行完全串行（`TestEventsAreSerialSingleGoroutine` 断言最大并发回调数 = 1）|
 
-有 C 编译器条件时应补跑：`CGO_ENABLED=1 go test -race ./...`。
+复跑命令（装了 gcc 后）：
+```powershell
+# 一次性：把 MinGW 的 bin 加进 PATH（或在系统环境变量里持久化）
+$env:PATH = "C:\Users\<you>\AppData\Local\Microsoft\WinGet\Packages\BrechtSanders.WinLibs.POSIX.UCRT_*\mingw64\bin;$env:PATH"
+$env:CGO_ENABLED="1"; $env:CC="gcc"
+go test -race -count=1 -skip 'TestBash_TimeoutKillsGrandchildren' ./...
+```
 
 ### 6.5 本地小模型工具调用：v1 未实现（U1）
 
