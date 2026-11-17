@@ -24,6 +24,13 @@ type result struct {
 	Reason   string `json:"reason"`
 	Duration int64  `json:"durationMs"`
 	Output   string `json:"output,omitempty"`
+	// Errored 为 true 表示这次运行**环境/网络出错**（模型根本没被调用成功），
+	// 不是"能力不足导致的失败"。这类结果绝不能算进首次成功率。
+	//
+	// 背景（2026-11-17）：E3 基线一度把网络断连的用例判成 FAIL，
+	// 得出"20-preserve-behavior 是稳定能力硬点"的错误结论——实为网络 EOF。
+	// 见 looksLikeInfraError。
+	Errored bool `json:"errored,omitempty"`
 }
 
 func main() {
@@ -83,27 +90,41 @@ func main() {
 		}
 		results = append(results, r)
 		status := "PASS"
-		if !r.Pass {
+		if r.Errored {
+			status = "ERR "
+		} else if !r.Pass {
 			status = "FAIL"
 		}
 		fmt.Printf("[%s] %-16s %6dms  %s\n", status, r.Name, r.Duration, r.Reason)
 	}
 
-	pass := 0
+	pass, fail, errored := 0, 0, 0
 	for _, r := range results {
-		if r.Pass {
+		if r.Errored {
+			errored++
+		} else if r.Pass {
 			pass++
+		} else {
+			fail++
 		}
 	}
 	if len(results) > 0 {
-		fmt.Printf("\n通过 %d/%d\n", pass, len(results))
+		fmt.Printf("\n通过 %d/%d", pass, len(results))
+		if fail > 0 {
+			fmt.Printf("（能力失败 %d）", fail)
+		}
+		if errored > 0 {
+			fmt.Printf("（环境错误 %d，不计入能力——请检查网络后重跑这些用例）", errored)
+		}
+		fmt.Println()
 	}
 
 	if *outFile != "" {
 		data, _ := json.MarshalIndent(results, "", "  ")
 		os.WriteFile(*outFile, data, 0o644)
 	}
-	if pass < len(results) && len(results) > 0 {
+	// 仅当存在"能力失败"时才算失败退出；环境错误单独提示，但仍非零（提醒重跑）。
+	if (fail > 0 || errored > 0) && len(results) > 0 {
 		os.Exit(1)
 	}
 }
@@ -160,11 +181,44 @@ func runCase(bin, root, name, mode string, verbose bool) result {
 		fmt.Printf("\n--- %s 输出 ---\n%s\n", name, output)
 	}
 
+	// 环境/网络错误优先判定：模型根本没被调通，就不能当成"能力失败"。
+	if infra := looksLikeInfraError(output); infra != "" {
+		r.Pass = false
+		r.Errored = true
+		r.Reason = "环境错误（不计入能力）: " + infra
+		return r
+	}
+
 	// 校验：每个用例的 verify 逻辑内联在这里（避免动态加载）
 	pass, reason := verifyWithOutput(name, tmp, output)
 	r.Pass = pass
 	r.Reason = reason
 	return r
+}
+
+// looksLikeInfraError 判断 happy 的输出是否是**基础设施错误**（网络/端点不可达），
+// 而非模型能力不足。命中时返回简短标签，否则返回空串。
+//
+// 关键签名来自 internal/llm/openai/client.go：连接失败会被包成
+// "无法连接模型端点 ... " 并在上层附 "重试 N 次后仍失败"。这些情况下
+// agent 一次模型调用都没成功，工作区文件根本没动——把它判成"用例失败"
+// 会污染首次成功率统计（真实踩过：E3 基线曾因此低估到 84%，实为 100%）。
+func looksLikeInfraError(output string) string {
+	sigs := []string{
+		"无法连接模型端点",
+		"无法连接本地模型端点",
+		"重试 3 次后仍失败",
+		"重试后仍失败",
+	}
+	for _, s := range sigs {
+		if strings.Contains(output, s) {
+			if strings.Contains(output, "EOF") {
+				return "模型端点 EOF（代理/DNS 不可达）"
+			}
+			return "模型端点不可达"
+		}
+	}
+	return ""
 }
 
 var agentOutput string
