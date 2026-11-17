@@ -39,6 +39,18 @@ import (
 // 初始化前（例如参数解析阶段）为 nil，调用方必须判空。
 var appLog *logx.Logger
 
+// 构建信息：默认值即源码直跑时的取值，发布构建可用
+// -ldflags "-X main.buildVersion=... -X main.buildTime=..." 覆盖。
+var buildVersion = "0.1.0-dev"
+
+var buildTime = "unknown"
+
+// versionString 返回 --version 的多行输出（版本 / Go / 平台 / 构建时间）。
+func versionString() string {
+	return fmt.Sprintf("happy %s\nGo: %s\n平台: %s/%s\n构建时间: %s\n",
+		buildVersion, runtime.Version(), runtime.GOOS, runtime.GOARCH, buildTime)
+}
+
 // levelOrDefault 返回展示用的日志级别名（空则 info）。
 func levelOrDefault(s string) string {
 	if strings.TrimSpace(s) == "" {
@@ -228,7 +240,7 @@ func run(args []string) int {
 	}
 
 	if showVer {
-		fmt.Println("happy 0.1.0 (dev)")
+		fmt.Print(versionString())
 		return 0
 	}
 	if showHelp {
