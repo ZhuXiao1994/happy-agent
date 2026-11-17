@@ -47,6 +47,8 @@ func levelOrDefault(s string) string {
 	return s
 }
 
+// main 是进程入口：安装"崩溃写盘"兜底后，把命令行参数交给 run() 并以其返回码退出。
+// 所有真正的逻辑都在 run()；这里只负责 panic 兜底与退出码。
 func main() {
 	// 崩溃落盘：项目一直没有日志系统，出问题时用户只看到一屏堆栈、
 	// 事后无处查（docs/08 承诺的日志滚动见 PROGRESS 里程碑 61 的说明）。
@@ -119,6 +121,7 @@ func pruneCrashLogs(home string, keep int) {
 	}
 }
 
+// mustGetwd 返回当前工作目录；取不到时返回占位串 "(未知)"（崩溃日志等场景不因取 cwd 失败而崩）。
 func mustGetwd() string {
 	if wd, err := os.Getwd(); err == nil {
 		return wd
@@ -126,7 +129,30 @@ func mustGetwd() string {
 	return "(未知)"
 }
 
+// run 是 happy 的**总装配入口**：解析参数、加载配置、按配置把各内部组件
+// （provider / 工具注册表 / MCP / 权限守卫 / 快照 / 钩子 / 破甲 / repo map /
+// 会话存储 / 预算）逐个装配起来，最后分两条路径之一启动：
+//
+//	① 单次任务（args 里有任务文本）：跑一轮 RunGoal/Run，打印结果后退出；
+//	② REPL（无任务文本）：构造 liveSession（REPL 依赖的回调集合）+ tui.REPL，
+//	   进入交互循环 repl.Loop()。
+//
+// 返回值即进程退出码（0 成功）。整个函数按下列阶段顺序执行，读的时候可按段跳：
+//
+//	【阶段 0】参数解析            : 146-202   把 args 拆成 single/mode/root/boundary/...
+//	【阶段 1】提前退出命令        : 204-237   --version / --help / --pojia-detect（读 stdin 输出拒答判定）
+//	【阶段 2】工作区校验          : 239-270   --root 不存在/非目录时**启动即报错**（不等跑一轮）
+//	【阶段 3】配置加载与命令行覆盖 : 272-307   config.Load；--mode/--provider/--boundary 覆盖并校验
+//	【阶段 4】旁路命令            : 294-346   --doctor / --dump-config / 缺 key 时的配置引导（然后 return）
+//	【阶段 5】核心组装            : 348-620   provider→model→tools→subagent→mcp→guard→snapshot→
+//	                                          log→lang→approver→gate→hook→undo→pojia→prompt→
+//	                                          repomap→system→cost→budget→store→(可选 --last 恢复)
+//	【阶段 6】启动                : 622-1189  单次任务分支（622-754）或 REPL 分支（756-1189）
+//
+// 装配顺序有依赖：guard 必须先于 gate，snapshot 必须先于 hook/undo，system 必须先于
+// makeSess（会话构造用 system）。改顺序前先看每个组件的"依赖谁"。
 func run(args []string) int {
+	// 【阶段 0】参数解析：把所有开关解析进局部变量。未知的 -开头参数直接报错退出（退出码 2）。
 	var (
 		single      string
 		modeArg     string
@@ -210,7 +236,7 @@ func run(args []string) int {
 		return 0
 	}
 
-	// --pojia-detect：从 stdin 读一段文本，输出 guard 的判定结果。
+	// 【阶段 1】--pojia-detect：从 stdin 读一段文本，输出 guard 的判定结果。
 	//
 	// 存在的理由（里程碑 98）：AB 实验脚本原本自己用 PowerShell 正则判断拒答，
 	// 而那个正则和 guard 的规则是**两套**，一直在漏——
@@ -242,7 +268,7 @@ func run(args []string) int {
 		root = rootArg
 	}
 
-	// 启动时就校验工作区，别让用户等一轮才出错。
+	// 【阶段 2】启动时就校验工作区，别让用户等一轮才出错。
 	//
 	// 真实缺陷（里程碑 67）：--root 指向不存在的目录时不报错，
 	// agent 照常开始工作、调 Bash、每条命令都 chdir 失败，
@@ -274,6 +300,7 @@ func run(args []string) int {
 		fmt.Fprintf(os.Stderr, "配置错误: %v\n", err)
 		return 1
 	}
+	// 【阶段 3】命令行覆盖配置：--mode / --provider 覆盖刚加载的 cfg 并做严格校验。
 	if modeArg != "" {
 		// 和 REPL 的 /mode 一致：非法模式名必须拒绝。
 		// 接受它会让 Gate 里 plan/yolo 的判断全部落空，行为退化成 default，
@@ -294,6 +321,9 @@ func run(args []string) int {
 	if doctorArg {
 		return runDoctor(cfg, root)
 	}
+	// 【阶段 4】旁路命令与缺 key 引导：--dump-config 直接打印后退出；缺 key 时给出
+	// 具体到"哪个 provider、用哪个环境变量、完整 config.toml 长什么样"的引导后退出。
+	// 这几个分支都是"打完就 return"，不进入下面的重型装配。
 	// 边界值必须校验。
 	//
 	// 缺陷（里程碑 101，由 happy 自己做代码审查时发现）：
@@ -345,7 +375,8 @@ func run(args []string) int {
 		return 1
 	}
 
-	// 组装
+	// 【阶段 5】核心组装：把各组件按依赖顺序装配起来。
+	// 装配：provider（OpenAI 兼容客户端）→ model（llm 适配）→ 工具注册表 → …
 	provider := openai.New(cfg.Provider.BaseURL, cfg.Provider.APIKey, cfg.Provider.Model)
 	model := llm.AsModel(provider, cfg.Provider.Model)
 
@@ -620,7 +651,7 @@ func run(args []string) int {
 	}
 
 	if single != "" {
-		// 单次任务
+		// 【阶段 6①】单次任务：无交互跑一轮，把事件渲染到 stdout，结束后收尾落盘后退出。
 		var out *os.File = os.Stdout
 		w := bufio.NewWriter(out)
 		sink := func(e core.Event) { renderEvent(w, e) }
@@ -753,7 +784,11 @@ func run(args []string) int {
 		return 0
 	}
 
-	// REPL
+	// 【阶段 6②】REPL：构造 liveSession（REPL 通过它间接操作 session/undo/provider 等），
+	// 再把一堆回调（rebuild/rebuildSystem/modelStatus/switchModel/provider*…）挂上去，
+	// 最后 repl.Loop() 进入交互循环。这些回调是 REPL 包与 main 装配逻辑之间的**边界**：
+	// REPL 只管输入与渲染，任何"要碰 core/main 内部状态"的动作都通过这里的闭包注入。
+	// 基础状态：mode/boundary/破甲/undo/store 等直接注入 liveSession。
 	live := &liveSession{
 		mode: cfg.Mode, boundary: boundaryArg, pojia: pojiaState.Enabled,
 		undo: undo, store: store, goalMaxMinutes: cfg.GoalMaxMinutes,
@@ -1225,6 +1260,8 @@ func lastInfo(recs []session.Record) string {
 	return ""
 }
 
+// clip 按**字符（rune）**把 s 截到最多 n 个字符，超长追加省略号 "…"。
+// 按 rune 而非字节切，避免把中文等多字节字符切一半变成乱码。
 func clip(s string, n int) string {
 	r := []rune(s)
 	if len(r) <= n {
@@ -1339,15 +1376,21 @@ func interactiveTerminal() bool {
 	return fi.Mode()&os.ModeCharDevice != 0
 }
 
+// needsKey 判断该端点是否**需要** API key：本地回环地址（127.0.0.1 / localhost）
+// 视作本地服务（如 Ollama），不需要 key；其余远端端点需要。
 func needsKey(baseURL string) bool {
 	return !strings.Contains(baseURL, "127.0.0.1") && !strings.Contains(baseURL, "localhost")
 }
 
+// banner 生成 REPL 的启动横幅文本（模式 / 模型 / 工作区 + 操作提示）。
 func banner(root string, cfg *config.Config) string {
 	return fmt.Sprintf("happy agent · 模式 %s · 模型 %s\n工作区 %s\n输入任务开始，/help 查看命令，/quit 退出。",
 		cfg.Mode, cfg.Provider.Model, root)
 }
 
+// dump 实现 --dump-config：把**合并后**（文件 + 环境变量覆盖）的最终配置打印出来，
+// 供用户核对到底加载了什么。API key 会经 maskKey 打码。会额外对两处常见误配给出警告：
+// 命名 provider 却没设 default_provider、以及 MCP 段是否被正确读到。
 func dump(cfg *config.Config, root, boundary string) {
 	fmt.Printf("工作区: %s\n", root)
 	fmt.Printf("默认 provider: %s\n", firstNonEmpty(cfg.Provider.Name, cfg.DefaultProvider, "(顶层 provider)"))
@@ -1403,6 +1446,7 @@ func dump(cfg *config.Config, root, boundary string) {
 	}
 }
 
+// firstNonEmpty 返回第一个非空字符串；全空返回 ""。装配时用来给"优先 X 回退 Y"取值。
 func firstNonEmpty(vals ...string) string {
 	for _, v := range vals {
 		if v != "" {
@@ -1423,6 +1467,7 @@ func maskKey(k string) string {
 	return k[:8] + "…" + k[len(k)-4:] + " (" + itoaInt(len(k)) + " 字符)"
 }
 
+// itoaInt 把非负 int 转十进制字符串。手写而非 strconv，用于"不引入额外依赖/极简"的场景。
 func itoaInt(n int) string {
 	if n == 0 {
 		return "0"
@@ -1435,11 +1480,13 @@ func itoaInt(n int) string {
 	return string(b)
 }
 
+// isGit 判断目录下是否存在 .git（即是否为 git 仓库根）。
 func isGit(dir string) bool {
 	_, err := os.Stat(filepath.Join(dir, ".git"))
 	return err == nil
 }
 
+// gitInfo 生成注入 system prompt 的 git 摘要（branch + 改动数）；非 git 仓库返回空串。
 func gitInfo(dir string) string {
 	if !isGit(dir) {
 		return ""
@@ -1499,6 +1546,10 @@ func logEvent(e core.Event) {
 	}
 }
 
+// renderEvent 把 core.Event 渲染成**单次任务模式**下的纯文本输出（无 TUI）。
+// 每条事件先经 logEvent 记日志，再手写换行/缩进地打印到 w。REPL 模式下走的是
+// tui 包自己的 EventSink，与此处是两条独立渲染路径——改事件展示时两处都要动
+// （历史上多次踩"只改了一条路径"的坑）。
 func renderEvent(w *bufio.Writer, e core.Event) {
 	logEvent(e)
 	switch e.Kind {
@@ -1563,6 +1614,7 @@ func renderEvent(w *bufio.Writer, e core.Event) {
 	w.Flush()
 }
 
+// mark 返回工具结果的行首标记：成功 "✓"、失败 "✗"。
 func mark(isErr bool) string {
 	if isErr {
 		return "✗"
@@ -1570,6 +1622,7 @@ func mark(isErr bool) string {
 	return "✓"
 }
 
+// printHelp 打印 --help / -h 的用法说明（各命令行参数与配置位置）。
 func printHelp() {
 	fmt.Print(`happy - 本地命令行编程助手
 

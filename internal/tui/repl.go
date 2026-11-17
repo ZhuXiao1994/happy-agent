@@ -289,6 +289,10 @@ func logEvent(e core.Event) {
 	}
 }
 
+// EventSink 返回 REPL 的事件渲染闭包。它被注入 core.Session 的 OnEvent，
+// 每来一个 core.Event 就更新 REPL 的显示（工具行原地更新、流式文本、spinner 等）。
+// 闭包内维护跨事件的状态（streaming / lastTool），因此每条会话需要独立一份。
+// 注意：这是 REPL 模式的渲染路径，与 cmd/happy 单次任务模式的 renderEvent 平行、各管一条。
 func (r *REPL) EventSink() func(core.Event) {
 	streaming := false
 	lastTool := ""
@@ -576,6 +580,8 @@ func (r *REPL) runTurn(ctx context.Context, text string) {
 	r.reportSnapshotError()
 }
 
+// printStatusBar 在**主屏（非备用屏）**模式下就地打印一行简化状态栏
+// （模式/边界/破甲/模型）。备用屏模式的状态栏由 screen.Render 统一画，不走这里。
 func (r *REPL) printStatusBar() {
 	if r.Sess == nil {
 		return
@@ -699,6 +705,8 @@ func (r *REPL) screenStatusText() string {
 	return strings.Join(lines, "\n")
 }
 
+// drawBar 在主屏模式下用 ANSI 绝对定位把状态栏钉在终端最底行。
+// 备用屏模式下直接 return（底栏归 screen.Render 管），非交互（管道/测试）也 return。
 func (r *REPL) drawBar() {
 	if r.scr != nil {
 		return // 备用屏模式：状态栏由 screen.Render 统一画，不用旧的 drawBar。
@@ -1328,6 +1336,8 @@ func (r *REPL) applyModel(model string) {
 	r.render()
 }
 
+// modeSelectFlow 弹模式选择菜单：列出四个模式（plan/default/yolo/goal）+ 说明，
+// 当前模式标 *。选中后调 applyMode 生效。对应 /mode 无参时的交互式选择。
 func (r *REPL) modeSelectFlow() {
 	cur := r.Sess.Mode()
 	opts := make([]string, 0, len(modeChoices))
@@ -1649,6 +1659,9 @@ func (r *REPL) sessionsDeleteFlow(prefixes []string) {
 	}
 }
 
+// handleProvider 分发 /provider 子命令：无参列表、add 新增、edit 编辑、
+// disable/enable 启停、default 设默认、delete 删除。具体交互交给 providerActions
+// 及各 *Flow 方法；实际读写配置通过 REPL 依赖的 Provider 回调（见 ProviderEntry 相关接口）。
 func (r *REPL) handleProvider(parts []string) {
 	sub := ""
 	if len(parts) > 1 {
@@ -2282,6 +2295,8 @@ func isExactCommand(name string) bool {
 	return false
 }
 
+// helpText 生成 /help 文本：从 commandRegistry（命令的唯一事实源）派生，
+// 按当前 i18n 语言取每条命令的说明，避免"命令加了但 help 忘了更新"。
 func helpText() string {
 	// 从命令注册表派生（单一事实源），按当前语言取说明。
 	var b strings.Builder
@@ -2297,6 +2312,7 @@ func helpText() string {
 	return b.String()
 }
 
+// onOff 返回**本地化**的开/关字样（走 i18n）。用于给人看的消息里。
 func onOff(b bool) string {
 	if b {
 		return i18n.T("msg.on")
@@ -2304,6 +2320,7 @@ func onOff(b bool) string {
 	return i18n.T("msg.off")
 }
 
+// boolToOnOff 返回**固定的** "on"/"off"（不本地化）。用于状态栏等要求稳定字样的地方。
 func boolToOnOff(b bool) string {
 	if b {
 		return "on"
@@ -2311,6 +2328,8 @@ func boolToOnOff(b bool) string {
 	return "off"
 }
 
+// clipRunes 按字符（rune）截断到最多 n 个字符，超长追加 "…"。与 cmd/happy.clip 同义，
+// 放在 tui 包内以免跨包依赖；按 rune 切避免中文被切半。
 func clipRunes(s string, n int) string {
 	r := []rune(s)
 	if len(r) <= n {

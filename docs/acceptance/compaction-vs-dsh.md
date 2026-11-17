@@ -3,7 +3,7 @@
 > 纯文档，用于记录两套实现的差异，供后续决定是否移植时参考。**不描述任何代码改动，不改现有行为。**
 >
 > 对照对象：
-> - 我们：`happy-agent` 的 `internal/core/{compact.go,loop.go}`、`docs/04-context.md`
+> - 我们：`happy-agent` 的 `internal/core/{compact.go,loop.go}`、`docs/design/04-context.md`
 > - 参照：本地源码 `C:\Users\94438\Documents\code\my\ai\deepseek-harness`（`packages/compaction/*`），核心实现读的是 `compaction-basic/src/{index.ts,config.ts,region.ts,summarizer.ts}`
 >
 > 本文每一句结论都对照过上述 TS 源码，不是二手总结。凡引用行号，指 `compaction-basic/src/` 下的文件。
@@ -109,7 +109,7 @@ target      = int(budget * 0.6)                      // 压缩目标：砍到 60
 
 ### 我们的顺序（`ensureBudget`，`loop.go`）
 
-> 注：本节记录**重构前**的旧实现，用于说明差距来源。重构后（见 `docs/04-context.md` §3.8）
+> 注：本节记录**重构前**的旧实现，用于说明差距来源。重构后（见 `docs/design/04-context.md` §3.8）
 > 已改为「保留尾部按 token 预算 + 压到阈值即止 + 摘要必须更小 + 失败恢复 + 动态路由」。
 
 ```

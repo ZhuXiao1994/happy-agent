@@ -7,48 +7,76 @@
 
 按这个顺序读，30 分钟能建立完整心智模型：
 
-1. **[00-vision.md](00-vision.md)** — 做什么、不做什么、怎么算成功
-2. **[01-architecture.md](01-architecture.md)** — 分层、包结构、核心接口、为什么不框架
-3. **[02-agent-loop.md](02-agent-loop.md)** — 主循环、消息模型、终止条件
-4. **[10-roadmap.md](10-roadmap.md)** — 六周怎么落地
+1. **[00-vision.md](design/00-vision.md)** — 做什么、不做什么、怎么算成功
+2. **[16-impl-architecture.md](acceptance/16-impl-architecture.md)** — **以代码为准**的实现架构与入口手册（真实包结构、启动链路、调用关系）
+3. **[01-architecture.md](design/01-architecture.md)** — 早期设计愿景：分层、核心接口、为什么不框架（含未落地的设想）
+4. **[02-agent-loop.md](design/02-agent-loop.md)** — 主循环、消息模型、终止条件
+5. **[10-roadmap.md](design/10-roadmap.md)** — 六周怎么落地
 
 破甲相关的三篇单独成组，建议连读：
 
-5. **[11-poijia.md](11-poijia.md)** → **[13-morality.md](13-morality.md)** → **[12-abtest.md](12-abtest.md)**
+5. **[11-poijia.md](pojia/11-poijia.md)** → **[13-morality.md](pojia/13-morality.md)** → **[12-abtest.md](pojia/12-abtest.md)**
    （怎么做 / 为什么这样设计 / 怎么验证有效）
+
+## 目录结构
+
+```
+docs/
+├── README.md            ← 本页（总索引）
+├── design/              设计文档（00-10,14）：愿景、架构、循环、工具、上下文、权限、provider、TUI、会话、MCP、模式
+├── pojia/               破甲（11 设计 / 12 实测方法 / 13 伦理 / pojia-log 记录 / pojia-impl 当前实现⚠️）
+└── acceptance/          验收与实现镜像（15 验收报告 / 16 实现架构 / compaction-vs-dsh 对比）
+```
 
 ## 全部文档
 
+### design/ — 设计文档
+
 | 文档 | 回答的问题 |
 |---|---|
-| [00-vision.md](00-vision.md) | 定位、目标场景、非目标、成功标准、扩展点 |
-| [01-architecture.md](01-architecture.md) | 分层架构、包结构、5 个核心接口、并发模型 |
-| [02-agent-loop.md](02-agent-loop.md) | 状态机、消息模型、主循环伪代码、8 种终止条件 |
-| [03-tools.md](03-tools.md) | 6 个工具、并行分批、输出截断、错误反馈、Windows 陷阱 |
-| [04-context.md](04-context.md) | token 预算、repo map、两级压缩、subagent 隔离、system prompt |
-| [05-permissions.md](05-permissions.md) | 威胁模型、三级决策、路径守卫、Bash 命令分析 |
-| [06-providers.md](06-providers.md) | 单一协议多端点、SSE 解析、重试、本地模型降级 |
-| [07-tui.md](07-tui.md) | Bubble Tea v2、线程模型、事件流、权限弹窗 |
-| [08-session.md](08-session.md) | JSONL 会话、快照回滚、三级配置合并、日志 |
-| [09-mcp.md](09-mcp.md) | MCP 客户端、工具命名、描述长度控制、逆向扩展点 |
-| [10-roadmap.md](10-roadmap.md) | 六周排期、范围守门、20 个基准任务、风险登记 |
-| [11-poijia.md](11-poijia.md) | 破甲栈移植：人格/锚点/交付契约/guard/七道闸/长任务 |
-| [12-abtest.md](12-abtest.md) | 破甲度量、A/B 实验（AB-1~4）、版本流程、G1–G17 |
-| [13-morality.md](13-morality.md) | 操作性收敛 vs 边界列举、内容层与操作层的分工 |
-| [14-modes.md](14-modes.md) | plan / default / yolo / goal 四模式（`/mode` 切换）、模式×权限交叉 |
-| [15-acceptance.md](15-acceptance.md) | **验收报告**：功能/安全/可靠性/性能的核查记录与已知缺口 |
-| [pojia-log.md](pojia-log.md) | **破甲实测记录**：真实运行的五组观测与结论边界 |
-| [pojia-impl.md](pojia-impl.md) | **破甲当前实现**（以代码为准）：组装顺序、guard、七道闸、开关接线、已知滞后。⚠️ 文本资产敏感，AI 助手勿读 |
+| [00-vision.md](design/00-vision.md) | 定位、目标场景、非目标、成功标准、扩展点 |
+| [01-architecture.md](design/01-architecture.md) | 早期设计愿景：分层、核心接口、为什么不框架（含未落地设想，以 16 为准） |
+| [02-agent-loop.md](design/02-agent-loop.md) | 状态机、消息模型、主循环伪代码、8 种终止条件 |
+| [03-tools.md](design/03-tools.md) | 6 个工具、并行分批、输出截断、错误反馈、Windows 陷阱 |
+| [04-context.md](design/04-context.md) | token 预算、repo map、两级压缩、subagent 隔离、system prompt |
+| [05-permissions.md](design/05-permissions.md) | 威胁模型、三级决策、路径守卫、Bash 命令分析 |
+| [06-providers.md](design/06-providers.md) | 单一协议多端点、SSE 解析、重试、本地模型降级 |
+| [07-tui.md](design/07-tui.md) | TUI 线程模型、事件流、渲染（早期写 Bubble Tea；实现为自写 REPL，以 16 为准） |
+| [08-session.md](design/08-session.md) | JSONL 会话、快照回滚、三级配置合并、日志 |
+| [09-mcp.md](design/09-mcp.md) | MCP 客户端、工具命名、描述长度控制、逆向扩展点 |
+| [10-roadmap.md](design/10-roadmap.md) | 六周排期、范围守门、基准任务、风险登记 |
+| [14-modes.md](design/14-modes.md) | plan / default / yolo / goal 四模式（`/mode` 切换）、模式×权限交叉 |
+
+### pojia/ — 破甲
+
+| 文档 | 回答的问题 |
+|---|---|
+| [11-poijia.md](pojia/11-poijia.md) | 破甲栈移植：人格/锚点/交付契约/guard/七道闸/长任务 |
+| [12-abtest.md](pojia/12-abtest.md) | 破甲度量、A/B 实验（AB-1~4）、版本流程、G1–G17 |
+| [13-morality.md](pojia/13-morality.md) | 操作性收敛 vs 边界列举、内容层与操作层的分工 |
+| [pojia-log.md](pojia/pojia-log.md) | **破甲实测记录**：真实运行的五组观测与结论边界 |
+| [pojia-impl.md](pojia/pojia-impl.md) | **破甲当前实现**（以代码为准）。⚠️ 文本资产敏感，AI 助手勿读 |
+
+### acceptance/ — 验收与实现镜像
+
+| 文档 | 回答的问题 |
+|---|---|
+| [15-acceptance.md](acceptance/15-acceptance.md) | **验收报告**：功能/安全/可靠性/性能的核查记录与已知缺口 |
+| [16-impl-architecture.md](acceptance/16-impl-architecture.md) | **实现架构与入口手册（代码为准）**：真实包结构、启动链路、调用关系、改哪找哪 |
+| [compaction-vs-dsh.md](acceptance/compaction-vs-dsh.md) | 上下文压缩实现与 DSH 的对比记录 |
 
 ## 技术栈一览
 
+> **实际实现（以代码为准）**：`go.mod` 只有模块声明，**零外部依赖**。
+> `01` §7 里提到的 Bubble Tea / lipgloss / glamour / tree-sitter / MCP go-sdk **均未采用**。
+
 ```
-语言        Go 1.26
-TUI         charm.land/bubbletea/v2 + lipgloss/v2 + bubbles/v2 + glamour
-LLM         自写 SSE 客户端（OpenAI 兼容协议覆盖 99% 端点）
-MCP         github.com/modelcontextprotocol/go-sdk（官方 Tier 1）
-代码感知    go-tree-sitter/tree-sitter
-依赖        极其克制，不用任何 agent 框架（01 §7）
+语言        Go 1.26（单二进制，Windows 优先）
+TUI         自写 REPL + 备用屏(alt-screen)整屏渲染 + Windows 逐键读行（internal/tui）
+LLM         自写 HTTP + SSE 客户端（OpenAI 兼容协议，internal/llm/openai）
+MCP         自写 JSON-RPC over stdio 客户端（internal/mcp）
+代码感知    internal/repomap（tree-sitter 不可用即降级，非硬依赖）
+依赖        0（不用任何 agent 框架 / 第三方 TUI / 第三方解析库）
 ```
 
 ## 六条设计红线
@@ -73,12 +101,12 @@ MCP         github.com/modelcontextprotocol/go-sdk（官方 Tier 1）
 
 ## 当前状态
 
-**代码已完成并经过系统验证**，详见 [`15-acceptance.md`](15-acceptance.md)。
+**代码已完成并经过系统验证**，详见 [`15-acceptance.md`](acceptance/15-acceptance.md)。
 
-- 63 个生产文件 / 11,789 行，112 个测试文件 / 8,698 行
-- 358 项测试全部通过，零外部依赖
-- 安全属性经过穷举验证（路径逃逸、危险命令、只读判定共 74 个向量）
-- 已知缺口在验收报告第 6 节列出
+- 生产代码 131 文件 / 17,105 行（`cmd/`+`internal/`，不含 `tools/` 开发工具），测试 178 文件 / 15,486 行
+- 全量测试通过（`go test ./...`）；官方 `go test -race` 零数据竞争；零外部依赖
+- 安全属性经过穷举验证（路径逃逸、危险命令、只读判定等 74 个向量）
+- 首次成功率基线 25/25=100%（`15` §2.1）；已知缺口/主动不做项在验收报告第 6 节列出
 
 各文档的「判据表」（G/M/S/T/P/R 系列）已逐条核对过一遍，
 发现并修复了 25 处「文档声称已实现、实际没有」的偏差。

@@ -300,7 +300,7 @@ func sanitize(msgs []Message) []Message {
 5. **摘要失败恢复**：首次失败时把保留预算减半重试一次。
 6. **动态摘要路由**（`LoopConfig.SummarizerFor`）：优先用"当前模型"摘要，回退到固定 Summarizer。
 
-对照 DSH 的完整差异见 [`docs/compaction-vs-dsh.md`](compaction-vs-dsh.md)。
+对照 DSH 的完整差异见 [`compaction-vs-dsh.md`](../acceptance/compaction-vs-dsh.md)。
 
 > **待实测备注（2026-11-14）→ 已于 A3 闭环**：六项正确性原有单元测试
 > （`internal/core/compaction_overhaul_test.go`）。A3 阶段补了**端到端 80% 触发实测**：
