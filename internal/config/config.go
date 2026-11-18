@@ -39,6 +39,9 @@ type Config struct {
 
 	// MCP servers（docs/09 §3）
 	MCPServers []MCPServerConfig
+	// MCPToolBudget 是所有 MCP 工具描述 + schema 的估算 token 总预算（docs/09 §5）。
+	// 0 = 用默认 4000。超预算时把未被提及的工具降级为"首句"省略（T3）。
+	MCPToolBudget int
 }
 
 // MCPServerConfig 是一个 MCP server 的配置。
@@ -181,6 +184,7 @@ func defaults() *Config {
 		Subagent:       true,
 		MaxBudgetUSD:   0,
 		GoalMaxMinutes: 20,
+		MCPToolBudget:  4000,
 	}
 }
 
@@ -357,6 +361,8 @@ func setKey(cfg *Config, section, key, val, path string, ln int) error {
 		cfg.Subagent = val == "true" || val == "1"
 	case "context.budget":
 		cfg.ContextBudget = atoiOr(cfg.ContextBudget, val)
+	case "context.mcp_tool_budget_tokens":
+		cfg.MCPToolBudget = atoiOr(cfg.MCPToolBudget, val)
 	default:
 		return fmt.Errorf("%s:%d 未知配置项 %q（检查拼写）", path, ln, full)
 	}

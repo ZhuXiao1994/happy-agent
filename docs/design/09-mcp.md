@@ -83,9 +83,18 @@ MCP server 的工具描述经常极长（几百 token 一个）。直接全部�
    - 其余只保留 name + 首句（截断到 80 字符）
 3. 提供 `/mcp tools` 查看完整列表，`/mcp enable <server>` 手动全量开启
 
-> 实现状态（2026-11-18）：`/mcp` 命令族已落地（list/tools/on/off + 交互菜单），
-> 运行时开关即时生效（重建注册表+会话）。单条截断（`descMax`）已有；**总量预算（本节第 1/2 步）仍待做（T3）**。
-> 实现见 `cmd/happy/mcpmanager.go` 与 `internal/tui/repl.go` 的 `handleMCP`。
+> 实现状态（2026-11-18，T3 已落地）：
+> - **总量预算**：`internal/mcp/bridge.go` 的 `BudgetTools(all, budget, userText)` 统计每工具
+>   `name + describe + schema` 的估算 token（`estimateTokens`，`len/3` 保守上界），
+>   超预算时先降级"未提及"的、再降"被提及"的，同档按 token 大者优先，直到进预算。
+> - **降级**：`bridgedTool.brief` 为 true 时 `Describe()` 只留 `name + 首句`（`firstSentence`，
+>   `briefMaxRunes=80`），带 `[MCP:server·精简]` 标记。
+> - **被提及判定**：`nameMentioned` 对 server 名/工具名做大小写不敏感子串匹配（<3 字符不匹配）；
+>   `mcpManager.SetUserText` 由 `makeSess` 的 `RequestHook` 在每轮请求前用"用户最近一条消息"刷新。
+> - **预算来源**：配置 `context.mcp_tool_budget_tokens`（`Config.MCPToolBudget`，默认 4000）；
+>   `mcpManager.Tools()` 每次调用按当前 userText+budget 剪枝，`buildWorkspace` 重建注册表时生效。
+> - **可见性**：`/mcp tools` 每行显示 `~Ntok` 与 `·已精简（超描述预算）` 标记。
+> - 单条截断（`descMax`）仍保留，作为总量预算之外的第二道防线。
 
 **这是 MCP 集成的第一号实际问题**——不做这个控制，接三个 server 就把上下文吃光了。
 
@@ -128,7 +137,7 @@ MCP 工具是**外部代码**，比内置工具更危险：
 |---|---|
 | 1 | stdio 传输 + `list tools` + 单次 `call tool` |
 | 2 | 包装成 `tools.Tool`（`mcp/bridge.go`），接入现有 registry |
-| 3 | 描述长度控制（§5）+ 命名前缀（§4） |
+| 3 | 描述长度控制（§5）+ 命名前缀（§4） | ✅ 已实现（单条截断 descMax + 总量预算 BudgetTools，2026-11-18） |
 | 4 | 生命周期管理（启动/关闭/失败降级） |
 | 5 | `/mcp` 命令族 | ✅ 已实现（2026-11-18） |
 | 6 | Streamable HTTP |

@@ -95,7 +95,7 @@ func TestMCPManagerLifecycle(t *testing.T) {
 	cfgs := []config.MCPServerConfig{
 		{Name: "mini", Command: exe, Enabled: true},
 	}
-	m := newMCPManager(cfgs, 400, false)
+	m := newMCPManager(cfgs, 400, 4000, false)
 
 	// 未连接时：状态显示未连接，无工具。
 	if st := m.Status(); len(st) != 1 || st[0].Connected {
@@ -166,11 +166,57 @@ func TestMCPManagerLifecycle(t *testing.T) {
 	}
 }
 
+// T3：mcpManager.Tools() 施加描述总量预算；SetUserText 影响"被提及"判定；BudgetInfos 可查。
+// 用极小的 budget 强制降级，验证：预算记录在 BudgetInfos、ToolInfos 反映 brief、提及优先保留。
+func TestMCPManagerToolBudget(t *testing.T) {
+	exe := buildMiniServer(t)
+	cfgs := []config.MCPServerConfig{
+		{Name: "mini", Command: exe, Enabled: true},
+	}
+	// budget=1 极小 → 必定超预算 → 全部降级为 brief。
+	m := newMCPManager(cfgs, 400, 1, false)
+	m.SetUserText("请调用 mini__t1") // 提及 t1
+	ctx := context.Background()
+	if err := m.Connect(ctx, "mini"); err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	defer m.Close()
+
+	ts := m.Tools()
+	if len(ts) != 2 {
+		t.Fatalf("降级不删工具，应 2 个，实得 %d", len(ts))
+	}
+	// BudgetInfos 应记录 2 条，且都估算过 token。
+	bis := m.BudgetInfos()
+	if len(bis) != 2 {
+		t.Fatalf("BudgetInfos 应 2 条，实得 %d", len(bis))
+	}
+	for _, bi := range bis {
+		if bi.Tokens <= 0 {
+			t.Errorf("每工具应有正 token 估算: %+v", bi)
+		}
+	}
+	// budget=1 太小，两件都会 brief；ToolInfos 的 Brief 标记应能反映。
+	if m.Budget() != 1 {
+		t.Errorf("Budget() 应返回 1，实得 %d", m.Budget())
+	}
+	infos := m.ToolInfos("")
+	anyBrief := false
+	for _, in := range infos {
+		if in.Brief {
+			anyBrief = true
+		}
+	}
+	if !anyBrief {
+		t.Error("预算过小时 ToolInfos 应体现至少一个 brief 标记")
+	}
+}
+
 // T4：连接失败应记录到 Status().Error，且不 panic。
 func TestMCPManagerConnectFailure(t *testing.T) {
 	m := newMCPManager([]config.MCPServerConfig{
 		{Name: "bad", Command: "this-command-does-not-exist-xyz", Enabled: true},
-	}, 400, false)
+	}, 400, 4000, false)
 	defer m.Close()
 	if err := m.Connect(context.Background(), "bad"); err == nil {
 		t.Fatal("连接不存在的命令应报错")

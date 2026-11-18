@@ -420,7 +420,7 @@ func run(args []string) int {
 	// MCP servers（docs/09）：交给 mcpManager 统一管理（T4 /mcp 运行时开关）。
 	// 启动时连接所有 enabled server；连接失败只记录、不拖垮主程序（docs/09 §2）。
 	ctx := context.Background()
-	mgr := newMCPManager(cfg.MCPServers, 400, verbose)
+	mgr := newMCPManager(cfg.MCPServers, 400, cfg.MCPToolBudget, verbose)
 	mgr.ConnectEnabled(ctx)
 	defer mgr.Close()
 
@@ -843,6 +843,12 @@ func run(args []string) int {
 			PlanMode:        mode == "plan",
 			OnEvent:         sink,
 			ReasoningEffort: live.thinking,
+			// 每轮请求前刷新"用户最近一条消息"：MCP 工具描述总量预算（T3）用它判定
+			// "被提及过的工具"并优先保留。只在注册表里存在 MCP 工具时有意义——
+			// 纯内置工具时 SetUserText 是廉价赋值，不影响性能。
+			RequestHook: func(req core.ModelRequest) {
+				mgr.SetUserText(lastUserText(req.Messages))
+			},
 		})
 		// carry 为空时回落到启动时恢复的历史（--last 场景）
 		if len(carry) > 0 {
@@ -1867,6 +1873,18 @@ func resolveWorkspaceTarget(cur, path string) (string, error) {
 }
 
 // snapshotRetention 是快照备份的保留期。
+
+// lastUserText 从请求消息里取"最近一条用户文本"，作为 MCP 工具描述预算
+// "被提及工具"判定依据（docs/09 §5 / T3）。取不到返回空串。
+func lastUserText(msgs []core.Message) string {
+	for i := len(msgs) - 1; i >= 0; i-- {
+		if msgs[i].Role == core.RoleUser && strings.TrimSpace(msgs[i].Text) != "" {
+			return msgs[i].Text
+		}
+	}
+	return ""
+}
+
 const snapshotRetention = 14 * 24 * time.Hour
 
 // autoCleanSnapshots 在启动时清理过期且无引用的快照备份。

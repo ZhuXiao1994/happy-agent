@@ -17,7 +17,7 @@
 |---|---|---|---|---|
 | T1 | 内存"体感"缓慢消失，疑似 TUI 行缓冲无上限 | 潜在内存泄漏 | 🟡 仅体感，未复现 | 待定（搁置） |
 | T2 | MCP 缺 Streamable HTTP 远程传输 | 功能缺口（规划内） | 🟢 代码确认 | 待定 |
-| T3 | MCP 缺工具描述总量预算控制 | 功能缺口（规划内） | 🟢 代码确认 | 待定 |
+| T3 | MCP 缺工具描述总量预算控制 | 功能缺口（规划内） | 🟢 代码确认 | ✅ 已实现 |
 | T4 | MCP 缺 `/mcp` 运行时命令族 | 功能缺口（规划内） | 🟢 代码确认 | ✅ 已实现 |
 | T5 | 缺 `/cd` 与 `/workspace` 运行时切换工作区 | 体验改进（新功能） | 🟢 需求明确 | ✅ 已实现 |
 | T6 | 破甲提示词分类 / 精简提速 | 已否决 | — | ✅ 保留现状 |
@@ -88,15 +88,54 @@
 
 ---
 
-## T3 · MCP 缺工具描述总量预算控制
+## T3 · MCP 缺工具描述总量预算控制（✅ 已实现 2026-11-18）
 
 - **设计承诺**：`design/09-mcp.md` §5 —— 统计所有 MCP 工具 schema token 总和，
   超预算（默认 4000 token）时按"被提及过"优先保留、其余截断。
-- **实际**：`internal/mcp/bridge.go` 只做**单条描述截断**（`descMax`，默认 400 字符），
+- **原状**：`internal/mcp/bridge.go` 只做**单条描述截断**（`descMax`，默认 400 字符），
   **没有总量预算、没有优先级策略**。
 - **影响**：接 3+ 个 server 时可能吃爆上下文预算（文档 §5 自称这是"MCP 集成第一号实际问题"）。
+
+### 实现记录（2026-11-18）
+**核心（`internal/mcp/bridge.go`）**
+- 新增 `BudgetTools(all, budget, userText)`：统计全部已包装工具的 `name + describe + schema`
+  估算 token（`estimateTokens`：`len/3` 保守上界）；未超预算原样返回；超预算时
+  **先降级"未提及"的工具为 brief、再降"被提及"的**，同档内按 token 大者优先（省得最多先省），
+  直到进预算。返回剪枝后的工具 + 每工具 `ToolBudgetInfo{Server,Name,Tokens,Brief}` 快照。
+- `bridgedTool` 增 `brief` 字段：为 true 时 `Describe()` 只返回 `name + 首句`（`firstSentence`，
+  截断到 `briefMaxRunes=80`），带 `[MCP:server·精简]` 标记，显著缩短描述。
+- `nameMentioned(server, tool, text)`：大小写不敏感子串匹配 server 名或工具名（<3 字符不匹配，
+  避免 "ls"/"db" 误命中）；用于"被提及优先保留"。
+- `Bridge.RawTools()`：暴露原始 MCP 工具（供需要原始大小的场景）。
+
+**管理器（`cmd/happy/mcpmanager.go`）**
+- `mcpManager.Tools()` 现在每次调用都按当前 `userText` + `budget` 施加 `BudgetTools` 剪枝，
+  并缓存 `budgetInfos`。`buildWorkspace` 每次重建注册表都会取一次 `Tools()`，故预算随
+  用户消息刷新而更新。
+- 新增 `SetUserText`（由 `makeSess` 的 `RequestHook` 在每轮请求前用"用户最近一条消息"刷新）、
+  `BudgetInfos`、`Budget`。
+- `ToolInfos()` 为每个工具附带估算 token 与 brief 标记，供 `/mcp tools` 展示。
+
+**配置（`internal/config/config.go`）**
+- 新增 `context.mcp_tool_budget_tokens`（`Config.MCPToolBudget`，默认 4000，0=默认）。
+- `main.go` 的 `newMCPManager` 签名改为 `(cfgs, descMax, budget, verbose)`，传 `cfg.MCPToolBudget`。
+
+**UI（`internal/tui`）**
+- `MCPToolInfo` 增 `Tokens int`、`Brief bool`；`/mcp tools` 每行显示 `~Ntok` 与
+  `·已精简（超描述预算）` 标记（i18n `mcp.brief_tag`）。
+
+**测试**
+- `internal/mcp/budget_test.go`：`estimateTokens` / `firstSentence` / `nameMentioned` /
+  未超预算不降级 / 超预算优先降未提及 / 极小预算全降级且不删工具 / 提及优先保留。
+- `cmd/happy/mcpmanager_test.go`：`TestMCPManagerToolBudget`（budget=1 强制降级，
+  BudgetInfos 记录、ToolInfos 反映 brief、Budget() 正确）。
+- **真机冒烟**（`build/happy.exe` + 长描述 MCP server）：
+  `context.mcp_tool_budget_tokens=10` → `/mcp tools` 两工具显示 `~150tok ·已精简`；
+  预算改 100000 → 同工具显示 `~150tok` 完整描述无精简标记。全部正确。
+- 全量 `go test ./...` 全绿；`go vet` 干净；改动文件 gofmt 干净。
+
 - **证据强度**：🟢 代码确认。
-- **状态**：待定。
+- **状态**：✅ 已实现。
 
 ---
 

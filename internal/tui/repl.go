@@ -144,6 +144,10 @@ type MCPToolInfo struct {
 	Server      string
 	Name        string
 	Description string
+	// Tokens 是该工具 description + schema 的估算 token（T3，预算剪枝依据）。
+	Tokens int
+	// Brief 表示该工具因超出描述总量预算被降级为"首句"省略显示（T3）。
+	Brief bool
 }
 
 // UploadResult 是单个文件的上传结果。
@@ -2129,7 +2133,16 @@ func (r *REPL) printMCPTools(filter string) {
 	}
 	fmt.Fprintln(r.out, style.FG(style.Accent, i18n.Tf("mcp.tools_header", len(tools))))
 	for _, t := range tools {
-		fmt.Fprintf(r.out, "  %s\n", style.FG(style.User, t.Name))
+		// token 估算 + 降级标记（T3）：被预算剪枝降级的工具显式标出，否则用户
+		// 会疑惑"为什么这个工具的描述只剩一句话"。
+		tag := ""
+		if t.Tokens > 0 {
+			tag = fmt.Sprintf("  ~%dtok", t.Tokens)
+		}
+		if t.Brief {
+			tag += "  " + i18n.T("mcp.brief_tag")
+		}
+		fmt.Fprintf(r.out, "  %s%s\n", style.FG(style.User, t.Name), style.FG(style.Muted, tag))
 		// 描述已由桥接层截断（descMax），这里原样展示。
 		fmt.Fprintf(r.out, "      %s\n", style.FG(style.Muted, t.Description))
 	}

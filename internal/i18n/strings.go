@@ -242,6 +242,7 @@ func init() {
 		"mcp.tools_header":       {ZH: "MCP 工具（%d 个）:", EN: "MCP tools (%d):"},
 		"mcp.no_tools":           {ZH: "当前没有已注册的 MCP 工具（先用 /mcp on <server> 连接）", EN: "no MCP tools registered (connect with /mcp on <server>)"},
 		"mcp.no_tools_for":       {ZH: "server %s 没有已注册的工具（未连接或该 server 无工具）", EN: "server %s has no registered tools (not connected, or it exposes none)"},
+		"mcp.brief_tag":          {ZH: "·已精简（超描述预算）", EN: "·brief (over desc budget)"},
 		"mcp.enabled":            {ZH: "✓ 已连接并注册 MCP server: %s（工具对下一轮生效）", EN: "✓ connected & registered MCP server: %s (effective next turn)"},
 		"mcp.disabled":           {ZH: "✓ 已断开 MCP server: %s（其工具已移除）", EN: "✓ disconnected MCP server: %s (its tools removed)"},
 		"mcp.set_failed":         {ZH: "✗ 操作 MCP server 失败: %s", EN: "✗ MCP server operation failed: %s"},

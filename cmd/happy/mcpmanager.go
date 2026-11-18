@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"sort"
+	"strings"
 	"sync"
 
 	"happy-agent/internal/config"
@@ -34,22 +35,35 @@ type mcpManager struct {
 	connErrs map[string]error
 	// toolsByServer 缓存每个已连接 server 的工具（桥接后的 tools.Tool）。
 	toolsByServer map[string][]tools.Tool
+	// budgetInfos 记录最近一次预算剪枝结果（每工具估算 token + 是否降级），
+	// 供 /mcp tools 展示"总预算 / 已用 / 降级数"诊断（docs/09 §5）。
+	budgetInfos []mcp.ToolBudgetInfo
 	// descMax 是单条工具描述截断长度（docs/09 §5）。
 	descMax int
+	// budget 是所有 MCP 工具描述 + schema 的估算 token 总预算（docs/09 §5，默认 4000）。
+	budget int
+	// userText 是用户最近一条消息（近似"被提及过的工具"判定依据，docs/09 §5）。
+	// 由 SetUserText 在每轮请求前更新；空则所有工具都按未提及处理。
+	userText string
 	// verbose 控制启动期日志。
 	verbose bool
 }
 
 // newMCPManager 从配置构造管理器。**不自动连接**——由调用方按需 ConnectEnabled。
-func newMCPManager(cfgs []config.MCPServerConfig, descMax int, verbose bool) *mcpManager {
+// budget 为 MCP 工具描述总量预算（≤0 用默认 4000）。
+func newMCPManager(cfgs []config.MCPServerConfig, descMax, budget int, verbose bool) *mcpManager {
 	if descMax <= 0 {
 		descMax = 400
+	}
+	if budget <= 0 {
+		budget = 4000
 	}
 	m := &mcpManager{
 		clients:       map[string]*mcp.Client{},
 		connErrs:      map[string]error{},
 		toolsByServer: map[string][]tools.Tool{},
 		descMax:       descMax,
+		budget:        budget,
 		verbose:       verbose,
 	}
 	for _, sc := range cfgs {
@@ -148,20 +162,56 @@ func (m *mcpManager) Disconnect(name string) error {
 	return nil
 }
 
-// Tools 返回当前所有已连接 server 的工具（按 server 名字排序，保证稳定）。
+// Tools 返回当前所有已连接 server 的工具（按 server 名字排序，保证稳定），
+// 并施加**全局描述总量预算**（docs/09 §5 / T3）：超预算时把未被提及的工具降级为 brief。
+//
+// 注意：每次调用都会按当前 userText 重新剪枝并更新 budgetInfos。buildWorkspace 每次
+// 重建注册表都会取一次 Tools()，所以预算结果会随用户消息刷新而更新。
 func (m *mcpManager) Tools() []tools.Tool {
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	names := make([]string, 0, len(m.toolsByServer))
 	for n := range m.toolsByServer {
 		names = append(names, n)
 	}
 	sort.Strings(names)
-	var out []tools.Tool
+	var all []tools.Tool
 	for _, n := range names {
-		out = append(out, m.toolsByServer[n]...)
+		all = append(all, m.toolsByServer[n]...)
 	}
+	userText := m.userText
+	budget := m.budget
+	m.mu.Unlock()
+
+	kept, infos := mcp.BudgetTools(all, budget, userText)
+
+	m.mu.Lock()
+	m.budgetInfos = infos
+	m.mu.Unlock()
+	return kept
+}
+
+// SetUserText 记录用户最近一条消息，作为"被提及工具"的判定依据（docs/09 §5）。
+// 在下一次 Tools()（即下一次注册表重建）时生效。
+func (m *mcpManager) SetUserText(text string) {
+	m.mu.Lock()
+	m.userText = text
+	m.mu.Unlock()
+}
+
+// BudgetInfos 返回最近一次预算剪枝的每工具快照（供 /mcp tools 诊断）。
+func (m *mcpManager) BudgetInfos() []mcp.ToolBudgetInfo {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([]mcp.ToolBudgetInfo, len(m.budgetInfos))
+	copy(out, m.budgetInfos)
 	return out
+}
+
+// Budget 返回配置的总描述预算（token）。
+func (m *mcpManager) Budget() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.budget
 }
 
 // Status 返回全部 server 的状态快照（供 `/mcp` 列表展示）。
@@ -185,14 +235,19 @@ func (m *mcpManager) Status() []tui.MCPStatus {
 
 // ToolInfos 返回当前已注册的 MCP 工具清单（供 `/mcp tools` 展示）。
 // serverFilter 非空时只返回该 server 的工具。
+// 描述取工具当前实际 Describe()（已反映预算剪枝后的 brief 状态），并附估算 token 与降级标记。
 func (m *mcpManager) ToolInfos(serverFilter string) []tui.MCPToolInfo {
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	names := make([]string, 0, len(m.toolsByServer))
 	for n := range m.toolsByServer {
 		names = append(names, n)
 	}
 	sort.Strings(names)
+	// 建 (server, origName) -> budgetInfo 索引，用于附带 token / brief。
+	idx := map[string]mcp.ToolBudgetInfo{}
+	for _, bi := range m.budgetInfos {
+		idx[bi.Server+"\x00"+bi.Name] = bi
+	}
 	var out []tui.MCPToolInfo
 	for _, n := range names {
 		if serverFilter != "" && n != serverFilter {
@@ -200,7 +255,25 @@ func (m *mcpManager) ToolInfos(serverFilter string) []tui.MCPToolInfo {
 		}
 		for _, t := range m.toolsByServer[n] {
 			desc := t.Describe()
-			out = append(out, tui.MCPToolInfo{Server: n, Name: t.Name(), Description: desc})
+			info := tui.MCPToolInfo{Server: n, Name: t.Name(), Description: desc}
+			// 用包装名 <prefix>__<orig> 反查预算信息：这里用 Description 的前缀判断降级。
+			if strings.Contains(desc, "·精简]") {
+				info.Brief = true
+			}
+			out = append(out, info)
+		}
+	}
+	m.mu.Unlock()
+
+	// 附带 token：按 (server, 从包装名解析出的原始名) 匹配 budgetInfo。
+	for i := range out {
+		orig := out[i].Name
+		if sep := strings.LastIndex(orig, "__"); sep >= 0 {
+			orig = orig[sep+2:]
+		}
+		if bi, ok := idx[out[i].Server+"\x00"+orig]; ok {
+			out[i].Tokens = bi.Tokens
+			out[i].Brief = out[i].Brief || bi.Brief
 		}
 	}
 	return out
