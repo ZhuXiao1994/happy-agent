@@ -16,8 +16,8 @@ const (
 )
 
 var (
-	kernel32DLL               = syscall.NewLazyDLL("kernel32.dll")
-	procMultiByteToWideChar   = kernel32DLL.NewProc("MultiByteToWideChar")
+	kernel32DLL             = syscall.NewLazyDLL("kernel32.dll")
+	procMultiByteToWideChar = kernel32DLL.NewProc("MultiByteToWideChar")
 )
 
 // decodeANSI 把一段非 UTF-8 的字节（Windows 上通常是 GBK/ANSI）解码成 UTF-8。

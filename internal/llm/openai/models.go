@@ -79,7 +79,10 @@ func ListModels(ctx context.Context, baseURL, apiKey string) ([]string, error) {
 }
 
 // notFoundErr 标记 404（端点不存在）。
-type notFoundErr struct{ url string; body string }
+type notFoundErr struct {
+	url  string
+	body string
+}
 
 func (e *notFoundErr) Error() string {
 	return fmt.Sprintf("HTTP 404（端点不存在）：%s %s", e.url, e.body)

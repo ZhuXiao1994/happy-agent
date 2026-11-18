@@ -25,6 +25,7 @@
 | T8 | 外部文件上传（B：传外部文件当输入） | 功能缺口 | 🟢 代码确认 | 🟡 文本类已实现（图片/文档待后续） |
 | T9 | 数据根固定 `~/.happy`、移除 HAPPY_HOME | 架构调整 | 🟢 已实现 | ✅ 已实现 |
 | T10 | e2e `TestDeniedWriteDoesNotCrash` 既有失败 | 既有缺陷（非本次引入） | 🟢 测试前提错误 | ✅ 已修复 |
+| T11 | 既有门禁基线债（gofmt/loop.go 行数/discarded） | 既有技术债 | 🟢 门禁实测 | ✅ 已清零 |
 
 ---
 
@@ -540,6 +541,39 @@
 - 现象：`被拒绝的写入却生效了: "x"`。
 - 曾经的判断：与管道下权限确认行为有关、非 T7/T8/T9 引入（已用 stash 证实为既有）。
 - 现结论：测试前提错误，非产品缺陷。
+
+---
+
+## T11 · 既有门禁基线债清理（**✅ 已清零 2026-11-18**）
+
+### 背景
+`tools/gate.ps1` 长期有 4 类失败，均**非本次功能引入**的既有债，导致"本地门禁绿"实际上是假的。
+本次逐个清理，目标：`pwsh -File tools/gate.ps1`（含 e2e）**9 项全绿**。
+
+### 清理项
+1. **gofmt（8 文件未格式化）**：`cmd/imeprobe/main.go`、`internal/llm/openai/models.go`、
+   `internal/perm/boundary_write_test.go`、`internal/perm/command.go`、`internal/tools/decode_windows.go`、
+   `internal/tui/completion_test.go`、`internal/tui/screen.go`、`internal/tui/term_windows.go`。
+   → `gofmt -w` 修复，纯格式化不改行为。
+2. **loop.go 超 500 行（693→490）**：把压缩的**编排层**（`ensureBudget`、`retainTokens`、
+   `summaryModel`、`CompactResult`、`ForceCompact`、`compactWithSummaryChecked`、`trySummarize`、
+   常量 `minUsefulBudget`）从 `loop.go` 拆到新文件
+   `internal/core/session_compact.go`（216 行）。**纯移动、不改逻辑**。
+   注意与已有 `internal/core/compact.go`（压缩**机制**：`Compactor`/`MicroCompact`/`Sanitize`/`tokensOf`，
+   366 行）的分工：新文件是**编排**（`*Session` 方法），compact.go 是**机制**（纯函数/结构体）。
+   拆分后 `loop.go = 490 行`（< 500），满足 gate 的 Loop size limit 与 Script hygiene 两项。
+3. **Discarded-return（34 处）**：`tools/check-discarded.ps1` 的 AST 检查把 `Render`/`SetLang`/`Error`/`Call`
+   四类调用误报为"丢弃返回值"（因这些名字在别处有返回值的同名函数，map 按裸名全局匹配）。
+   经确认这些都是**确实可安全忽略**的：TUI 渲染（`screen.Render`/`writer.Render` 写终端）、
+   `i18n.SetLang`（切语言）、`logx.Error`（写日志失败无补救）、
+   `windows.LazyProc.Call`（imeprobe 的 Win32 syscall，SetConsoleMode/ReleaseContext 错误按惯例忽略）。
+   → 把 4 个名字加入 `safeToIgnore` 并注明理由。
+
+### 验证
+- `pwsh -File tools/gate.ps1 -SkipE2E`：**8 项全通过**（Build/Vet/gofmt/Architecture/Loop size/Script hygiene/Discarded/Test）。
+- `pwsh -File tools/gate.ps1`：**9 项全通过**（含 e2e）。
+- 全量 `go test ./...` 18 包全绿；`go vet` 干净；`gofmt -l cmd internal tools` 无输出。
+- **无功能变更**：loop.go 拆分是纯移动，core 单测全绿印证行为不变。
 
 ---
 

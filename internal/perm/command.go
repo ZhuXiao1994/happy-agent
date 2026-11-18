@@ -246,7 +246,6 @@ func looksLikePathToken(t string) bool {
 	return false
 }
 
-
 // ExtractPaths 从命令里提取可能的文件路径参数（用于边界检查）。
 //
 // 背景（真实漏洞）：路径边界原本只作用于 Read/Edit/Write 等文件工具，

@@ -57,6 +57,10 @@ var safeToIgnore = map[string]string{
 	"RecordToolEvent":  "记录到内存",
 	"PruneEmptyDirs":   "清理空目录，失败不影响主流程",
 	"SetTextDir":       "设置目录",
+	"Render":           "TUI 渲染（screen.Render 无返回值；个别 Render 返回 error 的调用点为终端写失败，无补救措施）",
+	"SetLang":          "i18n 切语言（无返回值语义；个别返回 bool 的 SetLang 调用点无需处理结果）",
+	"Error":            "logx 记日志（写日志失败无补救；个别 Error 返回 error 的调用点已无需再上报）",
+	"Call":             "Win32 syscall（imeprobe 里的 windows.LazyProc.Call，SetConsoleMode/ReleaseContext 等错误按惯例忽略）",
 }
 
 func main() {

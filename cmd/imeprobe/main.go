@@ -33,12 +33,12 @@ var (
 	procSetConsoleCursorPos     = kernel32.NewProc("SetConsoleCursorPosition")
 	procGetConsoleWindow        = kernel32.NewProc("GetConsoleWindow")
 
-	imm32                     = syscall.NewLazyDLL("imm32.dll")
-	procImmGetContext         = imm32.NewProc("ImmGetContext")
-	procImmReleaseContext     = imm32.NewProc("ImmReleaseContext")
-	procImmGetCandidateListW  = imm32.NewProc("ImmGetCandidateListW")
-	procImmSetCandidateWindow = imm32.NewProc("ImmSetCandidateWindow")
-	procImmGetConversionStatus = imm32.NewProc("ImmGetConversionStatus")
+	imm32                        = syscall.NewLazyDLL("imm32.dll")
+	procImmGetContext            = imm32.NewProc("ImmGetContext")
+	procImmReleaseContext        = imm32.NewProc("ImmReleaseContext")
+	procImmGetCandidateListW     = imm32.NewProc("ImmGetCandidateListW")
+	procImmSetCandidateWindow    = imm32.NewProc("ImmSetCandidateWindow")
+	procImmGetConversionStatus   = imm32.NewProc("ImmGetConversionStatus")
 	procImmGetCompositionStringW = imm32.NewProc("ImmGetCompositionStringW")
 )
 
@@ -265,7 +265,7 @@ func displayWidth(rs []rune) int {
 // 判定：
 //   - "HWND=0"       → 当前不是控制台窗口（管道/重定向），无法测
 //   - "IMM context = nil" → ConHost 不把 IME 上下文暴露给控制台窗口，
-//                            方案 C 自绘候选窗也走不通，只能上 TSF
+//     方案 C 自绘候选窗也走不通，只能上 TSF
 //   - "cands=N"      → 能取到候选字，方案 C 可行（自己画候选条 + 选字回填）
 func runMode3() {
 	hwnd, _, _ := procGetConsoleWindow.Call()
