@@ -18,7 +18,7 @@
 | T1 | 内存"体感"缓慢消失，疑似 TUI 行缓冲无上限 | 潜在内存泄漏 | 🟡 仅体感，未复现 | 待定（搁置） |
 | T2 | MCP 缺 Streamable HTTP 远程传输 | 功能缺口（规划内） | 🟢 代码确认 | 待定 |
 | T3 | MCP 缺工具描述总量预算控制 | 功能缺口（规划内） | 🟢 代码确认 | 待定 |
-| T4 | MCP 缺 `/mcp` 运行时命令族 | 功能缺口（规划内） | 🟢 代码确认 | 待定 |
+| T4 | MCP 缺 `/mcp` 运行时命令族 | 功能缺口（规划内） | 🟢 代码确认 | ✅ 已实现 |
 | T5 | 缺 `/cd` 与 `/workspace` 运行时切换工作区 | 体验改进（新功能） | 🟢 需求明确 | ✅ 已实现 |
 | T6 | 破甲提示词分类 / 精简提速 | 已否决 | — | ✅ 保留现状 |
 | T7 | 图片上传（多模态输入） | 功能缺口（架构级） | 🟢 代码确认 | ✅ 已实现 |
@@ -100,13 +100,45 @@
 
 ---
 
-## T4 · MCP 缺 `/mcp` 运行时命令族
+## T4 · MCP 缺 `/mcp` 运行时命令族（**✅ 已实现 2026-11-18**）
 
 - **设计承诺**：`design/09-mcp.md` §4/§5 —— `/mcp on <name>`、`/mcp tools`、`/mcp enable <server>`。
-- **实际**：仓库内**无任何 `/mcp` 命令实现**（grep 未命中命令表）。开关 server 只能改配置重启。
-- **影响**：运行时无法开关 server、无法查看已注册的 MCP 工具列表。
+- **原状**：仓库内无任何 `/mcp` 命令实现；开关 server 只能改配置重启。
+
+### 实现记录（2026-11-18）
+**新增 `cmd/happy/mcpmanager.go`：`mcpManager`** 作为 MCP server 运行时单一状态源：
+- 持有全部配置 server（保序）、已连接 client、连接错误、每 server 的桥接工具；
+- `ConnectEnabled`（启动时连 enabled）/ `Connect` / `Disconnect` / `Tools`（当前已连 tool 汇总）/
+  `Status`（供 `/mcp` 列表）/ `ToolInfos(server)`（供 `/mcp tools`）/ `Close`；
+- 把原 `run()` 里"一次性连接所有 enabled server"的逻辑收编进来；`buildWorkspace`（T5）
+  改为从 `mgr.Tools()` 取当前真实工具重建注册表——工作区切换与 MCP 开关复用同一套重建逻辑。
+
+**命令族（`internal/tui`）**：
+| 命令 | 行为 |
+|---|---|
+| `/mcp` | 列 server 状态 + 菜单（↑↓ 选 server → 查看工具/连接/断开；整行模式退化数字选择，与 /provider 同套） |
+| `/mcp list` / `status` | 纯文本列出所有 server（已连接 N 工具 / 未连接 / 连接失败原因） |
+| `/mcp tools [server]` | 列出已注册 MCP 工具（名字 + 描述；可过滤某 server） |
+| `/mcp on` / `enable <server>` | 运行时连接并注册工具 |
+| `/mcp off` / `disable <server>` | 运行时断开并移除工具 |
+
+- `tui.Session` 新增 `MCPStatuses/MCPTools/MCPSetEnabled`；新增 `MCPStatus`/`MCPToolInfo` 类型；
+  `cmdcomplete` 注册 `/mcp`；i18n 增 `cmd.mcp` + `mcp.*` 文案。
+- **开关即时生效**：`MCPSetEnabled` 内部 连接/断开 → `buildWorkspace(wsPath)` 重建注册表/runner →
+  `makeSess(carry=history)` 重建会话，工具对下一轮生效（不丢上下文、不重启）。
+
+**测试**
+- `internal/tui/mcp_cmd_test.go`：list/tools/filter/无配置/on/off/缺参/失败/菜单数字选择（8 例）。
+- `cmd/happy/mcpmanager_test.go`：用真实最小 MCP server 子进程跑 connect→status→tools→断开→重复操作报错→连接失败记录（2 例）。
+- **真机冒烟**（`build/happy.exe` + 真实 MCP 子进程）：`/mcp list` 显示"已连接·2 工具"→`/mcp tools` 列 `mini__read`/`mini__write`→
+  `/mcp off mini` 断开并移除→`/mcp list` 未连接→`/mcp on mini` 重连→工具恢复，全部正确。
+- 全量 `go test ./...` 全绿；`go vet` 干净；改动文件 gofmt 干净。
+
+**注**：T3（描述总量预算）仍待做——当前只做单条截断（`descMax`），`/mcp tools` 已能看到全量工具，可据此再做预算控制。
+原条目（证据/状态）保留如下。
+
 - **证据强度**：🟢 代码确认。
-- **状态**：待定。三项中投入产出最高（复用现有菜单框架，改动最小）。
+- **状态**：✅ 已实现。
 
 ---
 

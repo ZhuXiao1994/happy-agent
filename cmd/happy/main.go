@@ -25,7 +25,6 @@ import (
 	"happy-agent/internal/llm"
 	"happy-agent/internal/llm/openai"
 	"happy-agent/internal/logx"
-	"happy-agent/internal/mcp"
 	"happy-agent/internal/perm"
 	"happy-agent/internal/pojia"
 	"happy-agent/internal/policy"
@@ -418,41 +417,12 @@ func run(args []string) int {
 	// 而 builder 会重新挂钩子（切换工作区时），所以要用指针共享同一个切片。
 	var bashChanges []string
 
-	// MCP servers（docs/09）
+	// MCP servers（docs/09）：交给 mcpManager 统一管理（T4 /mcp 运行时开关）。
+	// 启动时连接所有 enabled server；连接失败只记录、不拖垮主程序（docs/09 §2）。
 	ctx := context.Background()
-	var mcpClients []*mcp.Client
-	defer func() {
-		for _, c := range mcpClients {
-			c.Close()
-		}
-	}()
-	// mcpTools 收集所有从 MCP 注册进来的工具。它们**不依赖 workspace**，
-	// 因此工作区切换（T5）重建工具注册表时，把这批工具重新加回新表即可，
-	// 不必重连子进程。
-	var mcpTools []tools.Tool
-	for _, sc := range cfg.MCPServers {
-		if !sc.Enabled {
-			continue
-		}
-		client, err := mcp.Connect(ctx, mcp.Server{
-			Name: sc.Name, Command: sc.Command, Args: sc.Args, Env: sc.Env,
-		})
-		if err != nil {
-			// 单个 server 起不来不拖垮主程序（docs/09 §2）
-			fmt.Fprintf(os.Stderr, "[mcp] %s 启动失败: %v\n", sc.Name, err)
-			continue
-		}
-		bridge := mcp.NewBridge(client, sc.Prefix, 400)
-		added := 0
-		for _, t := range bridge.Tools() {
-			mcpTools = append(mcpTools, t)
-			added++
-		}
-		mcpClients = append(mcpClients, client)
-		if verbose {
-			fmt.Fprintf(os.Stderr, "[mcp] %s 已连接，注册 %d 个工具\n", sc.Name, added)
-		}
-	}
+	mgr := newMCPManager(cfg.MCPServers, 400, verbose)
+	mgr.ConnectEnabled(ctx)
+	defer mgr.Close()
 
 	// 数据目录必须可用，否则 agent 会"正常工作"但什么都没存下来。
 	//
@@ -569,8 +539,8 @@ func run(args []string) int {
 				},
 			})
 		}
-		// MCP 工具不依赖工作区：重新加回即可，不重连子进程。
-		for _, t := range mcpTools {
+		// MCP 工具不依赖工作区：从 mgr 取当前已连接 server 的工具重新挂上即可，不重连子进程。
+		for _, t := range mgr.Tools() {
 			reg.Add(t)
 		}
 
@@ -975,6 +945,37 @@ func run(args []string) int {
 			return nil, err
 		}
 		return out, nil
+	}
+
+	// MCP 运行时管理（T4）：/mcp 命令用。
+	live.mcpStatuses = func() []tui.MCPStatus { return mgr.Status() }
+	live.mcpTools = func(server string) []tui.MCPToolInfo { return mgr.ToolInfos(server) }
+	live.mcpSetEnabled = func(server string, enabled bool) error {
+		if enabled {
+			if err := mgr.Connect(ctx, server); err != nil {
+				return err
+			}
+		} else {
+			if err := mgr.Disconnect(server); err != nil {
+				return err
+			}
+		}
+		// 工具集变了：按当前工作区重建注册表/runner（保留历史，重建会话）。
+		if err := buildWorkspace(wsPath); err != nil {
+			return err
+		}
+		var carry []core.Message
+		live.mu.Lock()
+		if live.sess != nil {
+			carry = live.sess.History().Snapshot()
+		}
+		mode := live.mode
+		live.mu.Unlock()
+		ns := makeSess(mode, sink, carry)
+		live.mu.Lock()
+		live.sess = ns
+		live.mu.Unlock()
+		return nil
 	}
 
 	// Ctrl+C：第一次取消当前 turn，第二次退出（docs/02 §4 T2）

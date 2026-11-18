@@ -81,6 +81,15 @@ type liveSession struct {
 	switchWorkspace   func(path string) error
 	workspaceChildren func() ([]tui.WorkspaceEntry, error)
 
+	// MCP 运行时管理（T4）：/mcp 命令用。
+	// 由 main 注入，内部委托 mcpManager：
+	//   mcpStatuses  列全部 server 状态；
+	//   mcpTools     列已注册 MCP 工具；
+	//   mcpSetEnabled 运行时开关 server 并重建会话使工具生效。
+	mcpStatuses   func() []tui.MCPStatus
+	mcpTools      func(server string) []tui.MCPToolInfo
+	mcpSetEnabled func(server string, enabled bool) error
+
 	// 供应商管理（里程碑 180）：/provider 命令用。
 	// 由 main 注入，读写 config.toml。
 	providerList    func() []tui.ProviderEntry
@@ -337,6 +346,39 @@ func (l *liveSession) SwitchWorkspace(path string) error {
 		return err
 	}
 	return nil
+}
+
+// MCPStatuses 返回全部 MCP server 状态（T4，tui.Session 接口）。
+func (l *liveSession) MCPStatuses() []tui.MCPStatus {
+	l.mu.Lock()
+	fn := l.mcpStatuses
+	l.mu.Unlock()
+	if fn == nil {
+		return nil
+	}
+	return fn()
+}
+
+// MCPTools 返回已注册的 MCP 工具（T4，tui.Session 接口）。
+func (l *liveSession) MCPTools(server string) []tui.MCPToolInfo {
+	l.mu.Lock()
+	fn := l.mcpTools
+	l.mu.Unlock()
+	if fn == nil {
+		return nil
+	}
+	return fn(server)
+}
+
+// MCPSetEnabled 运行时连接/断开一个 MCP server（T4，tui.Session 接口）。
+func (l *liveSession) MCPSetEnabled(server string, enabled bool) error {
+	l.mu.Lock()
+	fn := l.mcpSetEnabled
+	l.mu.Unlock()
+	if fn == nil {
+		return fmt.Errorf("此会话不支持管理 MCP server")
+	}
+	return fn(server, enabled)
 }
 
 // DeleteSessions 删除若干历史会话（按 id 前缀），转发到 store。

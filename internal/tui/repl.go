@@ -109,6 +109,13 @@ type Session interface {
 	// undo 索引**，同时**清空当前对话、另开新会话文件**（决策 3：上下文不跟随）。
 	// 返回错误表示切换失败（此时保持原工作区不变）。
 	SwitchWorkspace(path string) error
+	// MCPStatuses 返回全部 MCP server 的状态（/mcp 列表，T4）。
+	MCPStatuses() []MCPStatus
+	// MCPTools 返回已注册的 MCP 工具清单；server 非空时只返回该 server 的（/mcp tools）。
+	MCPTools(server string) []MCPToolInfo
+	// MCPSetEnabled 运行时连接/断开一个 MCP server，并重建会话使工具立即生效
+	// （/mcp on|off <name>，T4）。返回错误表示失败（server 不存在/连接失败等）。
+	MCPSetEnabled(server string, enabled bool) error
 }
 
 // WorkspaceInfo 描述当前工作区（T5）。
@@ -121,6 +128,22 @@ type WorkspaceInfo struct {
 type WorkspaceEntry struct {
 	Name string // 目录名（展示用）
 	Path string // 绝对路径（切换用）
+}
+
+// MCPStatus 是一个 MCP server 的状态快照（/mcp 列表用，T4）。
+type MCPStatus struct {
+	Name       string // server 名
+	Configured bool   // 是否在配置里（恒 true，留作扩展）
+	Connected  bool   // 当前是否已连接
+	ToolCount  int    // 已注册的工具数（未连接为 0）
+	Error      string // 最近一次连接失败原因（成功为空）
+}
+
+// MCPToolInfo 是一个已注册的 MCP 工具（/mcp tools 展示用，T4）。
+type MCPToolInfo struct {
+	Server      string
+	Name        string
+	Description string
 }
 
 // UploadResult 是单个文件的上传结果。
@@ -1052,6 +1075,10 @@ func (r *REPL) handleCommand(cmd string) bool {
 
 	case "/provider":
 		r.handleProvider(parts)
+		r.out.Flush()
+
+	case "/mcp":
+		r.handleMCP(cmd, parts)
 		r.out.Flush()
 
 	case "/perm":
@@ -2015,8 +2042,189 @@ func (r *REPL) handleProvider(parts []string) {
 	}
 }
 
-// providerActions 对一个选中的 provider 弹出二级操作菜单（里程碑 187）。
+// handleMCP 处理 /mcp 命令族（T4，docs/09 §5）。
 //
+//	/mcp                 列出全部 server 及状态（菜单可选 server 查看工具/开关）
+//	/mcp list|status     同上，纯文本
+//	/mcp tools [server]  列出已注册的 MCP 工具（可选只看某 server）
+//	/mcp on|enable <s>   运行时连接并注册该 server 的工具
+//	/mcp off|disable <s> 运行时断开并移除该 server 的工具
+//
+// 设计：开关走 Sess.MCPSetEnabled，内部重建会话让工具立即对下一轮生效。
+func (r *REPL) handleMCP(cmd string, parts []string) {
+	sub := ""
+	if len(parts) > 1 {
+		sub = strings.ToLower(parts[1])
+	}
+	switch sub {
+	case "":
+		// 无参：列出状态 + 弹菜单（选 server 看工具/开关）。空列表则提示。
+		stats := r.Sess.MCPStatuses()
+		if len(stats) == 0 {
+			fmt.Fprintln(r.out, style.FG(style.Muted, i18n.T("mcp.none_configured")))
+			return
+		}
+		r.mcpSelectFlow(stats)
+
+	case "list", "status", "ls":
+		r.printMCPStatuses(r.Sess.MCPStatuses())
+
+	case "tools", "tool":
+		filter := ""
+		if len(parts) > 2 {
+			filter = parts[2]
+		}
+		r.printMCPTools(filter)
+
+	case "on", "enable":
+		if len(parts) < 3 {
+			fmt.Fprintln(r.out, i18n.T("mcp.usage_on"))
+			return
+		}
+		r.applyMCPEnabled(parts[2], true)
+
+	case "off", "disable":
+		if len(parts) < 3 {
+			fmt.Fprintln(r.out, i18n.T("mcp.usage_off"))
+			return
+		}
+		r.applyMCPEnabled(parts[2], false)
+
+	default:
+		fmt.Fprintln(r.out, i18n.T("mcp.usage"))
+	}
+}
+
+// printMCPStatuses 打印全部 MCP server 状态（/mcp list）。
+func (r *REPL) printMCPStatuses(stats []MCPStatus) {
+	if len(stats) == 0 {
+		fmt.Fprintln(r.out, style.FG(style.Muted, i18n.T("mcp.none_configured")))
+		return
+	}
+	fmt.Fprintln(r.out, style.FG(style.Accent, i18n.T("mcp.list_header")))
+	for _, s := range stats {
+		var state string
+		switch {
+		case s.Connected:
+			state = style.FG(style.ToolDone, i18n.Tf("mcp.state_connected", s.ToolCount))
+		case s.Error != "":
+			state = style.FG(style.Error, i18n.Tf("mcp.state_failed", s.Error))
+		default:
+			state = style.FG(style.Muted, i18n.T("mcp.state_disabled"))
+		}
+		fmt.Fprintf(r.out, "  %-16s %s\n", s.Name, state)
+	}
+}
+
+// printMCPTools 打印已注册的 MCP 工具（/mcp tools [server]）。
+func (r *REPL) printMCPTools(filter string) {
+	tools := r.Sess.MCPTools(filter)
+	if len(tools) == 0 {
+		if filter != "" {
+			fmt.Fprintln(r.out, style.FG(style.Muted, i18n.Tf("mcp.no_tools_for", filter)))
+		} else {
+			fmt.Fprintln(r.out, style.FG(style.Muted, i18n.T("mcp.no_tools")))
+		}
+		return
+	}
+	fmt.Fprintln(r.out, style.FG(style.Accent, i18n.Tf("mcp.tools_header", len(tools))))
+	for _, t := range tools {
+		fmt.Fprintf(r.out, "  %s\n", style.FG(style.User, t.Name))
+		// 描述已由桥接层截断（descMax），这里原样展示。
+		fmt.Fprintf(r.out, "      %s\n", style.FG(style.Muted, t.Description))
+	}
+}
+
+// applyMCPEnabled 执行一次 /mcp on|off 并反馈结果。
+func (r *REPL) applyMCPEnabled(name string, on bool) {
+	if err := r.Sess.MCPSetEnabled(name, on); err != nil {
+		fmt.Fprintf(r.out, "%s\n", style.FG(style.Error, i18n.Tf("mcp.set_failed", err.Error())))
+		return
+	}
+	if on {
+		fmt.Fprintf(r.out, "%s\n", style.FG(style.Accent, i18n.Tf("mcp.enabled", name)))
+	} else {
+		fmt.Fprintf(r.out, "%s\n", style.FG(style.Accent, i18n.Tf("mcp.disabled", name)))
+	}
+	r.out.Flush()
+}
+
+// mcpSelectFlow 是 /mcp 无参时的交互菜单：列 server，选中后弹二级操作
+// （查看工具 / 连接或断开）。整行模式退化为数字选择，与 /provider 同套。
+func (r *REPL) mcpSelectFlow(stats []MCPStatus) {
+	opts := make([]string, len(stats))
+	for i, s := range stats {
+		mark := "  "
+		st := i18n.T("mcp.state_disabled")
+		if s.Connected {
+			mark = "* "
+			st = i18n.Tf("mcp.state_connected", s.ToolCount)
+		} else if s.Error != "" {
+			st = i18n.T("mcp.state_failed_short")
+		}
+		opts[i] = fmt.Sprintf("%s%-16s %s", mark, s.Name, st)
+	}
+	if idx, ok := r.menu(i18n.T("mcp.select_title"), opts, 0); ok {
+		r.mcpActions(stats[idx])
+		return
+	}
+	// 兜底：数字选择。
+	r.printMCPStatuses(stats)
+	fmt.Fprint(r.out, style.FG(style.Muted, i18n.Tf("mcp.pick_num", len(stats))))
+	r.out.Flush()
+	var ans string
+	if err := r.readAnswer(&ans); err != nil {
+		return
+	}
+	ans = strings.TrimSpace(ans)
+	if ans == "" {
+		return
+	}
+	n, err := strconv.Atoi(ans)
+	if err != nil || n < 1 || n > len(stats) {
+		fmt.Fprintln(r.out, style.FG(style.Muted, i18n.T("mcp.cancelled")))
+		return
+	}
+	r.mcpActions(stats[n-1])
+}
+
+// mcpActions 对一个选中的 server 弹二级操作菜单。
+func (r *REPL) mcpActions(s MCPStatus) {
+	var opts []string
+	opts = append(opts, i18n.T("mcp.act_view_tools"))
+	if s.Connected {
+		opts = append(opts, i18n.T("mcp.act_disable"))
+	} else {
+		opts = append(opts, i18n.T("mcp.act_enable"))
+	}
+	if idx, ok := r.menu(i18n.Tf("mcp.act_title", s.Name), opts, 0); ok {
+		r.applyMCPAction(s, idx)
+		return
+	}
+	// 兜底：数字选择。
+	for i, o := range opts {
+		fmt.Fprintf(r.out, "%d) %s\n", i+1, o)
+	}
+	fmt.Fprint(r.out, style.FG(style.Muted, i18n.T("mcp.pick_num2")))
+	r.out.Flush()
+	var ans string
+	if err := r.readAnswer(&ans); err != nil {
+		return
+	}
+	if n, err := strconv.Atoi(strings.TrimSpace(ans)); err == nil && n >= 1 && n <= len(opts) {
+		r.applyMCPAction(s, n-1)
+	}
+}
+
+// applyMCPAction 执行二级菜单的选择：0=查看工具，1=连接/断开。
+func (r *REPL) applyMCPAction(s MCPStatus, idx int) {
+	if idx == 0 {
+		r.printMCPTools(s.Name)
+		return
+	}
+	r.applyMCPEnabled(s.Name, !s.Connected)
+}
+
 //  1. 启用/禁用   2. 编辑   3. 删除   4. 切换为当前（若尚非当前）
 //
 // 这就是"选中一个 provider → 回车 → 弹操作菜单"的维护闭环。

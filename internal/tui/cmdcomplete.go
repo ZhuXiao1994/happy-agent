@@ -28,6 +28,7 @@ var commandRegistry = []commandSpec{
 	{Name: "/mode", HelpKey: "cmd.mode"},
 	{Name: "/model", HelpKey: "cmd.model"},
 	{Name: "/provider", HelpKey: "cmd.provider"},
+	{Name: "/mcp", HelpKey: "cmd.mcp"},
 	{Name: "/perm", HelpKey: "cmd.perm"},
 	{Name: "/lang", HelpKey: "cmd.lang"},
 	{Name: "/think", HelpKey: "cmd.think"},

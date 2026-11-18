@@ -65,6 +65,12 @@ type fakeSession struct {
 	wsListErr   error
 	wsSwitchErr error
 	lastSwitch  string
+	// /mcp 测试用（T4）。
+	mcpStats       []MCPStatus
+	mcpToolInfos   []MCPToolInfo
+	mcpSetErr      error
+	lastMCPEnable  string
+	lastMCPEnabled bool
 }
 
 func (f *fakeSession) Run(ctx context.Context, text string) core.TurnResult {
@@ -210,6 +216,27 @@ func (f *fakeSession) SwitchWorkspace(path string) error {
 	}
 	f.wsRoot = path
 	return nil
+}
+
+// MCP 运行时管理（T4）。
+func (f *fakeSession) MCPStatuses() []MCPStatus { return f.mcpStats }
+func (f *fakeSession) MCPTools(server string) []MCPToolInfo {
+	if server == "" {
+		return f.mcpToolInfos
+	}
+	out := make([]MCPToolInfo, 0)
+	for _, t := range f.mcpToolInfos {
+		if t.Server == server {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+func (f *fakeSession) MCPSetEnabled(server string, enabled bool) error {
+	f.commands = append(f.commands, fmt.Sprintf("MCPSetEnabled:%s=%v", server, enabled))
+	f.lastMCPEnable = server
+	f.lastMCPEnabled = enabled
+	return f.mcpSetErr
 }
 
 func (f *fakeSession) SetProviderDisabled(name string, disabled bool) error {
