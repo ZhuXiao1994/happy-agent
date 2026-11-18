@@ -16,6 +16,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -77,6 +78,16 @@ func TestMCPCrashDoesNotHang(t *testing.T) {
 }
 
 // TestDeniedWriteDoesNotCrash 验证权限拒绝后进程正常结束（不崩溃、不死循环）。
+//
+// 修复（T10，2026-11-18）：原测试断言"工作区内写 a.txt 被拒、文件保持原样"——
+// 这是**错误前提**。按权限规格（docs/05 §3.5 + internal/perm/pipeline.go CheckWrite）：
+// workspace 边界下"当前目录内的增删改查全部允许"，default 模式对**工作区内**写入
+// 直接返回 Allow，根本走到审批器；实测该写会成功（a.txt 变 "x"）。
+// DenyApprover 只对"需要 Ask 的越界操作"生效，与工作区内普通写无关。
+//
+// 真正会被拒绝的写入是**工作区外**的写：workspace 边界下 Guard.Write 对越界路径返回
+// Deny，CheckWrite 直接报错、文件不会被创建。这里改为写一个工作区外的绝对路径，
+// 断言：① 越界文件未创建；② 进程正常退出（不挂起/不崩溃）；③ 不无限重试。
 func TestDeniedWriteDoesNotCrash(t *testing.T) {
 	root := repoRoot(t)
 	bin := filepath.Join(root, "happy.exe")
@@ -84,12 +95,20 @@ func TestDeniedWriteDoesNotCrash(t *testing.T) {
 		t.Skipf("先 build: %v", err)
 	}
 
+	ws := t.TempDir()
+	// 目标落在工作区**之外**的独立临时目录：workspace 边界下必被 Deny。
+	outsideDir := t.TempDir()
+	outsideFile := filepath.Join(outsideDir, "o.txt")
+
 	var calls int32
 	mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		n := atomic.AddInt32(&calls, 1)
 		w.Header().Set("Content-Type", "text/event-stream")
 		if n == 1 {
-			fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"Write\",\"arguments\":\"{\\\"path\\\":\\\"a.txt\\\",\\\"content\\\":\\\"x\\\"}\"}}]}}]}\n\n")
+			// 第一轮：让模型尝试 Write 一个工作区外路径（绝对路径）。
+			args := fmt.Sprintf(`{"path":%q,"content":"x"}`, outsideFile)
+			fmt.Fprintf(w, "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"Write\",\"arguments\":%s}}]}}]}\n\n",
+				strconv.Quote(args))
 			fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n")
 		} else {
 			fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"被拒绝了，我没改成\"}}]}\n\n")
@@ -99,13 +118,10 @@ func TestDeniedWriteDoesNotCrash(t *testing.T) {
 	}))
 	defer mock.Close()
 
-	ws := t.TempDir()
-	os.WriteFile(filepath.Join(ws, "a.txt"), []byte("原始"), 0o644)
-
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
-	// single task + 管道 stdio → DenyApprover
-	cmd := exec.CommandContext(ctx, bin, "--workspace", ws, "--mode", "default", "写文件")
+	// single task + 管道 stdio + workspace 边界 → 越界写被 Deny。
+	cmd := exec.CommandContext(ctx, bin, "--workspace", ws, "--mode", "default", "--boundary", "workspace", "写文件")
 	cmd.Env = append(os.Environ(),
 		"HAPPY_TEST_HOME="+t.TempDir(), "HAPPY_BASE_URL="+mock.URL, "HAPPY_MODEL=mock", "NO_COLOR=1")
 	out, _ := cmd.CombinedOutput()
@@ -113,10 +129,10 @@ func TestDeniedWriteDoesNotCrash(t *testing.T) {
 	if ctx.Err() != nil {
 		t.Fatalf("权限拒绝后挂起:\n%s", out)
 	}
-	// 文件必须未被修改
-	data, _ := os.ReadFile(filepath.Join(ws, "a.txt"))
-	if string(data) != "原始" {
-		t.Fatalf("被拒绝的写入却生效了: %q", data)
+	// 越界文件必须未被创建（写入被拒）。
+	if _, err := os.Stat(outsideFile); err == nil {
+		data, _ := os.ReadFile(outsideFile)
+		t.Fatalf("被拒绝的越界写入却生效了: %q", data)
 	}
 	if n := atomic.LoadInt32(&calls); n > 5 {
 		t.Fatalf("拒绝后不应无限重试，实际调用了 %d 次", n)

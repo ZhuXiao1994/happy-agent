@@ -24,7 +24,7 @@
 | T7 | 图片上传（多模态输入） | 功能缺口（架构级） | 🟢 代码确认 | ✅ 已实现 |
 | T8 | 外部文件上传（B：传外部文件当输入） | 功能缺口 | 🟢 代码确认 | 🟡 文本类已实现（图片/文档待后续） |
 | T9 | 数据根固定 `~/.happy`、移除 HAPPY_HOME | 架构调整 | 🟢 已实现 | ✅ 已实现 |
-| T10 | e2e `TestDeniedWriteDoesNotCrash` 既有失败 | 既有缺陷（非本次引入） | 🟢 已用 stash 验证 | 待定 |
+| T10 | e2e `TestDeniedWriteDoesNotCrash` 既有失败 | 既有缺陷（非本次引入） | 🟢 测试前提错误 | ✅ 已修复 |
 
 ---
 
@@ -404,20 +404,37 @@
 
 ---
 
-## T10 · e2e `TestDeniedWriteDoesNotCrash` 既有失败（待定）
+## T10 · e2e `TestDeniedWriteDoesNotCrash` 既有失败（**✅ 已修复 2026-11-18**）
 
-### 现象
-`go test -tags e2e ./cmd/happy` 中 `TestDeniedWriteDoesNotCrash` 失败：
-`被拒绝的写入却生效了: "x"`（期望：管道 stdio + default 模式下 Write 应被拒、a.txt 保持"原始"）。
+### 结论：不是产品缺陷，是**测试前提写错了**
+原测试断言"工作区内写 `a.txt` 被拒、文件保持原样"。按权限规格这不可能成立：
 
-### 证据：不是本次改动引入
-用 `git stash -u` 清空本次全部改动、用**原版代码**重建二进制后跑该测试，**照样失败**——
-证明这是既有问题（很可能与当前环境/权限确认在管道下的行为有关，非 T7/T8/T9 引入）。
+- `internal/perm/pipeline.go` `CheckWrite`：workspace 边界下，`Guard.Write` 对**工作区内**路径返回 `Allow`；
+  default 模式对 In-root 写入**直接放行**（docs/05 §3.5："当前目录内的增删改查全部允许"），
+  根本不进入审批器。所以 `DenyApprover` 对工作区内普通写毫无作用——写会成功（`a.txt` 变 `"x"`）。
+- `DenyApprover` 只对"需要 Ask 的越界/高风险操作"生效（`CheckCommand` 的越界写 Ask、env 变量路径 Ask、
+  confirmPatterns、MCP 外部工具 Ask）。普通工作区内 Write 永远走 Allow 分支。
 
-### 待查
-- 该测试假设"管道 stdio → DenyApprover → Write 被拒"。需确认管道下权限确认实际走了哪条分支、
-  为何写入生效。可能与 `--mode default` 对工作区内写的默认策略有关（工作区内写本就可能 Allow）。
-- 不影响 T7/T8/T9 交付，单独排期处理。
+**实测证据**：`go test -tags e2e ./cmd/happy -run TestDeniedWriteDoesNotCrash -v`
+报 `被拒绝的写入却生效了: "x"`——即写入真的成功了，符合产品规格。原"用 stash 验证是既有失败"的结论
+也印证：这是长期以来的**测试错误**，不是某次改动引入。
+
+### 修复
+把测试改成**真正会被拒的写入**——试图写**工作区外**的绝对路径（workspace 边界下 `Guard.Write` 返回 `Deny`，
+`CheckWrite` 直接报错、文件不创建）。断言：
+1. 越界文件**未被创建**（写入被拒）；
+2. 进程正常退出（`ctx` 不超时 = 不挂起/崩溃）；
+3. 调用次数 ≤ 5（拒绝后不无限重试）。
+
+`cmd/happy/edge_paths_test.go` 已改；`go test -tags e2e ./cmd/happy` **整包通过**（含本测试）。
+
+> 附：这正好印证了项目反复强调的"测了一条路径、漏了另一条"——原测试假设"管道→DenyApprover→Write 被拒"，
+> 但真正执行时走的是"工作区内写→Allow"分支，与测试作者的想象不同。修复后测的是真实的拒绝路径。
+
+### 原记录（留档）
+- 现象：`被拒绝的写入却生效了: "x"`。
+- 曾经的判断：与管道下权限确认行为有关、非 T7/T8/T9 引入（已用 stash 证实为既有）。
+- 现结论：测试前提错误，非产品缺陷。
 
 ---
 
