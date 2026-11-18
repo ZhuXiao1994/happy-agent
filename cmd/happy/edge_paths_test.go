@@ -62,7 +62,7 @@ func TestMCPCrashDoesNotHang(t *testing.T) {
 	// 这个测试要断言的是"不会永久挂起"，不是"很快"。
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, bin, "--root", t.TempDir(), "--yolo", "调用 crash__boom")
+	cmd := exec.CommandContext(ctx, bin, "--workspace", t.TempDir(), "--yolo", "调用 crash__boom")
 	cmd.Env = append(os.Environ(),
 		"HAPPY_TEST_HOME="+home, "HAPPY_BASE_URL="+mock.URL, "HAPPY_MODEL=mock", "NO_COLOR=1")
 	out, _ := cmd.CombinedOutput()
@@ -105,7 +105,7 @@ func TestDeniedWriteDoesNotCrash(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 	// single task + 管道 stdio → DenyApprover
-	cmd := exec.CommandContext(ctx, bin, "--root", ws, "--mode", "default", "写文件")
+	cmd := exec.CommandContext(ctx, bin, "--workspace", ws, "--mode", "default", "写文件")
 	cmd.Env = append(os.Environ(),
 		"HAPPY_TEST_HOME="+t.TempDir(), "HAPPY_BASE_URL="+mock.URL, "HAPPY_MODEL=mock", "NO_COLOR=1")
 	out, _ := cmd.CombinedOutput()

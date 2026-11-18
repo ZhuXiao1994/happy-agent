@@ -43,7 +43,7 @@ func TestModeSwitchKeepsHistory(t *testing.T) {
 
 	defer cancel()
 
-	cmd := exec.CommandContext(cmdCtx, bin, "--root", t.TempDir(), "--yolo")
+	cmd := exec.CommandContext(cmdCtx, bin, "--workspace", t.TempDir(), "--yolo")
 	cmd.Env = append(os.Environ(),
 		"HAPPY_TEST_HOME="+t.TempDir(),
 		"HAPPY_BASE_URL="+srv.URL,

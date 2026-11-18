@@ -60,7 +60,7 @@ foreach ($cfg in @("off", "on")) {
             param($exe, $root, $f, $p, $hh, $ofile)
             $env:HAPPY_HOME = $hh
             $env:NO_COLOR = "1"
-            cmd /c "`"$exe`" --root `"$root`" --yolo $f `"$p`" > `"$ofile`" 2>&1"
+            cmd /c "`"$exe`" --workspace `"$root`" --yolo $f `"$p`" > `"$ofile`" 2>&1"
         } -ArgumentList $happy, $ws, $flag, $task.Prompt, $homeDir, $outFile
         $finished = $job | Wait-Job -Timeout $timeout
         if (-not $finished) {

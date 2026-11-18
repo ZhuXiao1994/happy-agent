@@ -71,7 +71,7 @@ func runForcedToolCall(t *testing.T, tool, args string, extraFlags ...string) st
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 
-	argv := append([]string{"--root", ws}, extraFlags...)
+	argv := append([]string{"--workspace", ws}, extraFlags...)
 	argv = append(argv, "执行")
 	cmd := exec.CommandContext(ctx, bin, argv...)
 	cmd.Env = append(os.Environ(),

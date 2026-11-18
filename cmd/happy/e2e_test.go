@@ -4,7 +4,7 @@ package main
 
 // 端到端验证：起一个本地 OpenAI 兼容 mock server，回放
 // "先调用 Grep 找定义，再返回答案" 的两轮响应；
-// 然后以 --root 指向本仓库运行 happy，断言输出包含工具执行与最终答案。
+// 然后以 --workspace 指向本仓库运行 happy，断言输出包含工具执行与最终答案。
 // 运行：go test -tags e2e ./cmd/happy -run TestE2E -v
 
 import (
@@ -58,7 +58,7 @@ func TestE2E(t *testing.T) {
 
 	defer cancel()
 
-	cmd := exec.CommandContext(cmdCtx, bin, "--root", root, "这个项目的入口在哪")
+	cmd := exec.CommandContext(cmdCtx, bin, "--workspace", root, "这个项目的入口在哪")
 	// HAPPY_HOME 必须隔离：否则会写用户真实的 ~/.happy，
 	// 而某些环境（沙箱、只读家目录）下那个位置不可写，
 	// 里程碑 68 加的启动校验会直接拦下。

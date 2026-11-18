@@ -114,7 +114,7 @@ func runHappy(t *testing.T, workspace, task, baseURL string) string {
 	}
 	cmdCtx, cancel := context.WithTimeout(context.Background(), e2eTimeout)
 	defer cancel()
-	cmd := exec.CommandContext(cmdCtx, bin, "--root", workspace, "--yolo", task)
+	cmd := exec.CommandContext(cmdCtx, bin, "--workspace", workspace, "--yolo", task)
 	cmd.Env = append(os.Environ(),
 		"HAPPY_TEST_HOME="+t.TempDir(),
 		"HAPPY_BASE_URL="+baseURL,

@@ -154,7 +154,7 @@ func mustGetwd() string {
 //
 //	【阶段 0】参数解析            : 146-202   把 args 拆成 single/mode/root/boundary/...
 //	【阶段 1】提前退出命令        : 204-237   --version / --help / --pojia-detect（读 stdin 输出拒答判定）
-//	【阶段 2】工作区校验          : 239-270   --root 不存在/非目录时**启动即报错**（不等跑一轮）
+//	【阶段 2】工作区校验          : 239-270   --workspace 不存在/非目录时**启动即报错**（不等跑一轮）
 //	【阶段 3】配置加载与命令行覆盖 : 272-307   config.Load；--mode/--provider/--boundary 覆盖并校验
 //	【阶段 4】旁路命令            : 294-346   --doctor / --dump-config / 缺 key 时的配置引导（然后 return）
 //	【阶段 5】核心组装            : 348-620   provider→model→tools→subagent→mcp→guard→snapshot→
@@ -169,7 +169,7 @@ func run(args []string) int {
 	var (
 		single      string
 		modeArg     string
-		rootArg     string
+		rootArg     string // --workspace 指定的初始工作区（T5：--root 已删除）
 		provArg     string
 		boundaryArg string = "workspace"
 		yoloArg     bool
@@ -225,11 +225,11 @@ func run(args []string) int {
 			modeArg = args[i]
 		case strings.HasPrefix(a, "--mode="):
 			modeArg = strings.TrimPrefix(a, "--mode=")
-		case a == "--root" && i+1 < len(args):
+		case a == "--workspace" && i+1 < len(args):
 			i++
 			rootArg = args[i]
-		case strings.HasPrefix(a, "--root="):
-			rootArg = strings.TrimPrefix(a, "--root=")
+		case strings.HasPrefix(a, "--workspace="):
+			rootArg = strings.TrimPrefix(a, "--workspace=")
 		case strings.HasPrefix(a, "-"):
 			fmt.Fprintf(os.Stderr, "未知参数: %s\n", a)
 			return 2
@@ -283,9 +283,11 @@ func run(args []string) int {
 
 	// 【阶段 2】启动时就校验工作区，别让用户等一轮才出错。
 	//
-	// 真实缺陷（里程碑 67）：--root 指向不存在的目录时不报错，
+	// 真实缺陷（里程碑 67）：工作区指向不存在的目录时不报错，
 	// agent 照常开始工作、调 Bash、每条命令都 chdir 失败，
 	// 用户看到一堆"✗ 错误"之后才被告知"工作目录不存在"。
+	//
+	// T5：--root 已删除，改为 --workspace（可选，不指定则默认当前目录）。
 	if rootArg != "" {
 		info, statErr := os.Stat(root)
 		if statErr != nil {
@@ -295,12 +297,12 @@ func run(args []string) int {
 				fmt.Fprintf(os.Stderr, "无法访问工作区 %s: %v\n", root, statErr)
 			}
 			fmt.Fprintf(os.Stderr, "  创建它：mkdir \"%s\"\n", root)
-			fmt.Fprintf(os.Stderr, "  或改用当前目录：去掉 --root 参数\n")
+			fmt.Fprintf(os.Stderr, "  或改用当前目录：去掉 --workspace 参数\n")
 			return 1
 		}
 		if !info.IsDir() {
 			fmt.Fprintf(os.Stderr, "工作区不是目录: %s\n", root)
-			fmt.Fprintf(os.Stderr, "  --root 需要指向一个目录，不是文件\n")
+			fmt.Fprintf(os.Stderr, "  --workspace 需要指向一个目录，不是文件\n")
 			return 1
 		}
 		if abs, absErr := filepath.Abs(root); absErr == nil {
@@ -398,30 +400,23 @@ func run(args []string) int {
 	curModel := model
 	curProvName := firstNonEmpty(cfg.Provider.Name, cfg.DefaultProvider, "(顶层)")
 
-	registry := tools.NewRegistry()
-	registry.Add(&tools.Read{Root: root})
-	registry.Add(&tools.Glob{Root: root})
-	registry.Add(&tools.Grep{Root: root})
-	registry.Add(&tools.Edit{Root: root})
-	registry.Add(&tools.Write{Root: root})
-	registry.Add(&tools.Bash{Root: root})
-
-	// subagent（docs/04 §4）：独立只读工具集，上下文隔离
-	if cfg.Subagent {
-		subTools := tools.NewRegistry()
-		subTools.Add(&tools.Read{Root: root})
-		subTools.Add(&tools.Glob{Root: root})
-		subTools.Add(&tools.Grep{Root: root})
-		registry.Add(&subagentTool{
-			cfg: core.SubagentConfig{
-				Model:         model,
-				Tools:         tools.AsRunner(subTools),
-				MaxTurns:      30,
-				MaxTokens:     cfg.MaxOutput,
-				ContextBudget: cfg.Provider.ContextSize * 60 / 100,
-			},
-		})
-	}
+	// T5：工作区相关组件（工具注册表/权限守卫/钩子/undo/prompt/system/store）
+	// 全部由 buildWorkspace 按"当前工作区"构建。启动时先建一次；运行时 /cd、/workspace
+	// 切换则重建并把结果回写到下列可变变量，供 makeSess 等闭包读取最新值。
+	//
+	// 设计要点：这些变量在 REPL 闭包里被**动态读取**（每次 makeSess 都读当前值），
+	// 所以切换工作区后重建一次即可全部生效，不用改闭包本身。
+	var (
+		runner core.ToolRunner
+		undo   *undoStack
+		middle string // prompt 中间块（含 repo map）
+		system string // 完整 system prompt（破甲组装后）
+		store  *session.Store
+		wsPath string // 当前工作区绝对路径（对外叫 workspace）
+	)
+	// bashChanges 在 builder 之前声明：hook 的 bash 变更观察者要往它追加，
+	// 而 builder 会重新挂钩子（切换工作区时），所以要用指针共享同一个切片。
+	var bashChanges []string
 
 	// MCP servers（docs/09）
 	ctx := context.Background()
@@ -431,6 +426,10 @@ func run(args []string) int {
 			c.Close()
 		}
 	}()
+	// mcpTools 收集所有从 MCP 注册进来的工具。它们**不依赖 workspace**，
+	// 因此工作区切换（T5）重建工具注册表时，把这批工具重新加回新表即可，
+	// 不必重连子进程。
+	var mcpTools []tools.Tool
 	for _, sc := range cfg.MCPServers {
 		if !sc.Enabled {
 			continue
@@ -446,7 +445,7 @@ func run(args []string) int {
 		bridge := mcp.NewBridge(client, sc.Prefix, 400)
 		added := 0
 		for _, t := range bridge.Tools() {
-			registry.Add(t)
+			mcpTools = append(mcpTools, t)
 			added++
 		}
 		mcpClients = append(mcpClients, client)
@@ -455,16 +454,6 @@ func run(args []string) int {
 		}
 	}
 
-	// 权限守卫 + 快照 + 钩子
-	guard, err := perm.NewGuard(perm.Policy{
-		Root:     root,
-		Boundary: perm.Boundary(boundaryArg),
-		ReadOnly: cfg.Mode == "plan",
-	})
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "初始化权限守卫失败: %v\n", err)
-		return 1
-	}
 	// 数据目录必须可用，否则 agent 会"正常工作"但什么都没存下来。
 	//
 	// 真实缺陷（里程碑 68）：HAPPY_HOME 指向一个文件（或没有写权限）时，
@@ -520,45 +509,11 @@ func run(args []string) int {
 	default:
 		approver = tui.NewConsoleApprover()
 	}
-	gate := perm.NewGate(guard, approver, perm.Mode(cfg.Mode))
-	hook := policy.NewHook(gate, snap, root)
-	// undo 索引必须按工作区隔离。
-	//
-	// 真实缺陷（里程碑 59）：索引原本固定在 <HAPPY_HOME>/snapshots/undo-index.json，
-	// 所有项目共用一个回滚栈。实测在项目 B 里执行 /undo，
-	// **回滚了项目 A 的文件**——用户以为在操作 B，实际改了 A。
-	undoIdxName := "undo-index-" + workspaceKey(root) + ".json"
 
 	// 快照自动清理（docs/08 §1.4）。
 	// 背景：备份只增不减，实测改一个 5KB 文件 30 轮就积累 287KB。
 	// 只删"超过保留期且没有被任何 undo 索引引用"的备份——可回滚的必须留着。
 	autoCleanSnapshots(snapDir)
-	undo := NewUndoStack(snap, filepath.Join(snapDir, undoIdxName))
-	hook.SetObserver(func(path string) { undo.Note(path) })
-
-	// Bash 改动的告知（里程碑 165）。
-	//
-	// Bash 没有快照能力，它删掉/改掉的文件 /undo 救不回来。
-	// 四轮安全加固都是靠"事前枚举危险命令"，但枚举必然有遗漏；
-	// 这里是**事后兜底**：不管命令怎么写，只要文件变了就告诉用户。
-	//
-	// 只在交互模式提示（单次任务没有后续交互，提示了也没用）。
-	var bashChanges []string
-	hook.SetBashChangeObserver(func(added, removed, modified []string, omitted int) {
-		for _, p := range removed {
-			bashChanges = append(bashChanges, "删除 "+relTo(root, p))
-		}
-		for _, p := range modified {
-			bashChanges = append(bashChanges, "修改 "+relTo(root, p))
-		}
-		for _, p := range added {
-			bashChanges = append(bashChanges, "新建 "+relTo(root, p))
-		}
-		// 截断时必须说明还有多少，否则用户以为就这些（里程碑 166）。
-		if omitted > 0 {
-			bashChanges = append(bashChanges, fmt.Sprintf("…另有 %d 个文件未列出", omitted))
-		}
-	})
 
 	planMode := cfg.Mode == "plan"
 
@@ -571,39 +526,123 @@ func run(args []string) int {
 		pojiaState = pojiaStore.Set(pojiaState)
 	}
 
-	middle := prompt.Build(prompt.Env{
-		CWD:      root,
-		OS:       runtime.GOOS,
-		Arch:     runtime.GOARCH,
-		HasGit:   isGit(root),
-		GitInfo:  gitInfo(root),
-		BuildEnv: prompt.DetectBuildEnv(root),
-	})
+	// buildWorkspace 构建/重建"与当前工作区绑定"的全部组件（T5 的核心）：
+	// 工具注册表（含 subagent、把不依赖工作区的 MCP 工具重新挂上）、权限守卫、
+	// 权限闸门、策略钩子、undo 栈、prompt 中间块（含 repo map）、system prompt、会话存储。
+	// 返回 error 表示该工作区不可用（守卫/存储初始化失败）。
+	//
+	// 它把结果写入外层的可变变量（registry/guard/hook/runner/undo/middle/system/store/wsPath），
+	// 这些变量被 makeSess 等 REPL 闭包动态读取，因此切换后无需重写闭包即生效。
+	buildWorkspace := func(ws string) error {
+		abs := ws
+		if a, e := filepath.Abs(ws); e == nil {
+			abs = a
+		}
+		g, gerr := perm.NewGuard(perm.Policy{
+			Root:     abs,
+			Boundary: perm.Boundary(boundaryArg),
+			ReadOnly: planMode,
+		})
+		if gerr != nil {
+			return fmt.Errorf("初始化权限守卫失败: %w", gerr)
+		}
+		// 工具注册表：工作区相关工具按新 root 重建，再挂 subagent 与 MCP 工具。
+		reg := tools.NewRegistry()
+		reg.Add(&tools.Read{Root: abs})
+		reg.Add(&tools.Glob{Root: abs})
+		reg.Add(&tools.Grep{Root: abs})
+		reg.Add(&tools.Edit{Root: abs})
+		reg.Add(&tools.Write{Root: abs})
+		reg.Add(&tools.Bash{Root: abs})
+		if cfg.Subagent {
+			subTools := tools.NewRegistry()
+			subTools.Add(&tools.Read{Root: abs})
+			subTools.Add(&tools.Glob{Root: abs})
+			subTools.Add(&tools.Grep{Root: abs})
+			reg.Add(&subagentTool{
+				cfg: core.SubagentConfig{
+					Model:         model,
+					Tools:         tools.AsRunner(subTools),
+					MaxTurns:      30,
+					MaxTokens:     cfg.MaxOutput,
+					ContextBudget: cfg.Provider.ContextSize * 60 / 100,
+				},
+			})
+		}
+		// MCP 工具不依赖工作区：重新加回即可，不重连子进程。
+		for _, t := range mcpTools {
+			reg.Add(t)
+		}
 
-	// repo map：附加到中间块（docs/04 §2）
-	if !planMode && cfg.RepoMap {
-		if rm, err := repomap.Build(root); err == nil {
-			if text := rm.Render(cfg.RepoMapBudget); text != "" {
-				middle += "\n\n" + text
-				if verbose {
-					f, s := rm.Stats()
-					fmt.Fprintf(os.Stderr, "[repomap] %d 文件, %d 符号\n", f, s)
+		gate := perm.NewGate(g, approver, perm.Mode(cfg.Mode))
+		h := policy.NewHook(gate, snap, abs)
+		// undo 索引按工作区隔离，避免在 B 里 /undo 回滚了 A 的改动（里程碑 59）。
+		undoIdxName := "undo-index-" + workspaceKey(abs) + ".json"
+		u := NewUndoStack(snap, filepath.Join(snapDir, undoIdxName))
+		h.SetObserver(func(path string) { u.Note(path) })
+		// Bash 变更告知（里程碑 165）：闭包用当前工作区 abs 做相对化。
+		h.SetBashChangeObserver(func(added, removed, modified []string, omitted int) {
+			for _, p := range removed {
+				bashChanges = append(bashChanges, "删除 "+relTo(abs, p))
+			}
+			for _, p := range modified {
+				bashChanges = append(bashChanges, "修改 "+relTo(abs, p))
+			}
+			for _, p := range added {
+				bashChanges = append(bashChanges, "新建 "+relTo(abs, p))
+			}
+			if omitted > 0 {
+				bashChanges = append(bashChanges, fmt.Sprintf("…另有 %d 个文件未列出", omitted))
+			}
+		})
+
+		m := prompt.Build(prompt.Env{
+			CWD:      abs,
+			OS:       runtime.GOOS,
+			Arch:     runtime.GOARCH,
+			HasGit:   isGit(abs),
+			GitInfo:  gitInfo(abs),
+			BuildEnv: prompt.DetectBuildEnv(abs),
+		})
+		// repo map：附加到中间块（docs/04 §2）
+		if !planMode && cfg.RepoMap {
+			if rm, rerr := repomap.Build(abs); rerr == nil {
+				if text := rm.Render(cfg.RepoMapBudget); text != "" {
+					m += "\n\n" + text
+					if verbose {
+						f, s := rm.Stats()
+						fmt.Fprintf(os.Stderr, "[repomap] %d 文件, %d 符号\n", f, s)
+					}
+				} else if verbose {
+					fmt.Fprintf(os.Stderr, "[repomap] 没有找到可索引的符号（目录是空的，或全是未支持的语言）\n")
 				}
 			} else if verbose {
-				fmt.Fprintf(os.Stderr, "[repomap] 没有找到可索引的符号（目录是空的，或全是未支持的语言）\n")
+				fmt.Fprintf(os.Stderr, "[repomap] %v\n", rerr)
 			}
-		} else if verbose {
-			// 里程碑 103：原来这里静默丢弃 error，用户配错 root 时
-			// 只会看到"项目里没有符号"，无法判断是路径问题还是真没符号。
-			fmt.Fprintf(os.Stderr, "[repomap] %v\n", err)
 		}
+		sys := pojia.BuildText(pojiaState, m)
+
+		st := session.NewStore(happyHome(), abs)
+		if eerr := st.Ensure(abs); eerr != nil {
+			return fmt.Errorf("初始化会话存储失败: %w", eerr)
+		}
+
+		// 回写可变变量（供 makeSess 等闭包读取最新值）。
+		// 注：registry/guard/hook 只在构建期本地使用（reg/g/h），不保留为包级变量——
+		// 运行时真正被闭包读取的是 runner（=registry+hook 的适配）、system、store、middle。
+		undo = u
+		middle = m
+		system = sys
+		store = st
+		runner = tools.AsRunnerWithHook(reg, h)
+		wsPath = abs
+		return nil
 	}
 
-	// 破甲组装：persona + middle + anchor（docs/11 §2.3）
-	system := pojia.BuildText(pojiaState, middle)
-	if verbose && pojiaState.Enabled {
-		fmt.Fprintf(os.Stderr, "[pojia] 已启用（persona=%v anchor=%v guard=%v profile=%s）\n",
-			pojiaState.Persona, pojiaState.Anchor, pojiaState.Guard, pojiaState.Profile)
+	// 启动时按初始工作区构建一次。
+	if err := buildWorkspace(root); err != nil {
+		fmt.Fprintf(os.Stderr, "%v\n", err)
+		return 1
 	}
 
 	var pojiaGuard core.Guard
@@ -613,8 +652,10 @@ func run(args []string) int {
 		pojiaGuardImpl = pojia.NewGuard(pojia.DefaultConfig())
 		pojiaGuard = pojia.AsGuard(pojiaGuardImpl)
 	}
-
-	runner := tools.AsRunnerWithHook(registry, hook)
+	if verbose && pojiaState.Enabled {
+		fmt.Fprintf(os.Stderr, "[pojia] 已启用（persona=%v anchor=%v guard=%v profile=%s）\n",
+			pojiaState.Persona, pojiaState.Anchor, pojiaState.Guard, pojiaState.Profile)
+	}
 
 	// T5 成本预算（未配置时不启用）
 	var costTracker *core.CostTracker
@@ -636,11 +677,7 @@ func run(args []string) int {
 		budget = cfg.Provider.ContextSize * 70 / 100
 	}
 
-	// 会话持久化
-	store := session.NewStore(happyHome(), root)
-	_ = store.Ensure(root)
-	// 会话保留策略（docs/08 §1.4）：30 天或最近 50 个，两者叠加才算可删。
-	// 静默执行，用户无感。
+	// 会话保留策略（docs/08 §1.4）：30 天或最近 50 个，两者叠加才算可删。静默执行。
 	_, _, _ = store.CleanSessions(session.DefaultSessionRetention())
 	sid := fmt.Sprintf("s%d", time.Now().UnixNano())
 
@@ -685,7 +722,7 @@ func run(args []string) int {
 		// 但 Ctrl+C / 超时强杀时进程到不了收尾逻辑，记录全丢。
 		// 单次任务路径当时漏改，本轮补上。
 		var writer *session.Writer
-		if wr, wErr := store.NewSession(root, cfg.Provider.Model); wErr != nil {
+		if wr, wErr := store.NewSession(wsPath, cfg.Provider.Model); wErr != nil {
 			if verbose {
 				fmt.Fprintf(os.Stderr, "[session] 无法记录会话: %v\n", wErr)
 			}
@@ -807,6 +844,7 @@ func run(args []string) int {
 		pojiaGuardImpl: pojiaGuardImpl, sessionID: sid, snapDir: snapDir,
 		thinking:    loadThinking(), // /think 跨重启记忆
 		bashChanges: &bashChanges,
+		wsRoot:      wsPath,
 	}
 
 	// session 工厂：模式切换时重建，但必须**继承当前对话历史**，
@@ -857,6 +895,87 @@ func run(args []string) int {
 	}
 	sess := makeSess(cfg.Mode, sink, nil)
 	live.sess = sess
+
+	// 工作区切换（T5）：/cd、/workspace 共用。放在 sink/makeSess 定义之后，
+	// 因为闭包会调用它们重建会话。
+	//
+	// switchWorkspace 是本项工程量最大的地方：切换后必须按新工作区重建
+	// guard/config/store/repomap/undo，并清空当前对话、另开新会话文件（决策 3：
+	// 上下文不跟随）。实现上复用 buildWorkspace 重建所有"工作区绑定"组件，
+	// 再更新 liveSession 持有的 store/undo/wsRoot/writer/sess。
+	//
+	// writer 需在闭包前声明：切换时闭包会关闭旧 writer 并换成新的，主流程稍后
+	// 也会用同一个变量创建初始 writer。两者共享这一个变量。
+	var writer *session.Writer
+	live.switchWorkspace = func(path string) error {
+		// 1) 解析目标：相对当前工作区 + 绝对路径。
+		lv := live.WorkspaceInfo()
+		abs, aerr := resolveWorkspaceTarget(lv.Root, path)
+		if aerr != nil {
+			return aerr
+		}
+		if abs == wsPath {
+			return fmt.Errorf("已经在该工作区: %s", abs)
+		}
+		// 2) 校验存在且是目录。
+		info, serr := os.Stat(abs)
+		if serr != nil {
+			if os.IsNotExist(serr) {
+				return fmt.Errorf("路径不存在: %s\n  创建它：mkdir \"%s\"", abs, abs)
+			}
+			return fmt.Errorf("无法访问 %s: %w", abs, serr)
+		}
+		if !info.IsDir() {
+			return fmt.Errorf("不是目录: %s", abs)
+		}
+		// 3) 按新工作区重建组件（失败则保持原工作区不变）。
+		if berr := buildWorkspace(abs); berr != nil {
+			return berr
+		}
+		// 4) 关闭旧会话写入器、开新会话文件（旧会话存档保留，仍可 /sessions 找回）。
+		oldW := writer
+		var nw *session.Writer
+		var model string
+		if fn := live.modelStatus; fn != nil {
+			model = fn().Model
+		}
+		if store != nil {
+			if w, werr := store.NewSession(abs, model); werr == nil {
+				nw = w
+				_ = store.SetLast(w.ID())
+			} else if verbose {
+				fmt.Fprintf(os.Stderr, "[session] 无法记录新会话: %v\n", werr)
+			}
+		}
+		if oldW != nil {
+			_ = oldW.Close()
+		}
+		writer = nw
+		// 5) 重建底层会话（清空历史）。makeSess 的 carry 传 nil = 不带旧上下文。
+		ns := makeSess(live.Mode(), sink, nil)
+		ns.History().Reset() // 明确清空：新工作区从零开始（决策 3）
+		// 6) 更新 liveSession 持有的可变状态。
+		live.mu.Lock()
+		live.sess = ns
+		live.store = store
+		live.undo = undo
+		live.writer = writer
+		live.wsRoot = abs
+		live.recErr = nil
+		live.goalObjective = ""
+		live.mu.Unlock()
+		// 7) 记日志便于确认切换。
+		logger.Info("切换工作区", "新", abs)
+		return nil
+	}
+	// workspaceChildren 列出当前工作区一级子目录（排除隐藏/.git/.happy）。
+	live.workspaceChildren = func() ([]tui.WorkspaceEntry, error) {
+		out, err := listWorkspaceChildren(live.WorkspaceInfo().Root)
+		if err != nil {
+			return nil, err
+		}
+		return out, nil
+	}
 
 	// Ctrl+C：第一次取消当前 turn，第二次退出（docs/02 §4 T2）
 	sigCh := make(chan os.Signal, 2)
@@ -1209,25 +1328,28 @@ func run(args []string) int {
 
 	// 欢迎页
 	repl.Banner = tui.RenderWelcome(tui.WelcomeInfo{
-		Workspace: root,
-		Branch:    gitBranch(root),
-		Changes:   gitChanges(root),
+		Workspace: wsPath,
+		Branch:    gitBranch(wsPath),
+		Changes:   gitChanges(wsPath),
 		Model:     cfg.Provider.Model,
 		LastInfo:  lastInfo(restored),
 		Mode:      cfg.Mode,
 		Pojia:     pojiaState.Enabled,
 	})
 
-	writer, wErr := store.NewSession(root, cfg.Provider.Model)
-	if wErr != nil {
-		if verbose {
-			fmt.Fprintf(os.Stderr, "[session] 无法记录会话: %v\n", wErr)
+	{
+		w, wErr := store.NewSession(wsPath, cfg.Provider.Model)
+		if wErr != nil {
+			if verbose {
+				fmt.Fprintf(os.Stderr, "[session] 无法记录会话: %v\n", wErr)
+			}
+			writer = nil
+		} else {
+			writer = w
+			live.SetWriter(writer)
+			live.SetWorkspace(wsPath)
+			defer writer.Close()
 		}
-		writer = nil
-	} else {
-		live.SetWriter(writer)
-		live.SetWorkspace(root)
-		defer writer.Close()
 	}
 	if err := repl.Loop(ctx); err != nil {
 		fmt.Fprintf(os.Stderr, "REPL 错误: %v\n", err)
@@ -1643,7 +1765,7 @@ func printHelp() {
   happy --mode <m>      指定模式: plan | default | yolo | goal
   happy --plan          等价于 --mode plan（只读）
   happy --yolo          跳过权限确认（越界写与危险命令仍拦截）
-  happy --root <path>   指定工作区根
+  happy --workspace <path>  指定启动工作区（默认当前目录；运行中可用 /cd、/workspace 切换）
   happy --boundary <b>  路径边界: workspace（默认）| global
   happy --provider <n>  指定使用哪个已配置的 provider
   happy --last          继续上一次会话
@@ -1699,6 +1821,48 @@ func reasonText(r *core.TurnResult) string {
 func workspaceKey(root string) string {
 	sum := sha256.Sum256([]byte(strings.ToLower(filepath.Clean(root))))
 	return hex.EncodeToString(sum[:8])
+}
+
+// listWorkspaceChildren 列出 dir 的一级子目录（T5 /workspace 菜单用）。
+//
+// 过滤规则（操作者 2026-11-18 拍板："全部一级子目录都列，仅排除隐藏/.git/.happy"）：
+//   - 只保留目录（跳过普通文件）；
+//   - 排除隐藏目录（名字以 "." 开头，含 .git）；
+//   - 排除 happy 自身的数据目录 .happy（避免把数据目录当项目切进去）。
+//
+// 返回按名字排序，Path 为绝对路径拼接。无子目录返回空切片（不是错误）。
+func listWorkspaceChildren(dir string) ([]tui.WorkspaceEntry, error) {
+	ents, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]tui.WorkspaceEntry, 0, len(ents))
+	for _, e := range ents {
+		if !e.IsDir() {
+			continue
+		}
+		name := e.Name()
+		if strings.HasPrefix(name, ".") || name == ".happy" {
+			continue
+		}
+		out = append(out, tui.WorkspaceEntry{Name: name, Path: filepath.Join(dir, name)})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out, nil
+}
+
+// resolveWorkspaceTarget 把用户给的切换目标（相对当前工作区 or 绝对路径）解析成绝对路径。
+// 只做路径拼接+规范化，不校验存在性（校验由调用方 os.Stat 负责）。
+func resolveWorkspaceTarget(cur, path string) (string, error) {
+	target := path
+	if !filepath.IsAbs(target) {
+		target = filepath.Join(cur, path)
+	}
+	abs, err := filepath.Abs(target)
+	if err != nil {
+		return "", fmt.Errorf("解析路径失败: %w", err)
+	}
+	return abs, nil
 }
 
 // snapshotRetention 是快照备份的保留期。

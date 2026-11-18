@@ -160,7 +160,7 @@ func runCase(bin, root, name, mode string, verbose bool) result {
 	absTmp, _ := filepath.Abs(filepath.Join(tmp, ".gotmp"))
 	os.MkdirAll(absCache, 0o755)
 	os.MkdirAll(absTmp, 0o755)
-	cmd := exec.Command(bin, "--root", tmp, "--mode", mode, task)
+	cmd := exec.Command(bin, "--workspace", tmp, "--mode", mode, task)
 	cmd.Env = append(os.Environ(),
 		"NO_COLOR=1",
 		"GOCACHE="+absCache,

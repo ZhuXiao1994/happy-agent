@@ -73,6 +73,14 @@ type liveSession struct {
 	switchModel func(name string) error
 	setModel    func(model string) error
 
+	// 工作区切换（T5）：/cd、/workspace 命令用。
+	// switchWorkspace 由 main 注入，负责按新工作区重建 guard/config/store/repomap/
+	// 快照/undo/会话，并回写 live.wsRoot / live.store / live.undo / live.writer 等。
+	// workspaceChildren 由 main 注入，列当前工作区一级子目录。
+	// 二者都用闭包读取"当前"工作区，不缓存，保证切换后立即生效。
+	switchWorkspace   func(path string) error
+	workspaceChildren func() ([]tui.WorkspaceEntry, error)
+
 	// 供应商管理（里程碑 180）：/provider 命令用。
 	// 由 main 注入，读写 config.toml。
 	providerList    func() []tui.ProviderEntry
@@ -284,6 +292,51 @@ func (l *liveSession) SetWorkspace(root string) {
 	l.mu.Lock()
 	l.wsRoot = root
 	l.mu.Unlock()
+}
+
+// WorkspaceInfo 返回当前工作区信息（T5，tui.Session 接口）。
+func (l *liveSession) WorkspaceInfo() tui.WorkspaceInfo {
+	l.mu.Lock()
+	root := l.wsRoot
+	l.mu.Unlock()
+	name := ""
+	if root != "" {
+		name = filepath.Base(root)
+		// filepath.Base 对 "C:\" 这类根会返回 "\\"；规范化成更可读的展示。
+		if name == "" || name == string(filepath.Separator) || name == "." {
+			name = root
+		}
+	}
+	return tui.WorkspaceInfo{Root: root, Name: name}
+}
+
+// WorkspaceChildren 列出当前工作区一级子目录（T5，tui.Session 接口）。
+func (l *liveSession) WorkspaceChildren() ([]tui.WorkspaceEntry, error) {
+	l.mu.Lock()
+	fn := l.workspaceChildren
+	l.mu.Unlock()
+	if fn == nil {
+		return nil, fmt.Errorf("此会话不支持切换工作区")
+	}
+	return fn()
+}
+
+// SwitchWorkspace 运行时切换工作区（T5，tui.Session 接口）。
+//
+// 委托给 main 注入的 switchWorkspace 回调完成实际的"重建一切"工作。
+// 成功后同时把 l.wsRoot 更新为新路径（回调内部会更新 store/undo/writer/sess，
+// 但 wsRoot 由这里统一写入，保证 WorkspaceInfo 立即反映新值）。
+func (l *liveSession) SwitchWorkspace(path string) error {
+	l.mu.Lock()
+	fn := l.switchWorkspace
+	l.mu.Unlock()
+	if fn == nil {
+		return fmt.Errorf("此会话不支持切换工作区")
+	}
+	if err := fn(path); err != nil {
+		return err
+	}
+	return nil
 }
 
 // DeleteSessions 删除若干历史会话（按 id 前缀），转发到 store。

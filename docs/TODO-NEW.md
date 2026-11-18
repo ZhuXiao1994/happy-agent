@@ -19,7 +19,7 @@
 | T2 | MCP 缺 Streamable HTTP 远程传输 | 功能缺口（规划内） | 🟢 代码确认 | 待定 |
 | T3 | MCP 缺工具描述总量预算控制 | 功能缺口（规划内） | 🟢 代码确认 | 待定 |
 | T4 | MCP 缺 `/mcp` 运行时命令族 | 功能缺口（规划内） | 🟢 代码确认 | 待定 |
-| T5 | 缺 `/cd` 与 `/workspace` 运行时切换工作区 | 体验改进（新功能） | 🟢 需求明确 | 待定 |
+| T5 | 缺 `/cd` 与 `/workspace` 运行时切换工作区 | 体验改进（新功能） | 🟢 需求明确 | ✅ 已实现 |
 | T6 | 破甲提示词分类 / 精简提速 | 已否决 | — | ✅ 保留现状 |
 | T7 | 图片上传（多模态输入） | 功能缺口（架构级） | 🟢 代码确认 | ✅ 已实现 |
 | T8 | 外部文件上传（B：传外部文件当输入） | 功能缺口 | 🟢 代码确认 | 🟡 文本类已实现（图片/文档待后续） |
@@ -112,8 +112,10 @@
 
 ## T5 · 以 workspace 为核心：去掉 `--root`，新增 `/cd` 与 `/workspace` 运行时切换
 
-> **状态：讨论定稿中（规格已定，未实现）**。以下"决策"三条已由操作者 2026-11-18 拍板；
-> "实现规格"是基于决策给出的设计稿，仍属讨论，未动代码。
+> **状态：✅ 已实现（2026-11-18）。** 操作者拍板三项待定项后落地：
+> ① 子目录过滤=列出全部一级子目录（仅排除隐藏/.git/.happy）；
+> ② 保留启动期 `--workspace <path>`（不指定则用 `os.Getwd()`）；
+> ③ 无参 `/cd` = 打印当前工作区。实现细节见下方"实现记录"。以下决策/规格为设计依据，保留存档。
 
 ### 一、背景（痛点，操作者陈述）
 - 打包的项目都平铺在一个目录下，每次都要 cd 进子目录再执行 happy，不方便。
@@ -198,31 +200,56 @@
 - 不改 exe 的启动方式（双击/快捷方式那块保持现状）。
 - 不做"启动时自动探测/选择项目"的向导（先用 `/workspace` 手动切）。
 
-### 六、待定项（动工前需操作者确认）
-- [ ] **子目录过滤**：`/workspace` 列表要不要只留"像项目"的（含 `.git`/`go.mod`/`package.json`）？
-      还是把所有一级子目录都列出让用户自己认？
-- [ ] **是否保留一个启动期参数**：`--root` 删除后，要不要留 `--workspace <path>` 指定初始目录？
-      （不指定就仍用 `os.Getwd()`。）还是启动期完全不接受目录参数、一律进 REPL 后 `/cd`？
-- [ ] **无参 `/cd` 语义**：报用法 / 打印当前 workspace / 无操作？
+### 六、待定项（已全部拍板，2026-11-18）
+- [x] **子目录过滤**：列出**全部一级子目录**（仅排除隐藏目录、`.git`、`.happy`）。
+- [x] **是否保留启动期参数**：保留 `--workspace <path>`（不指定则用 `os.Getwd()`）；`--root` / `--root=` 已删除。
+- [x] **无参 `/cd` 语义**：打印当前工作区（等价 pwd）。
 - [x] **切换时的持久化**：旧 workspace 的会话文件**继续保留、可 `/resume`**（操作者 2026-11-18 拍板：保留）。
       语义澄清——决策 3 的"切换不跟随"管的是**当前活着的上下文不带过去**（防 A 串到 B）；
       本项管的**是切换后旧 workspace 的存档留不留**。两者不冲突：切换=当前上下文重置，
       但每个 workspace 的会话 JSONL 各自独立保存，回到该 workspace 可 `/resume` 找回原对话。
 
 ### 七、状态
-**待定（规格已定，仍需 3 个待定项拍板后即可动工）**。需求明确、框架可复用，
-工程量集中在"root → 可变 workspace 持有者"的生命周期改造。
+**✅ 已实现（2026-11-18）**。
 
-已拍板项汇总：
-- ✅ 去掉 `--root`，以 workspace 为核心（决策 1）
-- ✅ `/cd` 相对 + 绝对、校验目录（决策 2）
-- ✅ 切换时当前上下文不跟随、清空历史（决策 3）
-- ✅ 旧 workspace 会话存档保留可 `/resume`（待定项 4）
+### 八、实现记录（2026-11-18）
 
-仍待拍板：
-- [ ] 子目录过滤规则
-- [ ] 是否保留启动期 `--workspace <path>` 参数
-- [ ] 无参 `/cd` 语义
+**命令层（`internal/tui`）**
+- `Session` 接口新增 `WorkspaceInfo()`、`WorkspaceChildren()`、`SwitchWorkspace(path)`；
+  新增 `WorkspaceInfo{Root,Name}`、`WorkspaceEntry{Name,Path}` 类型。
+- `handleCommand` 新增 `/cd`、`/workspace` 分发：
+  - `/cd <path>`：带引号解析（复用 `parseQuotedArgs`，支持含空格路径）→ `applySwitchWorkspace`；
+  - `/cd` 无参：打印当前工作区；
+  - `/workspace` 无参：`workspaceSelectFlow` 菜单（↑↓ 选择，整行模式退化数字选择，与 /provider 同一套）；
+  - `/workspace <path>`：等价 `/cd <path>`。
+- `cmdcomplete` 注册 `/cd`、`/workspace`；i18n 增 `cmd.cd`、`cmd.workspace`、`ws.*` 文案。
+- 底栏新增 `📁 <目录名>` 工作区段（`statusData.Workspace`），随时显示当前在哪。
+
+**装配层（`cmd/happy`）**
+- 删除 `--root`/`--root=`，改为 `--workspace`（不指定用 `os.Getwd()`）。
+- 抽出 `buildWorkspace(ws)` 闭包：**按给定工作区重建全部"工作区绑定"组件**——
+  工具注册表（Read/Glob/Grep/Edit/Write/Bash 按新 root，含 subagent、把不依赖工作区的 MCP 工具重新挂上）、
+  权限守卫 `perm.NewGuard`、权限闸门、策略钩子 `policy.NewHook`、undo 栈（按新 workspaceKey 的索引）、
+  prompt 中间块（含 repo map）、system prompt、会话存储 `session.NewStore`。
+  结果回写外层可变变量（`runner/system/middle/store/undo/wsPath`），被 `makeSess` 等闭包**动态读取**，
+  因此切换后无需改写闭包即生效。
+- `live.switchWorkspace`：解析相对/绝对路径 → 校验存在且是目录 → `buildWorkspace` 重建 →
+  关旧 Writer、按新工作区开新会话文件（旧存档保留）→ 用 `makeSess(carry=nil)` 建**清空历史**的新会话 →
+  更新 `live.{sess,store,undo,writer,wsRoot,recErr,goalObjective}`。
+- `live.workspaceChildren`：`listWorkspaceChildren(dir)`（过滤隐藏/.git/.happy，按名字排序）。
+- 抽出纯函数 `listWorkspaceChildren`、`resolveWorkspaceTarget` 便于单测。
+
+**数据落盘**：仍固定 `<HAPPY_HOME>/projects/<hash(workspace)>/`，天然按工作区隔离；
+切换只换 `projects/<hash>` 与 undo 索引，`HAPPY_HOME` 本身不变。
+
+**测试**
+- `internal/tui/workspace_cmd_test.go`：/cd 无参打印、/cd 带参切换、失败不谎报、引号路径、
+  /workspace 数字选择、无子目录提示、/workspace <path> 等价 /cd。
+- `internal/tui/statusbar_test.go`：底栏工作区段显示/隐藏。
+- `cmd/happy/workspace_switch_test.go`：`listWorkspaceChildren`（过滤/排序/空目录）、`resolveWorkspaceTarget`（相对/绝对）。
+- 全量 `go test ./...` 18 包全绿；`go vet` 干净。
+
+**未做（明确边界）**：不改 exe 启动方式；不做启动向导；切换不清空旧 workspace 存档（可 /resume 找回）。
 
 ---
 

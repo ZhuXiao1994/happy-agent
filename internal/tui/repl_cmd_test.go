@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -58,6 +59,12 @@ type fakeSession struct {
 	compactSummarized           bool
 	// /upload 测试用：记录最近一次收到的原始路径（验证大小写保留）。
 	lastUploadPaths []string
+	// /cd、/workspace 测试用（T5）。
+	wsRoot      string
+	wsChildren  []WorkspaceEntry
+	wsListErr   error
+	wsSwitchErr error
+	lastSwitch  string
 }
 
 func (f *fakeSession) Run(ctx context.Context, text string) core.TurnResult {
@@ -180,6 +187,31 @@ func (f *fakeSession) UploadAttachments(paths []string) []UploadResult {
 	}
 	return out
 }
+
+// WorkspaceInfo / WorkspaceChildren / SwitchWorkspace（T5）。
+func (f *fakeSession) WorkspaceInfo() WorkspaceInfo {
+	name := ""
+	if f.wsRoot != "" {
+		name = filepath.Base(f.wsRoot)
+	}
+	return WorkspaceInfo{Root: f.wsRoot, Name: name}
+}
+func (f *fakeSession) WorkspaceChildren() ([]WorkspaceEntry, error) {
+	if f.wsListErr != nil {
+		return nil, f.wsListErr
+	}
+	return f.wsChildren, nil
+}
+func (f *fakeSession) SwitchWorkspace(path string) error {
+	f.commands = append(f.commands, "SwitchWorkspace:"+path)
+	f.lastSwitch = path
+	if f.wsSwitchErr != nil {
+		return f.wsSwitchErr
+	}
+	f.wsRoot = path
+	return nil
+}
+
 func (f *fakeSession) SetProviderDisabled(name string, disabled bool) error {
 	f.commands = append(f.commands, fmt.Sprintf("SetDisabled:%s=%v", name, disabled))
 	if f.disableErr != nil {

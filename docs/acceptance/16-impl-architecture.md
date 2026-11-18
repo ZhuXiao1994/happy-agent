@@ -65,9 +65,9 @@ main()  [cmd/happy/main.go]
   └─ os.Exit(run(os.Args[1:]))
 
 run(args)  [cmd/happy/main.go]  ← 总装配入口，分 6 个阶段（详见函数头注释）
-  【阶段0】参数解析：--mode/--root/--boundary/--provider/--yolo/--plan/--last/--pojia… 
+  【阶段0】参数解析：--mode/--workspace/--boundary/--provider/--yolo/--plan/--last/--pojia… 
   【阶段1】提前退出：--version / --help / --pojia-detect（读 stdin，输出 guard 判定）
-  【阶段2】工作区校验：--root 不存在/非目录 → 启动即报错
+  【阶段2】工作区校验：--workspace 不存在/非目录 → 启动即报错
   【阶段3】config.Load(root) → 命令行 --mode/--provider/--boundary 覆盖并校验
   【阶段4】旁路：--doctor(runDoctor) / --dump-config(dump) / 缺 key 引导 → 都 return
   【阶段5】核心组装（依赖顺序）：

@@ -96,6 +96,31 @@ type Session interface {
 	// 绝不因单个文件失败而中止其余文件；也绝不因读取工作区外文件而被 Guard 拦截——
 	// 上传本身就是"读工作区外文件"，这是它区别于 Read 工具的地方（见 docs/design/18）。
 	UploadAttachments(paths []string) []UploadResult
+	// WorkspaceInfo 返回当前工作区信息（/workspace、/cd、底栏显示用，T5）。
+	WorkspaceInfo() WorkspaceInfo
+	// WorkspaceChildren 列出当前工作区的一级子目录（/workspace 菜单用，T5）。
+	// 已按规则过滤隐藏目录 / .git / .happy；返回的 Path 是全绝对路径，
+	// Name 是目录名（展示用）。没有子目录时返回空切片而非错误。
+	WorkspaceChildren() ([]WorkspaceEntry, error)
+	// SwitchWorkspace 在运行时切换工作区（/cd、/workspace 共用，T5）。
+	//
+	// path 支持相对当前工作区与绝对路径；实现方负责校验存在且是目录、规范化成
+	// 绝对路径，并按新工作区**重建权限守卫 / 配置 / 会话存储 / repo map / 快照与
+	// undo 索引**，同时**清空当前对话、另开新会话文件**（决策 3：上下文不跟随）。
+	// 返回错误表示切换失败（此时保持原工作区不变）。
+	SwitchWorkspace(path string) error
+}
+
+// WorkspaceInfo 描述当前工作区（T5）。
+type WorkspaceInfo struct {
+	Root string // 工作区绝对路径
+	Name string // 末级目录名（展示用，如 "happy-agent"）
+}
+
+// WorkspaceEntry 是 /workspace 菜单里的一项（一级子目录，T5）。
+type WorkspaceEntry struct {
+	Name string // 目录名（展示用）
+	Path string // 绝对路径（切换用）
 }
 
 // UploadResult 是单个文件的上传结果。
@@ -627,6 +652,8 @@ func (r *REPL) syncBarStatic() {
 	r.bar.Mode = r.Sess.Mode()
 	r.bar.Pojia = r.Sess.Pojia()
 	r.bar.Boundary = r.Sess.Boundary()
+	// 当前工作区（T5）：底栏显示目录名，便于随时确认在哪个目录干活。
+	r.bar.Workspace = r.Sess.WorkspaceInfo().Name
 	// 思考深度：优先用户用 /think 设置的真实值；未设置时从模型名派生一个合理默认。
 	if lv := r.Sess.Thinking(); lv != "" {
 		r.bar.Thinking = lv
@@ -959,6 +986,22 @@ func (r *REPL) handleCommand(cmd string) bool {
 		}
 		r.out.Flush()
 
+	case "/cd":
+		// 运行时切换工作区（T5）。参数走带引号解析（同 /upload），
+		// 支持含空格的 Windows 路径与相对/绝对路径。
+		r.cdFlow(parseQuotedArgs(cmd))
+		r.out.Flush()
+
+	case "/workspace":
+		// 无参：列出当前工作区的一级子目录供 ↑↓ 选择切换（T5）。
+		// 带参：等价于 /cd <path>（方便 /workspace ../other 这类用法）。
+		if args := parseQuotedArgs(cmd); len(args) > 0 {
+			r.cdFlow(args)
+		} else {
+			r.workspaceSelectFlow()
+		}
+		r.out.Flush()
+
 	case "/upload":
 		// 外部文件上传（T8）。注意：路径必须用 parts[1:] 原始值，
 		// 用**原始命令串**自己做带引号的参数解析（不能用 parts[1:]，那是按空格
@@ -1174,6 +1217,95 @@ func (r *REPL) uploadFlow(paths []string) {
 	}
 	_ = skipped
 	r.drawBar() // 上下文用量可能变化（注入了一条消息），刷新底栏
+}
+
+// cdFlow 处理 /cd <path> 与 /workspace <path>（T5 运行时切换工作区）。
+//
+//   - 无参：打印当前工作区（等价 pwd，操作者拍板"无参 /cd = 打印当前工作区"）；
+//   - 带参：交给 Sess.SwitchWorkspace 校验（存在且是目录、相对/绝对均可），
+//     成功后清空对话、按新工作区重建一切，并刷新底栏/欢迎信息式的提示。
+//
+// 参数这里只取第一个（多给的忽略），因为切换目标只可能是一个目录。
+func (r *REPL) cdFlow(args []string) {
+	if len(args) == 0 {
+		info := r.Sess.WorkspaceInfo()
+		fmt.Fprintf(r.out, "%s\n", style.FG(style.Accent, i18n.Tf("ws.current", info.Root)))
+		r.out.Flush()
+		return
+	}
+	r.applySwitchWorkspace(args[0])
+}
+
+// workspaceSelectFlow 是无参 /workspace 的交互菜单（T5）：
+// 列出当前工作区的一级子目录，↑↓ 选择后切换过去；不可用则退化为数字选择，
+// 与 /mode、/provider、/pojia 完全同一套。
+func (r *REPL) workspaceSelectFlow() {
+	entries, err := r.Sess.WorkspaceChildren()
+	if err != nil {
+		fmt.Fprintf(r.out, "%s\n", style.FG(style.Error, i18n.Tf("ws.list_failed", err.Error())))
+		r.out.Flush()
+		return
+	}
+	if len(entries) == 0 {
+		info := r.Sess.WorkspaceInfo()
+		fmt.Fprintf(r.out, "%s\n", style.FG(style.Muted, i18n.Tf("ws.no_children", info.Root)))
+		fmt.Fprintf(r.out, "%s\n", style.FG(style.Muted, i18n.T("ws.hint_cd")))
+		r.out.Flush()
+		return
+	}
+	opts := make([]string, len(entries))
+	for i, e := range entries {
+		opts[i] = e.Name
+	}
+	info := r.Sess.WorkspaceInfo()
+	if idx, ok := r.menu(i18n.Tf("ws.title", info.Root), opts, 0); ok {
+		r.applySwitchWorkspace(entries[idx].Path)
+		return
+	}
+	// 兜底：数字选择（与 /provider 同一方式）。
+	fmt.Fprintf(r.out, "%s\n", i18n.Tf("ws.current", info.Root))
+	for i, e := range entries {
+		fmt.Fprintf(r.out, "%d) %s\n", i+1, e.Name)
+	}
+	fmt.Fprint(r.out, style.FG(style.Muted, i18n.T("ws.pick_num")))
+	r.out.Flush()
+	var ans string
+	if err := r.readAnswer(&ans); err != nil {
+		return
+	}
+	n := strings.TrimSpace(ans)
+	v, convErr := strconv.Atoi(n)
+	if convErr != nil || v < 1 || v > len(entries) {
+		fmt.Fprintln(r.out, style.FG(style.Muted, i18n.T("ws.cancelled")))
+		r.out.Flush()
+		return
+	}
+	r.applySwitchWorkspace(entries[v-1].Path)
+}
+
+// applySwitchWorkspace 执行一次工作区切换并给出反馈（cdFlow / workspaceSelectFlow 共用）。
+//
+// 切换成功后：底栏与备用屏状态栏按新工作区刷新；上下文用量归零（对话已清空）。
+// 失败时只报错，保持原工作区不变。
+func (r *REPL) applySwitchWorkspace(path string) {
+	if err := r.Sess.SwitchWorkspace(path); err != nil {
+		fmt.Fprintf(r.out, "%s\n", style.FG(style.Error, i18n.Tf("ws.switch_failed", err.Error())))
+		r.out.Flush()
+		return
+	}
+	info := r.Sess.WorkspaceInfo()
+	fmt.Fprintf(r.out, "%s\n", style.FG(style.Accent, i18n.Tf("ws.switched", info.Root)))
+	fmt.Fprintln(r.out, style.FG(style.Muted, i18n.T("ws.context_cleared")))
+	// 对话已清空：底栏上下文用量/吞吐归零，并按新工作区刷新静态字段与底栏。
+	r.bar.ContextUsed = 0
+	r.bar.TokPerSec = 0
+	r.syncBarStatic()
+	if r.scr != nil {
+		r.scr.status = r.screenStatusText()
+	}
+	r.drawBar()
+	r.out.Flush()
+	r.render()
 }
 
 // applyMode 是切换模式的统一入口（带参 /mode 与菜单选择都走这里）。

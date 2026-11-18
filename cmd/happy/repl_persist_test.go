@@ -51,7 +51,7 @@ func TestREPLPersists(t *testing.T) {
 
 	defer cancel()
 
-	cmd := exec.CommandContext(cmdCtx, bin, "--root", workspace, "--yolo")
+	cmd := exec.CommandContext(cmdCtx, bin, "--workspace", workspace, "--yolo")
 	cmd.Env = append(os.Environ(),
 		"HAPPY_TEST_HOME="+home,
 		"HAPPY_BASE_URL="+srv.URL,
