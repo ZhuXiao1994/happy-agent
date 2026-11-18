@@ -53,7 +53,7 @@ func TestResumeRestoresToolContext(t *testing.T) {
 	defer mock.Close()
 
 	env := []string{
-		"HAPPY_HOME=" + home,
+		"HAPPY_TEST_HOME=" + home,
 		"HAPPY_BASE_URL=" + mock.URL,
 		"HAPPY_MODEL=mock",
 		"NO_COLOR=1",
@@ -62,7 +62,7 @@ func TestResumeRestoresToolContext(t *testing.T) {
 	// 第一轮：单次任务（建立会话）
 	ctx, cancel := context.WithTimeout(context.Background(), e2eTimeout)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, bin, "--root", ws, "--yolo", "读 data.txt，只回答已读完")
+	cmd := exec.CommandContext(ctx, bin, "--workspace", ws, "--yolo", "读 data.txt，只回答已读完")
 	cmd.Env = append(os.Environ(), env...)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("第一轮失败: %v\n%s", err, out)

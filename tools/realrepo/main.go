@@ -132,7 +132,7 @@ func copyTree(src, dst string) error {
 }
 
 func runTask(bin, work string, t Task) (string, error) {
-	args := []string{"--root", work, "--mode", t.Mode, t.Ask}
+	args := []string{"--workspace", work, "--mode", t.Mode, t.Ask}
 	cmd := exec.Command(bin, args...)
 	// 让子进程的 go 命令能正常构建（沙箱下默认缓存可能不可写）
 	absWork, _ := filepath.Abs(work)

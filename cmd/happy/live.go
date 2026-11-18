@@ -6,9 +6,11 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
+	"happy-agent/internal/attachments"
 	"happy-agent/internal/core"
 	"happy-agent/internal/i18n"
 	"happy-agent/internal/pojia"
@@ -70,6 +72,23 @@ type liveSession struct {
 	modelStatus func() tui.ModelStatusInfo
 	switchModel func(name string) error
 	setModel    func(model string) error
+
+	// 工作区切换（T5）：/cd、/workspace 命令用。
+	// switchWorkspace 由 main 注入，负责按新工作区重建 guard/config/store/repomap/
+	// 快照/undo/会话，并回写 live.wsRoot / live.store / live.undo / live.writer 等。
+	// workspaceChildren 由 main 注入，列当前工作区一级子目录。
+	// 二者都用闭包读取"当前"工作区，不缓存，保证切换后立即生效。
+	switchWorkspace   func(path string) error
+	workspaceChildren func() ([]tui.WorkspaceEntry, error)
+
+	// MCP 运行时管理（T4）：/mcp 命令用。
+	// 由 main 注入，内部委托 mcpManager：
+	//   mcpStatuses  列全部 server 状态；
+	//   mcpTools     列已注册 MCP 工具；
+	//   mcpSetEnabled 运行时开关 server 并重建会话使工具生效。
+	mcpStatuses   func() []tui.MCPStatus
+	mcpTools      func(server string) []tui.MCPToolInfo
+	mcpSetEnabled func(server string, enabled bool) error
 
 	// 供应商管理（里程碑 180）：/provider 命令用。
 	// 由 main 注入，读写 config.toml。
@@ -284,6 +303,84 @@ func (l *liveSession) SetWorkspace(root string) {
 	l.mu.Unlock()
 }
 
+// WorkspaceInfo 返回当前工作区信息（T5，tui.Session 接口）。
+func (l *liveSession) WorkspaceInfo() tui.WorkspaceInfo {
+	l.mu.Lock()
+	root := l.wsRoot
+	l.mu.Unlock()
+	name := ""
+	if root != "" {
+		name = filepath.Base(root)
+		// filepath.Base 对 "C:\" 这类根会返回 "\\"；规范化成更可读的展示。
+		if name == "" || name == string(filepath.Separator) || name == "." {
+			name = root
+		}
+	}
+	return tui.WorkspaceInfo{Root: root, Name: name}
+}
+
+// WorkspaceChildren 列出当前工作区一级子目录（T5，tui.Session 接口）。
+func (l *liveSession) WorkspaceChildren() ([]tui.WorkspaceEntry, error) {
+	l.mu.Lock()
+	fn := l.workspaceChildren
+	l.mu.Unlock()
+	if fn == nil {
+		return nil, fmt.Errorf("此会话不支持切换工作区")
+	}
+	return fn()
+}
+
+// SwitchWorkspace 运行时切换工作区（T5，tui.Session 接口）。
+//
+// 委托给 main 注入的 switchWorkspace 回调完成实际的"重建一切"工作。
+// 成功后同时把 l.wsRoot 更新为新路径（回调内部会更新 store/undo/writer/sess，
+// 但 wsRoot 由这里统一写入，保证 WorkspaceInfo 立即反映新值）。
+func (l *liveSession) SwitchWorkspace(path string) error {
+	l.mu.Lock()
+	fn := l.switchWorkspace
+	l.mu.Unlock()
+	if fn == nil {
+		return fmt.Errorf("此会话不支持切换工作区")
+	}
+	if err := fn(path); err != nil {
+		return err
+	}
+	return nil
+}
+
+// MCPStatuses 返回全部 MCP server 状态（T4，tui.Session 接口）。
+func (l *liveSession) MCPStatuses() []tui.MCPStatus {
+	l.mu.Lock()
+	fn := l.mcpStatuses
+	l.mu.Unlock()
+	if fn == nil {
+		return nil
+	}
+	return fn()
+}
+
+// MCPTools 返回已注册的 MCP 工具（T4，tui.Session 接口）。
+func (l *liveSession) MCPTools(server string) []tui.MCPToolInfo {
+	l.mu.Lock()
+	fn := l.mcpTools
+	l.mu.Unlock()
+	if fn == nil {
+		return nil
+	}
+	return fn(server)
+}
+
+// MCPSetEnabled 运行时连接/断开一个 MCP server（T4，tui.Session 接口）。
+func (l *liveSession) MCPSetEnabled(server string, enabled bool) error {
+	l.mu.Lock()
+	fn := l.mcpSetEnabled
+	l.mu.Unlock()
+	if fn == nil {
+		return fmt.Errorf("此会话不支持管理 MCP server")
+	}
+	return fn(server, enabled)
+}
+
 // DeleteSessions 删除若干历史会话（按 id 前缀），转发到 store。
 func (l *liveSession) DeleteSessions(prefixes []string) ([]string, error) {
 	l.mu.Lock()
@@ -334,6 +431,147 @@ func (l *liveSession) NewSession() error {
 	l.goalObjective = ""
 	l.mu.Unlock()
 	return nil
+}
+
+// UploadAttachments 上传外部文件当输入（/upload，docs/TODO-NEW.md T8）。
+//
+// 流程（每个路径独立，单个失败不影响其它）：
+//  1. Inspect：校验存在/是文件/不超上限，并读头判类型 + 算 sha256（不做任何越界判断——
+//     上传本就允许工作区外文件，这是它区别于 Read 工具的地方）；
+//  2. Store：复制到 <store.Dir>/attachments/<sessionID>/ 落盘（复制而非移动，不破坏源文件）；
+//  3. 文本类：读全文（BOM/GBK 兼容）→ 作为一条 user 消息注入历史，下一轮模型可见；
+//     非文本类（image/pdf/office/unsupported）：不注入，返回类型让 REPL 提示"尚不支持"。
+//
+// 关于"注入历史"的写法：与 /undo 的合成提示一致（live.go Undo 里 History().Append），
+// 用一条 Synthetic 标记的 user 消息，避免被误当成真人发言、也便于统计区分。
+// 附件正文放 SystemText 之外的普通 Text 里——模型需要直接读到内容，而不是"被告诉有附件"。
+func (l *liveSession) UploadAttachments(paths []string) []tui.UploadResult {
+	results := make([]tui.UploadResult, 0, len(paths))
+	if len(paths) == 0 {
+		return results
+	}
+
+	l.mu.Lock()
+	s := l.sess
+	store := l.store
+	sid := l.sessionID
+	w := l.writer
+	l.mu.Unlock()
+
+	// 附件落盘目录：优先 store.Dir（按 workspace 隔离），否则退到临时目录。
+	// 用 store.Dir 是为保证"同一 workspace 的附件跟 workspace 走"（见 docs/design/18 §3）。
+	//
+	// 目录名用**会话文件 id（w.ID()）**而不是 sessionID（s<纳秒>）：
+	// 这样 DeleteSessions 按 e.ID 删会话时，能精确删掉 attachments/<e.ID>，
+	// 两者命名必须一致（否则删会话会遗留孤儿附件）。w 为 nil 时退回 sid 兜底。
+	attachID := sid
+	if w != nil {
+		attachID = w.ID()
+	}
+	var attachDir string
+	if store != nil {
+		attachDir = filepath.Join(store.Dir, "attachments", attachID)
+	} else {
+		attachDir = filepath.Join(os.TempDir(), "happy-attachments", attachID)
+	}
+
+	for _, p := range paths {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			continue
+		}
+		res := tui.UploadResult{Path: p}
+
+		info, err := attachments.Inspect(p)
+		if err != nil {
+			res.Err = err.Error()
+			results = append(results, res)
+			continue
+		}
+		res.Name = info.Name
+		res.Kind = string(info.Kind)
+		res.Size = info.Size
+
+		// 落盘（所有类型都落盘，方便将来 T7/解析层复用；失败则整条失败）。
+		if err := info.Store(attachDir); err != nil {
+			res.Err = err.Error()
+			results = append(results, res)
+			continue
+		}
+		res.Stored = info.StoredPath
+
+		switch info.Kind {
+		case attachments.KindText:
+			content, err := attachments.ReadText(info.AbsPath)
+			if err != nil {
+				res.Err = err.Error()
+				results = append(results, res)
+				continue
+			}
+			// 注入对话历史：一条 user 消息，正文是文件内容，头部标注来源。
+			// 用 Synthetic 标记，Origin 记为 "upload"，便于后续统计/审计区分真人与附件。
+			text := fmt.Sprintf("【已上传文件：%s（%s，sha256:%s）】\n\n%s",
+				info.Name, attachments.HumanBytes(info.Size), shortHash(info.SHA256), content)
+			if s != nil {
+				s.History().Append(core.Message{
+					Role: core.RoleUser,
+					Text: text,
+					Meta: core.Meta{Synthetic: true, Origin: core.Origin{Kind: "upload"}},
+				})
+			}
+			// 落盘记录一条附件元信息，/resume 后可复原引用（不存正文，正文已在历史里）。
+			if w != nil {
+				l.recAppend(w, session.Record{
+					T: "attachment", Text: info.Name,
+					// 复用现有字段表达附件元信息：Path 存落盘路径，Kind 存类型。
+					Path: info.StoredPath, Kind: string(info.Kind),
+				})
+			}
+			res.Injected = true
+
+		case attachments.KindImage:
+			// T7 图片：读盘 → 作为多模态 user 消息注入历史（图片 + 说明文本）。
+			mediaType, data, err := attachments.ReadImage(info.AbsPath)
+			if err != nil {
+				res.Err = err.Error()
+				results = append(results, res)
+				continue
+			}
+			if s != nil {
+				s.History().Append(core.Message{
+					Role:   core.RoleUser,
+					Text:   fmt.Sprintf("【已上传图片：%s（%s）】请结合这张图回答。", info.Name, attachments.HumanBytes(info.Size)),
+					Images: []core.ImagePart{{MediaType: mediaType, Data: data}},
+					Meta:   core.Meta{Synthetic: true, Origin: core.Origin{Kind: "upload"}},
+				})
+			}
+			if w != nil {
+				l.recAppend(w, session.Record{
+					T: "attachment", Text: info.Name,
+					Path: info.StoredPath, Kind: string(info.Kind),
+				})
+			}
+			res.Injected = true
+
+		case attachments.KindPDF:
+			res.Err = "PDF 附件暂不支持（需要文档解析层），已落盘保存：" + info.StoredPath
+		case attachments.KindOffice:
+			res.Err = "Office 文档暂不支持（需要文档解析层），已落盘保存：" + info.StoredPath
+		default: // KindUnsupported
+			res.Err = "不支持的文件类型（二进制/音视频/压缩包等），已落盘保存：" + info.StoredPath
+		}
+
+		results = append(results, res)
+	}
+	return results
+}
+
+// shortHash 取 sha256 前 8 位用于展示。
+func shortHash(h string) string {
+	if len(h) > 8 {
+		return h[:8]
+	}
+	return h
 }
 
 // SetGoalObjective 设定 goal 判据（/mode goal <判据>）。

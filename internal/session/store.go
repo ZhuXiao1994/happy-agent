@@ -27,6 +27,10 @@ type Record struct {
 	At       string        `json:"at,omitempty"`
 	Model    string        `json:"model,omitempty"`
 	Cwd      string        `json:"cwd,omitempty"`
+	// Path / Kind 用于附件记录（T8 /upload）：Path 存落盘路径，Kind 存类型分类。
+	// 正文不写这里（正文已作为 user 消息进历史），这里只存可复原的引用。
+	Path string `json:"path,omitempty"`
+	Kind string `json:"kind,omitempty"`
 }
 
 // ToolCallRec 是记录中的工具调用。
@@ -68,6 +72,13 @@ func NewStore(happyHome, workspace string) *Store {
 func (s *Store) sessionsDir() string { return filepath.Join(s.Dir, "sessions") }
 func (s *Store) metaPath() string    { return filepath.Join(s.Dir, "meta.json") }
 func (s *Store) indexPath() string   { return filepath.Join(s.sessionsDir(), "index.json") }
+
+// attachmentsDir 返回某个会话的附件落盘目录（T7/T8 上传）。
+// 命名约定与会话 id 一致（live.go 用 Writer.ID() 作为附件子目录名），
+// 使 DeleteSessions 能按会话 id 精确清理附件。
+func (s *Store) attachmentsDir(sessionID string) string {
+	return filepath.Join(s.Dir, "attachments", sessionID)
+}
 
 // Ensure 创建目录结构。
 func (s *Store) Ensure(workspace string) error {
@@ -265,6 +276,15 @@ func (s *Store) DeleteSessions(prefixes []string) ([]string, error) {
 				firstErr = err
 			}
 			continue
+		}
+		// 连带删除该会话的附件目录（T7 图片/文本上传落盘）。
+		// 命名约定：attachments/<会话id>/（live.go UploadAttachments 用 w.ID() 作为目录名，
+		// 与会话文件 id 一致），因此这里按 e.ID 精确删，避免残留孤儿附件。
+		// 删除附件失败不改变"会话已删"这一事实（会话文件已删），只记错误。
+		if err := os.RemoveAll(s.attachmentsDir(e.ID)); err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
 		}
 		deleted = append(deleted, e.ID)
 	}

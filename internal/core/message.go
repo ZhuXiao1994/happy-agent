@@ -49,17 +49,33 @@ type ToolResult struct {
 	IsError bool
 }
 
+// ImagePart 是一条消息里携带的一张图片（多模态输入，docs/TODO-NEW T7）。
+//
+// 只存"已解码的原始字节 + MIME"，不存 base64——base64 在发请求时由 llm 层编码。
+// 这样 core 保持对协议格式无感知（core 不 import llm）。
+//
+// 与 Text 的关系：一条 user 消息可以同时有 Text 和 Images。发请求时，
+// 若 Images 非空，llm 层会把 content 组装成 [text 段, image_url 段...] 数组；
+// 否则保持纯字符串 content（对不支持多模态的旧行为零影响）。
+type ImagePart struct {
+	// MediaType 是 MIME，如 "image/png"、"image/jpeg"。
+	MediaType string
+	// Data 是图片原始字节（已读入内存）。
+	Data []byte
+}
+
 // Message 是会话历史中的一条消息。
 type Message struct {
 	Role       Role
 	Text       string
+	Images     []ImagePart // 多模态输入（图片）；为空表示纯文本消息
 	ToolCalls  []ToolCall
 	ToolResult *ToolResult
 	Meta       Meta
 }
 
 func (m Message) isZero() bool {
-	return m.Text == "" && len(m.ToolCalls) == 0 && m.ToolResult == nil
+	return m.Text == "" && len(m.Images) == 0 && len(m.ToolCalls) == 0 && m.ToolResult == nil
 }
 
 // ToolSpec 是发给模型的工具声明。

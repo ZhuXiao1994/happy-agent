@@ -24,11 +24,22 @@ type Tool struct {
 }
 
 // Server 描述一个 MCP server 配置。
+//
+// 传输方式二选一（docs/09 §2 / T2）：
+//   - stdio：填 Command（+ Args/Env），拉起本地子进程。
+//   - Streamable HTTP：填 URL（+ Headers），连接远程服务，不起子进程。
+//
+// 若 URL 非空则走 HTTP（忽略 Command）；否则走 stdio。Command 与 URL 都为空则报错。
 type Server struct {
 	Name    string            `json:"name"`
 	Command string            `json:"command"`
 	Args    []string          `json:"args"`
 	Env     map[string]string `json:"env"`
+	// URL 是远程 MCP 服务的 Streamable HTTP 端点（如 https://host/mcp）。
+	// 非空时走 HTTP 传输，不走 stdio（docs/09 §2 P1）。
+	URL string `json:"url"`
+	// Headers 是 HTTP 传输附加的请求头（如 Authorization: Bearer xxx）。
+	Headers map[string]string `json:"headers"`
 	Prefix  string            `json:"tool_prefix"` // 工具名前缀，默认用 Name
 	Enabled bool              `json:"enabled"`
 }
@@ -52,10 +63,10 @@ func (e *rpcError) Error() string { return fmt.Sprintf("mcp error %d: %s", e.Cod
 
 // Client 是一个已连接的 MCP server。
 type Client struct {
-	name   string
-	cmd    *exec.Cmd
-	stdin  io.WriteCloser
-	stdout *bufio.Reader
+	name string
+	// tr 是底层传输（stdio 子进程 或 Streamable HTTP）。Client 只依赖这个抽象，
+	// 不关心背后是子进程还是 HTTP 连接（T2）。
+	tr Transport
 
 	mu      sync.Mutex
 	nextID  int64
@@ -67,10 +78,38 @@ type Client struct {
 	close sync.Once
 }
 
-// Connect 启动并初始化一个 MCP server（stdio 传输）。
+// Transport 是 JSON-RPC 消息的收发抽象（docs/09 §2 / T2）。
+//
+// 两种实现：
+//   - stdioTransport：本地子进程 stdin/stdout 换行分隔 JSON（P0，默认）。
+//   - httpTransport：Streamable HTTP，POST JSON、响应可为 application/json 或
+//     text/event-stream(SSE)（P1，远程服务）。
+//
+// Send 写出一条消息（不含分隔符，传输自己决定加换行/发 HTTP 请求）；
+// Recv 阻塞读出一条完整消息。Client 的 readLoop 就是"循环 Recv 再分发"，
+// 因此两种传输共用完全相同的上层逻辑。
+type Transport interface {
+	Recv() ([]byte, error)
+	Send([]byte) error
+	Close() error
+}
+
+// Connect 连接并初始化一个 MCP server（docs/09 §2）。
+//
+// 传输选择：
+//   - s.URL 非空 → Streamable HTTP 远程传输（T2）；
+//   - 否则 → stdio 本地子进程传输（默认）。
 func Connect(ctx context.Context, s Server) (*Client, error) {
+	if s.URL != "" {
+		return connectHTTP(ctx, s)
+	}
+	return connectStdio(ctx, s)
+}
+
+// connectStdio 拉起本地子进程并通过 stdin/stdout 通信（P0，默认传输）。
+func connectStdio(ctx context.Context, s Server) (*Client, error) {
 	if s.Command == "" {
-		return nil, fmt.Errorf("server %q 缺少 command", s.Name)
+		return nil, fmt.Errorf("server %q 缺少 command（也未提供 url）", s.Name)
 	}
 	cmd := exec.Command(s.Command, s.Args...)
 	// 环境变量隔离：只传配置里声明的（docs/09 §7）
@@ -100,11 +139,21 @@ func Connect(ctx context.Context, s Server) (*Client, error) {
 		return nil, fmt.Errorf("启动 %q 失败: %w", s.Name, err)
 	}
 
+	tr := &stdioTransport{
+		cmd:    cmd,
+		stdin:  stdin,
+		stdout: bufio.NewReaderSize(stdout, 1<<20),
+		stderr: stderr,
+	}
+	return finishConnect(ctx, s.Name, tr)
+}
+
+// finishConnect 用给定传输建立 Client、启动读循环并做 initialize+list tools。
+// stdio 与 HTTP 共用这一段（传输无关）。
+func finishConnect(ctx context.Context, name string, tr Transport) (*Client, error) {
 	c := &Client{
-		name:    s.Name,
-		cmd:     cmd,
-		stdin:   stdin,
-		stdout:  bufio.NewReaderSize(stdout, 1<<20),
+		name:    name,
+		tr:      tr,
 		pending: map[int64]chan jsonRPC{},
 		done:    make(chan struct{}),
 	}
@@ -112,13 +161,47 @@ func Connect(ctx context.Context, s Server) (*Client, error) {
 
 	if err := c.initialize(ctx); err != nil {
 		c.Close()
-		// 把 server 的 stderr 附在错误里，否则用户只能看到"已断开"。
-		if log := stderr.String(); log != "" {
-			return nil, fmt.Errorf("%w\n  server 输出:\n%s", err, indentLines(log, "    "))
+		// stdio 场景把 server 的 stderr 附在错误里，否则用户只能看到"已断开"。
+		if st, ok := tr.(*stdioTransport); ok {
+			if log := st.stderr.String(); log != "" {
+				return nil, fmt.Errorf("%w\n  server 输出:\n%s", err, indentLines(log, "    "))
+			}
 		}
 		return nil, err
 	}
 	return c, nil
+}
+
+// stdioTransport 是本地子进程传输：Send 往 stdin 写一行 JSON，Recv 从 stdout 读一行。
+type stdioTransport struct {
+	cmd    *exec.Cmd
+	stdin  io.WriteCloser
+	stdout *bufio.Reader
+	stderr *ringBuffer
+}
+
+func (t *stdioTransport) Send(msg []byte) error {
+	_, err := t.stdin.Write(append(msg, '\n'))
+	return err
+}
+
+func (t *stdioTransport) Recv() ([]byte, error) {
+	return t.stdout.ReadBytes('\n')
+}
+
+func (t *stdioTransport) Close() error {
+	if t.cmd == nil {
+		return nil
+	}
+	if t.stdin != nil {
+		t.stdin.Close()
+	}
+	var err error
+	if t.cmd.Process != nil {
+		killTree(t.cmd)
+		_, err = t.cmd.Process.Wait()
+	}
+	return err
 }
 
 // ringBuffer 只保留最近若干行，避免 server 狂刷日志吃内存。
@@ -206,10 +289,14 @@ func buildEnv(extra map[string]string) []string {
 func (c *Client) readLoop() {
 	defer close(c.done)
 	for {
-		line, err := c.stdout.ReadBytes('\n')
+		line, err := c.tr.Recv()
 		if err != nil {
 			c.fail(err)
 			return
+		}
+		line = bytesTrimSpace(line)
+		if len(line) == 0 {
+			continue // HTTP 传输可能返回空体（如纯通知并被 202 接受）
 		}
 		var msg jsonRPC
 		if json.Unmarshal(line, &msg) != nil {
@@ -226,6 +313,11 @@ func (c *Client) readLoop() {
 			ch <- msg
 		}
 	}
+}
+
+// bytesTrimSpace 去掉首尾空白（含 \r\n），供 readLoop 判空。
+func bytesTrimSpace(b []byte) []byte {
+	return []byte(strings.TrimSpace(string(b)))
 }
 
 func (c *Client) fail(err error) {
@@ -265,7 +357,10 @@ func (c *Client) call(ctx context.Context, method string, params any) (json.RawM
 	c.pending[id] = ch
 	c.mu.Unlock()
 
-	if _, err := c.stdin.Write(append(data, '\n')); err != nil {
+	if err := c.tr.Send(data); err != nil {
+		c.mu.Lock()
+		delete(c.pending, id)
+		c.mu.Unlock()
 		return nil, fmt.Errorf("写入失败: %w", err)
 	}
 
@@ -303,7 +398,7 @@ func (c *Client) initialize(ctx context.Context) error {
 	}
 	// 发送 initialized 通知（无 id）
 	notif, _ := json.Marshal(jsonRPC{JSONRPC: "2.0", Method: "notifications/initialized"})
-	c.stdin.Write(append(notif, '\n'))
+	_ = c.tr.Send(notif)
 
 	// 拉取工具列表
 	res, err := c.call(cctx, "tools/list", map[string]any{})
@@ -360,16 +455,12 @@ func (c *Client) Call(ctx context.Context, name string, args json.RawMessage) (s
 	return text, nil
 }
 
-// Close 关闭连接并杀掉子进程树。
+// Close 关闭连接：stdio 杀子进程树，HTTP 关闭闲置连接。
 func (c *Client) Close() error {
 	var err error
 	c.close.Do(func() {
-		if c.stdin != nil {
-			c.stdin.Close()
-		}
-		if c.cmd != nil && c.cmd.Process != nil {
-			killTree(c.cmd)
-			_, err = c.cmd.Process.Wait()
+		if c.tr != nil {
+			err = c.tr.Close()
 		}
 	})
 	return err

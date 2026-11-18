@@ -28,6 +28,7 @@ var commandRegistry = []commandSpec{
 	{Name: "/mode", HelpKey: "cmd.mode"},
 	{Name: "/model", HelpKey: "cmd.model"},
 	{Name: "/provider", HelpKey: "cmd.provider"},
+	{Name: "/mcp", HelpKey: "cmd.mcp"},
 	{Name: "/perm", HelpKey: "cmd.perm"},
 	{Name: "/lang", HelpKey: "cmd.lang"},
 	{Name: "/think", HelpKey: "cmd.think"},
@@ -39,6 +40,9 @@ var commandRegistry = []commandSpec{
 	{Name: "/sessions", HelpKey: "cmd.sessions"},
 	{Name: "/new", HelpKey: "cmd.new"},
 	{Name: "/resume", HelpKey: "cmd.resume"},
+	{Name: "/cd", HelpKey: "cmd.cd"},
+	{Name: "/workspace", HelpKey: "cmd.workspace"},
+	{Name: "/upload", HelpKey: "cmd.upload"},
 	{Name: "/help", Aliases: []string{"/h"}, HelpKey: "cmd.help"},
 	{Name: "/quit", Aliases: []string{"/exit", "/q"}, HelpKey: "cmd.quit"},
 }

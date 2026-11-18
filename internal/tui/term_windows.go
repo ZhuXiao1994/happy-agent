@@ -14,11 +14,11 @@ const (
 )
 
 var (
-	kernel32                     = syscall.NewLazyDLL("kernel32.dll")
-	procGetConsoleMode           = kernel32.NewProc("GetConsoleMode")
-	procSetConsoleMode           = kernel32.NewProc("SetConsoleMode")
-	procGetStdHandle             = kernel32.NewProc("GetStdHandle")
-	procGetConsoleScreenBufInfo  = kernel32.NewProc("GetConsoleScreenBufferInfo")
+	kernel32                    = syscall.NewLazyDLL("kernel32.dll")
+	procGetConsoleMode          = kernel32.NewProc("GetConsoleMode")
+	procSetConsoleMode          = kernel32.NewProc("SetConsoleMode")
+	procGetStdHandle            = kernel32.NewProc("GetStdHandle")
+	procGetConsoleScreenBufInfo = kernel32.NewProc("GetConsoleScreenBufferInfo")
 )
 
 // stdOutputHandle 是 GetStdHandle 的 STD_OUTPUT_HANDLE 参数（(DWORD)-11）。

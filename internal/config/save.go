@@ -5,20 +5,14 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"happy-agent/internal/homedir"
 )
 
-// DefaultConfigPath 返回全局配置文件路径（与 Load 保持一致：HAPPY_HOME 优先，
-// 否则 ~/.happy）；若 HAPPY_HOME 已由 resolveDataDir 回退设定，则用回退值。
+// DefaultConfigPath 返回全局配置文件路径（与 Load 保持一致：数据根来自 homedir，
+// 默认 ~/.happy，可被 homedir.Set 覆盖）。
 func DefaultConfigPath() string {
-	home := os.Getenv("HAPPY_HOME")
-	if home == "" {
-		if h, err := os.UserHomeDir(); err == nil {
-			home = filepath.Join(h, ".happy")
-		} else {
-			home = ".happy"
-		}
-	}
-	return filepath.Join(home, "config.toml")
+	return filepath.Join(homedir.Get(), "config.toml")
 }
 
 // UpsertProvider 在配置文件中新增或更新 [providers.<name>] 段，并保留文件其它内容。

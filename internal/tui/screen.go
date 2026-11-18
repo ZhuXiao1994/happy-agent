@@ -11,8 +11,8 @@ import (
 // enterAltScreen 切到备用屏（全屏独占）并清屏、隐藏光标。
 // 退出时在 defer 里调 exitAltScreen 还原主屏，之前 shell 历史一字不少。
 func enterAltScreen(w io.Writer) {
-	fmt.Fprint(w, "\x1b[?1049h") // 进入备用屏
-	fmt.Fprint(w, "\x1b[?25l")   // 隐藏光标
+	fmt.Fprint(w, "\x1b[?1049h")   // 进入备用屏
+	fmt.Fprint(w, "\x1b[?25l")     // 隐藏光标
 	fmt.Fprint(w, "\x1b[2J\x1b[H") // 清屏归位
 	flushIfPossible(w)
 }
@@ -98,10 +98,10 @@ type modalMenu struct {
 
 // promptBox 是一个输入弹窗（标题 + 字段提示 + 当前输入 + 是否密码）。
 type promptBox struct {
-	title   string
-	label   string // 字段提示，如 "base_url [https://...]"
-	input   []rune
-	mask    bool // true 时输入显示为 *（api key 等）
+	title string
+	label string // 字段提示，如 "base_url [https://...]"
+	input []rune
+	mask  bool // true 时输入显示为 *（api key 等）
 }
 
 // newScreen 创建渲染引擎。height/width<=0 时会在首次 Render 时按 0 处理（降级）。

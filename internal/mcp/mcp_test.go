@@ -278,14 +278,20 @@ func TestCloseKillsProcess(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	pid := c.cmd.Process.Pid
+	// stdio 传输下进程 pid 在 stdioTransport 里。
+	var pid int
+	if st, ok := c.tr.(*stdioTransport); ok && st.cmd != nil && st.cmd.Process != nil {
+		pid = st.cmd.Process.Pid
+	}
 	if err := c.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
 	// 进程应已退出
-	if p, err := os.FindProcess(pid); err == nil {
-		// Windows 上 FindProcess 总是成功，用 Signal(0) 不可靠；这里只断言不 panic
-		_ = p
+	if pid != 0 {
+		if p, err := os.FindProcess(pid); err == nil {
+			// Windows 上 FindProcess 总是成功，用 Signal(0) 不可靠；这里只断言不 panic
+			_ = p
+		}
 	}
 }
 

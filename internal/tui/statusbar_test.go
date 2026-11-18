@@ -52,12 +52,12 @@ func TestRenderBottomBar_NoCacheKnown(t *testing.T) {
 // humanTokens 紧凑格式。
 func TestHumanTokens(t *testing.T) {
 	cases := map[int]string{
-		0:        "0",
-		999:      "999",
-		1000:     "1.0k",
-		12300:    "12k",
-		64000:    "64k",
-		1234567:  "1.2M",
+		0:       "0",
+		999:     "999",
+		1000:    "1.0k",
+		12300:   "12k",
+		64000:   "64k",
+		1234567: "1.2M",
 	}
 	for in, want := range cases {
 		if got := humanTokens(in); got != want {
@@ -171,6 +171,18 @@ func TestStatusBarShowsPermBoundary(t *testing.T) {
 	empty := renderBottomBar(statusData{CacheHitPct: -1})
 	if !strings.Contains(empty, "权限：当前目录") {
 		t.Errorf("边界为空时应默认显示「权限：当前目录」，实际 %q", empty)
+	}
+}
+
+// 底栏应显示当前工作区（T5）：设置 Workspace 时出现目录名，空则不显示。
+func TestStatusBarShowsWorkspace(t *testing.T) {
+	withWS := renderBottomBar(statusData{Workspace: "happy-agent", CacheHitPct: -1})
+	if !strings.Contains(withWS, "happy-agent") {
+		t.Errorf("设置 Workspace 时底栏应显示目录名，实际 %q", withWS)
+	}
+	noWS := renderBottomBar(statusData{CacheHitPct: -1})
+	if strings.Contains(noWS, "📁") {
+		t.Errorf("Workspace 为空时不应显示工作区段，实际 %q", noWS)
 	}
 }
 

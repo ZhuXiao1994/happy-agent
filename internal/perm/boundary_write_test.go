@@ -73,7 +73,7 @@ func TestSystemProtectedDeniedEvenInGlobalYolo(t *testing.T) {
 		for _, p := range []string{
 			`C:\Windows\System32\drivers\etc\hosts`,
 			`C:\Program Files\evil.txt`,
-			`C:\Program`,  // 空格截断兜底
+			`C:\Program`, // 空格截断兜底
 			`C:\boot\bcd`,
 		} {
 			if err := gate.CheckWrite(context.Background(), "Write", p, ""); err == nil {

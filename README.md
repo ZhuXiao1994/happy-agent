@@ -5,17 +5,17 @@
 ## 快速开始
 
 ```powershell
-# 构建
-go build -o happy.exe ./cmd/happy
+# 构建（所有构建产物统一输出到 build/）
+go build -o build/happy.exe ./cmd/happy
 
 # 检查环境
-.\happy.exe --doctor
+.\build\happy.exe --doctor
 
 # 交互模式
-.\happy.exe
+.\build\happy.exe
 
 # 单次任务
-.\happy.exe "把这个包里的日志换成 slog"
+.\build\happy.exe "把这个包里的日志换成 slog"
 ```
 
 ## 配置
@@ -54,7 +54,7 @@ enabled = false
 | `--mode <m>` | `plan` / `default` / `yolo` / `goal`（非法值会被拒绝） |
 | `--plan` | 等价于 `--mode plan` |
 | `--yolo` | 跳过权限确认（危险命令与越界写仍拦截） |
-| `--root <path>` | 指定工作区根（不存在会立即报错） |
+| `--workspace <path>` | 指定工作区根（不存在会立即报错） |
 | `--last` | 恢复上次活跃会话 |
 | `--pojia` / `--no-pojia` | 开启 / 关闭破甲 |
 | `--boundary <b>` | `workspace`（默认）/ `global` |

@@ -11,12 +11,13 @@ import (
 
 // statusData 是底部固定状态栏需要展示的全部数据。
 type statusData struct {
-	Provider    string // 供应商名（如 opendesign）
-	Model       string // 模型名（如 deepseek-v4.1-flash）
-	Thinking    string // 思考深度（如 high / off；未知则空）
-	Mode        string // 运行模式（plan/default/yolo/goal；default 不显示）
-	Pojia       bool   // 破甲是否开启
-	Boundary    string // 权限边界（workspace / global；空则按 workspace 显示）
+	Provider    string  // 供应商名（如 opendesign）
+	Model       string  // 模型名（如 deepseek-v4.1-flash）
+	Thinking    string  // 思考深度（如 high / off；未知则空）
+	Mode        string  // 运行模式（plan/default/yolo/goal；default 不显示）
+	Pojia       bool    // 破甲是否开启
+	Workspace   string  // 当前工作区（basename 展示，如 happy-agent；空则不显示，T5）
+	Boundary    string  // 权限边界（workspace / global；空则按 workspace 显示）
 	TokPerSec   float64 // 最近一轮的吞吐（output tokens / 秒）
 	ContextUsed int     // 当前上下文已用 token（最新一轮 input tokens）
 	ContextMax  int     // 上下文窗口上限（0=未配置）
@@ -64,6 +65,11 @@ func renderBottomBar(d statusData) string {
 		segs = append(segs, style.FG(style.Pojia, i18n.T("status.pojia.on")))
 	} else {
 		segs = append(segs, style.FG(style.Muted, i18n.T("status.pojia.off")))
+	}
+
+	// 当前工作区（T5）：让用户随时看清"在哪个目录干活"。用文件夹图标 + 目录名。
+	if d.Workspace != "" {
+		segs = append(segs, style.FG(style.Accent, "📁 "+d.Workspace))
 	}
 
 	// 权限边界：workspace=限制在当前目录（灰，常态）；global=所有目录（橙，需醒目）。
@@ -145,6 +151,10 @@ func barSegments(d statusData) (identity, metrics []string) {
 		identity = append(identity, style.FG(style.Pojia, i18n.T("status.pojia.on")))
 	} else {
 		identity = append(identity, style.FG(style.Muted, i18n.T("status.pojia.off")))
+	}
+	// 当前工作区（T5）。
+	if d.Workspace != "" {
+		identity = append(identity, style.FG(style.Accent, "📁 "+d.Workspace))
 	}
 	switch d.Boundary {
 	case "global":

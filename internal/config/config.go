@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+
+	"happy-agent/internal/homedir"
 )
 
 // Config 是合并后的最终配置。
@@ -37,6 +39,9 @@ type Config struct {
 
 	// MCP servers（docs/09 §3）
 	MCPServers []MCPServerConfig
+	// MCPToolBudget 是所有 MCP 工具描述 + schema 的估算 token 总预算（docs/09 §5）。
+	// 0 = 用默认 4000。超预算时把未被提及的工具降级为"首句"省略（T3）。
+	MCPToolBudget int
 }
 
 // MCPServerConfig 是一个 MCP server 的配置。
@@ -45,6 +50,11 @@ type MCPServerConfig struct {
 	Command string
 	Args    []string
 	Env     map[string]string
+	// URL 是 Streamable HTTP 远程端点（docs/09 §2 P1 / T2）。非空则走 HTTP，
+	// 忽略 Command，不起本地子进程。
+	URL string
+	// Headers 是 HTTP 传输附加请求头（如 Authorization）。
+	Headers map[string]string
 	Prefix  string
 	Enabled bool
 }
@@ -72,12 +82,7 @@ type Env func(string) string
 func Load(workspace string) (*Config, error) {
 	cfg := defaults()
 
-	home := os.Getenv("HAPPY_HOME")
-	if home == "" {
-		if h, err := os.UserHomeDir(); err == nil {
-			home = filepath.Join(h, ".happy")
-		}
-	}
+	home := homedir.Get()
 	if home != "" {
 		if err := applyFile(cfg, filepath.Join(home, "config.toml")); err != nil {
 			return nil, err
@@ -184,6 +189,7 @@ func defaults() *Config {
 		Subagent:       true,
 		MaxBudgetUSD:   0,
 		GoalMaxMinutes: 20,
+		MCPToolBudget:  4000,
 	}
 }
 
@@ -267,6 +273,15 @@ func setKey(cfg *Config, section, key, val, path string, ln int) error {
 			cur.Command = val
 		case "args":
 			cur.Args = parseArray(val)
+		case "url":
+			cur.URL = val
+		case "headers":
+			// 内联表：headers = { Authorization = "Bearer xxx" }
+			m, perr := parseInlineEnv(val)
+			if perr != nil {
+				return fmt.Errorf("%s:%d mcp.servers.headers 解析失败: %w", path, ln, perr)
+			}
+			cur.Headers = m
 		case "tool_prefix":
 			cur.Prefix = val
 		case "enabled":
@@ -360,6 +375,8 @@ func setKey(cfg *Config, section, key, val, path string, ln int) error {
 		cfg.Subagent = val == "true" || val == "1"
 	case "context.budget":
 		cfg.ContextBudget = atoiOr(cfg.ContextBudget, val)
+	case "context.mcp_tool_budget_tokens":
+		cfg.MCPToolBudget = atoiOr(cfg.MCPToolBudget, val)
 	default:
 		return fmt.Errorf("%s:%d 未知配置项 %q（检查拼写）", path, ln, full)
 	}

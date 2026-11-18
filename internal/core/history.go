@@ -29,6 +29,17 @@ func (h *History) Snapshot() []Message {
 	out := make([]Message, len(h.msgs))
 	for i, m := range h.msgs {
 		cp := m
+		if len(m.Images) > 0 {
+			// 深拷贝图片切片，避免 Snapshot 与原始历史共享底层数组
+			// （压缩/重建时会替换历史，共享会导致图片数据被意外修改）。
+			cp.Images = make([]ImagePart, len(m.Images))
+			for j, im := range m.Images {
+				cp.Images[j] = ImagePart{MediaType: im.MediaType, Data: im.Data}
+				if len(im.Data) > 0 {
+					cp.Images[j].Data = append([]byte(nil), im.Data...)
+				}
+			}
+		}
 		if len(m.ToolCalls) > 0 {
 			cp.ToolCalls = make([]ToolCall, len(m.ToolCalls))
 			copy(cp.ToolCalls, m.ToolCalls)
@@ -72,6 +83,12 @@ func (h *History) SetEstRatio(r float64) {
 // estimateMessage 是粗略 token 估算：英文 ~4 字符/token，中文按 1.5 倍计。
 func estimateMessage(m Message, ratio float64) int {
 	n := estimateText(m.Text)
+	// 图片的 token 成本与分辨率/模型有关，无法精确估算。这里给每张图一个保守的
+	// 固定估值（按"低分辨率图约 85 token、高约 1000+"取中间偏保守的 400），
+	// 目的是让压缩逻辑知道"这条消息不便宜"，避免误判为纯文本而漏压。
+	for range m.Images {
+		n += 400
+	}
 	for _, tc := range m.ToolCalls {
 		n += estimateText(tc.Name) + int(float64(len(tc.Args))/4)
 	}

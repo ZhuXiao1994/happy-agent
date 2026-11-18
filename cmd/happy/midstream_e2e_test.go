@@ -39,9 +39,9 @@ func TestE2EMidStreamDisconnect(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, bin, "--root", t.TempDir(), "--yolo", "写点东西")
+	cmd := exec.CommandContext(ctx, bin, "--workspace", t.TempDir(), "--yolo", "写点东西")
 	cmd.Env = append(os.Environ(),
-		"HAPPY_HOME="+t.TempDir(),
+		"HAPPY_TEST_HOME="+t.TempDir(),
 		"HAPPY_BASE_URL="+srv.URL, "HAPPY_MODEL=mock", "NO_COLOR=1")
 	out, _ := cmd.CombinedOutput()
 	s := string(out)

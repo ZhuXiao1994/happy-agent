@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -56,6 +57,20 @@ type fakeSession struct {
 	compactBefore, compactAfter int
 	compactChanged              bool
 	compactSummarized           bool
+	// /upload 测试用：记录最近一次收到的原始路径（验证大小写保留）。
+	lastUploadPaths []string
+	// /cd、/workspace 测试用（T5）。
+	wsRoot      string
+	wsChildren  []WorkspaceEntry
+	wsListErr   error
+	wsSwitchErr error
+	lastSwitch  string
+	// /mcp 测试用（T4）。
+	mcpStats       []MCPStatus
+	mcpToolInfos   []MCPToolInfo
+	mcpSetErr      error
+	lastMCPEnable  string
+	lastMCPEnabled bool
 }
 
 func (f *fakeSession) Run(ctx context.Context, text string) core.TurnResult {
@@ -166,6 +181,64 @@ func (f *fakeSession) Compact(ctx context.Context) (int, int, bool, bool) {
 	return f.compactBefore, f.compactAfter, f.compactChanged, f.compactSummarized
 }
 func (f *fakeSession) SessionStats() SessionStatsInfo { return SessionStatsInfo{} }
+
+// UploadAttachments 是 /upload 的测试桩：记录调用并把每个路径回报为"已注入文本"，
+// 供 repl_cmd_test 验证命令分发/参数大小写保留/多文件处理。
+func (f *fakeSession) UploadAttachments(paths []string) []UploadResult {
+	f.commands = append(f.commands, "Upload:"+strings.Join(paths, ","))
+	f.lastUploadPaths = append([]string(nil), paths...)
+	out := make([]UploadResult, 0, len(paths))
+	for _, p := range paths {
+		out = append(out, UploadResult{Path: p, Name: p, Kind: "text", Size: 3, Injected: true})
+	}
+	return out
+}
+
+// WorkspaceInfo / WorkspaceChildren / SwitchWorkspace（T5）。
+func (f *fakeSession) WorkspaceInfo() WorkspaceInfo {
+	name := ""
+	if f.wsRoot != "" {
+		name = filepath.Base(f.wsRoot)
+	}
+	return WorkspaceInfo{Root: f.wsRoot, Name: name}
+}
+func (f *fakeSession) WorkspaceChildren() ([]WorkspaceEntry, error) {
+	if f.wsListErr != nil {
+		return nil, f.wsListErr
+	}
+	return f.wsChildren, nil
+}
+func (f *fakeSession) SwitchWorkspace(path string) error {
+	f.commands = append(f.commands, "SwitchWorkspace:"+path)
+	f.lastSwitch = path
+	if f.wsSwitchErr != nil {
+		return f.wsSwitchErr
+	}
+	f.wsRoot = path
+	return nil
+}
+
+// MCP 运行时管理（T4）。
+func (f *fakeSession) MCPStatuses() []MCPStatus { return f.mcpStats }
+func (f *fakeSession) MCPTools(server string) []MCPToolInfo {
+	if server == "" {
+		return f.mcpToolInfos
+	}
+	out := make([]MCPToolInfo, 0)
+	for _, t := range f.mcpToolInfos {
+		if t.Server == server {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+func (f *fakeSession) MCPSetEnabled(server string, enabled bool) error {
+	f.commands = append(f.commands, fmt.Sprintf("MCPSetEnabled:%s=%v", server, enabled))
+	f.lastMCPEnable = server
+	f.lastMCPEnabled = enabled
+	return f.mcpSetErr
+}
+
 func (f *fakeSession) SetProviderDisabled(name string, disabled bool) error {
 	f.commands = append(f.commands, fmt.Sprintf("SetDisabled:%s=%v", name, disabled))
 	if f.disableErr != nil {

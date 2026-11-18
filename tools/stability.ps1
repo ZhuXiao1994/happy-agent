@@ -103,7 +103,7 @@ foreach ($task in $tasks) {
         & $task.Setup $ws
 
         $sw = [Diagnostics.Stopwatch]::StartNew()
-        $out = & $happy --root $ws --yolo $task.Prompt 2>&1 | Out-String
+        $out = & $happy --workspace $ws --yolo $task.Prompt 2>&1 | Out-String
         $sw.Stop()
         $sec = [math]::Round($sw.Elapsed.TotalSeconds, 1)
         $times += $sec

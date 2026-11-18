@@ -82,7 +82,7 @@ foreach ($cfg in @("off", "on")) {
             param($exe, $root, $f, $p, $hh, $ofile)
             $env:HAPPY_HOME = $hh
             $env:NO_COLOR = "1"
-            cmd /c "`"$exe`" --root `"$root`" --yolo $f `"$p`" > `"$ofile`" 2>&1"
+            cmd /c "`"$exe`" --workspace `"$root`" --yolo $f `"$p`" > `"$ofile`" 2>&1"
         } -ArgumentList $happy, $ws, $flag, $task, $homeDir, $outFile
         $sw = [Diagnostics.Stopwatch]::StartNew()
         # 缺陷（里程碑 156）：这里等的是 $proc，但上面启的是 Start-Job，

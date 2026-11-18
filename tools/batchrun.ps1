@@ -29,7 +29,7 @@ function Run-Task {
     }
 
     $sw = [Diagnostics.Stopwatch]::StartNew()
-    $out = & $happy --root $ws --yolo $Prompt 2>&1 | Out-String
+    $out = & $happy --workspace $ws --yolo $Prompt 2>&1 | Out-String
     $sw.Stop()
 
     $ok = & $Verify $ws $out

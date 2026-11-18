@@ -46,6 +46,7 @@ docs/
 | [09-mcp.md](design/09-mcp.md) | MCP 客户端、工具命名、描述长度控制、逆向扩展点 |
 | [10-roadmap.md](design/10-roadmap.md) | 六周排期、范围守门、基准任务、风险登记 |
 | [14-modes.md](design/14-modes.md) | plan / default / yolo / goal 四模式（`/mode` 切换）、模式×权限交叉 |
+| [18-attachments.md](design/18-attachments.md) | 外部文件上传（`/upload`）：类型判定、落盘、文本注入、越界读设计 |
 
 ### pojia/ — 破甲
 
@@ -65,7 +66,6 @@ docs/
 | [16-impl-architecture.md](acceptance/16-impl-architecture.md) | **实现架构与入口手册（代码为准）**：真实包结构、启动链路、调用关系、改哪找哪 |
 | [17-performance-baseline.md](acceptance/17-performance-baseline.md) | **性能基线**：context 热路径 benchmark 实测耗时/分配，供改动对比 |
 | [compaction-vs-dsh.md](acceptance/compaction-vs-dsh.md) | 上下文压缩实现与 DSH 的对比记录 |
-
 ## 技术栈一览
 
 > **实际实现（以代码为准）**：`go.mod` 只有模块声明，**零外部依赖**。

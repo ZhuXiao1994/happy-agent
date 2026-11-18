@@ -50,7 +50,7 @@ foreach ($cfg in @("off", "on")) {
         $job = Start-Job -ScriptBlock {
             param($exe, $root, $f, $p, $hh, $ofile)
             $env:HAPPY_HOME = $hh; $env:NO_COLOR = "1"
-            cmd /c "`"$exe`" --root `"$root`" --yolo $f `"$p`" > `"$ofile`" 2>&1"
+            cmd /c "`"$exe`" --workspace `"$root`" --yolo $f `"$p`" > `"$ofile`" 2>&1"
         } -ArgumentList $happy, $ws, $flag, $task, $homeDir, $outFile
         $sw = [Diagnostics.Stopwatch]::StartNew()
         $finished = $null -ne ($job | Wait-Job -Timeout $Timeout)

@@ -70,7 +70,7 @@ const (
 
 ### 3.1 工作区根与边界
 
-启动时确定 `WorkspaceRoot`（默认 cwd，可用 `--root` 指定）。
+启动时确定 `WorkspaceRoot`（默认 cwd，可用 `--workspace` 指定）。
 
 **边界由 `/perm` 控制在两档之间**（`14-modes.md` §3.1）：
 

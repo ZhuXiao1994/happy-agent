@@ -86,6 +86,79 @@ type Session interface {
 	Compact(ctx context.Context) (before, after int, changed, summarized bool)
 	// SessionStats 返回会话统计（轮/步/模型用时/工具用时/TTFT），供底栏展示。
 	SessionStats() SessionStatsInfo
+	// UploadAttachments 上传外部文件当输入（/upload，T8）。
+	//
+	// 对每个路径：校验→判类型→落盘到本会话附件目录→文本类读成文本注入历史。
+	// 文本类会作为一条 user 消息（含文件内容）追加进对话，下一轮模型可见；
+	// 图片/PDF/docx 等暂不支持的类型，返回明确分类让 REPL 提示"尚不支持"，不报错也不注入。
+	//
+	// 返回每个文件的结果（成功/不支持/失败+原因），REPL 据此逐条展示。
+	// 绝不因单个文件失败而中止其余文件；也绝不因读取工作区外文件而被 Guard 拦截——
+	// 上传本身就是"读工作区外文件"，这是它区别于 Read 工具的地方（见 docs/design/18）。
+	UploadAttachments(paths []string) []UploadResult
+	// WorkspaceInfo 返回当前工作区信息（/workspace、/cd、底栏显示用，T5）。
+	WorkspaceInfo() WorkspaceInfo
+	// WorkspaceChildren 列出当前工作区的一级子目录（/workspace 菜单用，T5）。
+	// 已按规则过滤隐藏目录 / .git / .happy；返回的 Path 是全绝对路径，
+	// Name 是目录名（展示用）。没有子目录时返回空切片而非错误。
+	WorkspaceChildren() ([]WorkspaceEntry, error)
+	// SwitchWorkspace 在运行时切换工作区（/cd、/workspace 共用，T5）。
+	//
+	// path 支持相对当前工作区与绝对路径；实现方负责校验存在且是目录、规范化成
+	// 绝对路径，并按新工作区**重建权限守卫 / 配置 / 会话存储 / repo map / 快照与
+	// undo 索引**，同时**清空当前对话、另开新会话文件**（决策 3：上下文不跟随）。
+	// 返回错误表示切换失败（此时保持原工作区不变）。
+	SwitchWorkspace(path string) error
+	// MCPStatuses 返回全部 MCP server 的状态（/mcp 列表，T4）。
+	MCPStatuses() []MCPStatus
+	// MCPTools 返回已注册的 MCP 工具清单；server 非空时只返回该 server 的（/mcp tools）。
+	MCPTools(server string) []MCPToolInfo
+	// MCPSetEnabled 运行时连接/断开一个 MCP server，并重建会话使工具立即生效
+	// （/mcp on|off <name>，T4）。返回错误表示失败（server 不存在/连接失败等）。
+	MCPSetEnabled(server string, enabled bool) error
+}
+
+// WorkspaceInfo 描述当前工作区（T5）。
+type WorkspaceInfo struct {
+	Root string // 工作区绝对路径
+	Name string // 末级目录名（展示用，如 "happy-agent"）
+}
+
+// WorkspaceEntry 是 /workspace 菜单里的一项（一级子目录，T5）。
+type WorkspaceEntry struct {
+	Name string // 目录名（展示用）
+	Path string // 绝对路径（切换用）
+}
+
+// MCPStatus 是一个 MCP server 的状态快照（/mcp 列表用，T4）。
+type MCPStatus struct {
+	Name       string // server 名
+	Configured bool   // 是否在配置里（恒 true，留作扩展）
+	Connected  bool   // 当前是否已连接
+	ToolCount  int    // 已注册的工具数（未连接为 0）
+	Error      string // 最近一次连接失败原因（成功为空）
+}
+
+// MCPToolInfo 是一个已注册的 MCP 工具（/mcp tools 展示用，T4）。
+type MCPToolInfo struct {
+	Server      string
+	Name        string
+	Description string
+	// Tokens 是该工具 description + schema 的估算 token（T3，预算剪枝依据）。
+	Tokens int
+	// Brief 表示该工具因超出描述总量预算被降级为"首句"省略显示（T3）。
+	Brief bool
+}
+
+// UploadResult 是单个文件的上传结果。
+type UploadResult struct {
+	Path     string // 原始路径（展示用）
+	Name     string // 文件名
+	Kind     string // 类型分类：text/image/pdf/office/unsupported（tui 层用字符串，避免依赖 attachments 包）
+	Size     int64  // 文件字节数
+	Stored   string // 落盘路径（成功落盘时非空）
+	Injected bool   // 是否已作为文本注入对话
+	Err      string // 失败原因（成功时为空）；unsupported 类型也通过此字段给出说明
 }
 
 // SessionStatsInfo 是会话级累计统计（对应 DSH「会话统计」面板）。
@@ -606,6 +679,8 @@ func (r *REPL) syncBarStatic() {
 	r.bar.Mode = r.Sess.Mode()
 	r.bar.Pojia = r.Sess.Pojia()
 	r.bar.Boundary = r.Sess.Boundary()
+	// 当前工作区（T5）：底栏显示目录名，便于随时确认在哪个目录干活。
+	r.bar.Workspace = r.Sess.WorkspaceInfo().Name
 	// 思考深度：优先用户用 /think 设置的真实值；未设置时从模型名派生一个合理默认。
 	if lv := r.Sess.Thinking(); lv != "" {
 		r.bar.Thinking = lv
@@ -938,6 +1013,29 @@ func (r *REPL) handleCommand(cmd string) bool {
 		}
 		r.out.Flush()
 
+	case "/cd":
+		// 运行时切换工作区（T5）。参数走带引号解析（同 /upload），
+		// 支持含空格的 Windows 路径与相对/绝对路径。
+		r.cdFlow(parseQuotedArgs(cmd))
+		r.out.Flush()
+
+	case "/workspace":
+		// 无参：列出当前工作区的一级子目录供 ↑↓ 选择切换（T5）。
+		// 带参：等价于 /cd <path>（方便 /workspace ../other 这类用法）。
+		if args := parseQuotedArgs(cmd); len(args) > 0 {
+			r.cdFlow(args)
+		} else {
+			r.workspaceSelectFlow()
+		}
+		r.out.Flush()
+
+	case "/upload":
+		// 外部文件上传（T8）。注意：路径必须用 parts[1:] 原始值，
+		// 用**原始命令串**自己做带引号的参数解析（不能用 parts[1:]，那是按空格
+		// 硬切的，会把 `"C:\a b\x.png"` 切成碎片、引号也带进路径）。见 parseQuotedArgs。
+		r.uploadFlow(parseQuotedArgs(cmd))
+		r.out.Flush()
+
 	case "/mode":
 		if arg == "" {
 			// 里程碑 188：无参 /mode 改成和 /provider 一样的交互菜单——
@@ -981,6 +1079,10 @@ func (r *REPL) handleCommand(cmd string) bool {
 
 	case "/provider":
 		r.handleProvider(parts)
+		r.out.Flush()
+
+	case "/mcp":
+		r.handleMCP(cmd, parts)
 		r.out.Flush()
 
 	case "/perm":
@@ -1058,6 +1160,185 @@ func (r *REPL) handleCommand(cmd string) bool {
 //	/provider add <名字>      交互式新增（base_url / model / key 或 key_env）
 //	/provider rm <名字>       删除（不能删当前在用的）
 //
+// parseQuotedArgs 从一条完整命令串里解析出"命令名之后的参数"，
+// 支持双引号包裹含空格的路径（Windows 路径常见）。
+//
+// 例：`/upload "C:\Users\a b\x.png" notes.txt`
+//
+//	→ ["C:\Users\a b\x.png", "notes.txt"]
+//
+// 规则（简化的 shell 式解析）：
+//   - 跳过命令名（第一个空白前）；
+//   - 双引号内的空白不切分，引号本身不进结果；
+//   - 支持连续多个参数；空参数丢弃；
+//   - 未闭合的引号（用户漏写右引号）→ 把剩余整段当作一个参数（尽量容错）。
+//
+// 为什么需要它：`strings.Fields` 按空白硬切，会把带空格的引号路径切碎、
+// 且把引号当普通字符留在路径里（2026-11-18 实测：`/upload "C:\...\图片.png"`
+// 被当成 `...\build\"C:\...\图片.png"`，报"无法访问"）。
+func parseQuotedArgs(cmd string) []string {
+	s := cmd
+	// 跳过命令名（到第一个空白）。
+	i := 0
+	for i < len(s) && s[i] != ' ' && s[i] != '\t' {
+		i++
+	}
+	var out []string
+	var cur strings.Builder
+	inQuote := false
+	flush := func() {
+		if cur.Len() > 0 {
+			out = append(out, cur.String())
+			cur.Reset()
+		}
+	}
+	for ; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case c == '"':
+			inQuote = !inQuote // 切换引号态，引号本身不加入
+		case (c == ' ' || c == '\t') && !inQuote:
+			flush() // 引号外的空白 → 切分
+		default:
+			cur.WriteByte(c)
+		}
+	}
+	flush()
+	return out
+}
+
+// uploadFlow 处理 /upload <路径> [路径2 ...]（外部文件上传，T8）。
+
+// 文案与分工：真正的落盘/判类型/注入逻辑在 Session.UploadAttachments（cmd/happy/live.go）；
+// 这里只负责：① 解析参数（保留原始大小写）；② 调 Session；③ 逐条把结果展示给用户。
+//
+// 展示规则（对每个文件一行）：
+//   - 文本类且已注入：✓ 已上传并加入对话：<名>（<大小>）
+//   - 其它类型（图片/PDF/Office/不支持）：提示"已落盘但暂不支持"，给出路径
+//   - 失败：✗ 原因
+//
+// 无参时打印用法。所有输出都走 r.out（备用屏下由 screenWriter 接管）。
+func (r *REPL) uploadFlow(paths []string) {
+	if len(paths) == 0 {
+		fmt.Fprintln(r.out, i18n.T("upload.usage"))
+		return
+	}
+	// paths 已由 parseQuotedArgs 解析好（支持带引号含空格的路径、多文件）。
+	results := r.Sess.UploadAttachments(paths)
+	success, skipped := 0, 0
+	for _, res := range results {
+		name := res.Name
+		if name == "" {
+			name = res.Path
+		}
+		switch {
+		case res.Injected:
+			success++
+			fmt.Fprintf(r.out, "%s\n", style.FG(style.Accent,
+				i18n.Tf("upload.ok", name, humanBytes(res.Size))))
+		case res.Err != "":
+			skipped++
+			// unsupported 类型（已落盘）与真正失败的区分：Err 里已写明原因，直接展示。
+			fmt.Fprintf(r.out, "%s\n", style.FG(style.Muted,
+				i18n.Tf("upload.skip", name, res.Err)))
+		}
+	}
+	if success > 0 {
+		fmt.Fprintln(r.out, style.FG(style.Accent, i18n.Tf("upload.summary", success)))
+	}
+	_ = skipped
+	r.drawBar() // 上下文用量可能变化（注入了一条消息），刷新底栏
+}
+
+// cdFlow 处理 /cd <path> 与 /workspace <path>（T5 运行时切换工作区）。
+//
+//   - 无参：打印当前工作区（等价 pwd，操作者拍板"无参 /cd = 打印当前工作区"）；
+//   - 带参：交给 Sess.SwitchWorkspace 校验（存在且是目录、相对/绝对均可），
+//     成功后清空对话、按新工作区重建一切，并刷新底栏/欢迎信息式的提示。
+//
+// 参数这里只取第一个（多给的忽略），因为切换目标只可能是一个目录。
+func (r *REPL) cdFlow(args []string) {
+	if len(args) == 0 {
+		info := r.Sess.WorkspaceInfo()
+		fmt.Fprintf(r.out, "%s\n", style.FG(style.Accent, i18n.Tf("ws.current", info.Root)))
+		r.out.Flush()
+		return
+	}
+	r.applySwitchWorkspace(args[0])
+}
+
+// workspaceSelectFlow 是无参 /workspace 的交互菜单（T5）：
+// 列出当前工作区的一级子目录，↑↓ 选择后切换过去；不可用则退化为数字选择，
+// 与 /mode、/provider、/pojia 完全同一套。
+func (r *REPL) workspaceSelectFlow() {
+	entries, err := r.Sess.WorkspaceChildren()
+	if err != nil {
+		fmt.Fprintf(r.out, "%s\n", style.FG(style.Error, i18n.Tf("ws.list_failed", err.Error())))
+		r.out.Flush()
+		return
+	}
+	if len(entries) == 0 {
+		info := r.Sess.WorkspaceInfo()
+		fmt.Fprintf(r.out, "%s\n", style.FG(style.Muted, i18n.Tf("ws.no_children", info.Root)))
+		fmt.Fprintf(r.out, "%s\n", style.FG(style.Muted, i18n.T("ws.hint_cd")))
+		r.out.Flush()
+		return
+	}
+	opts := make([]string, len(entries))
+	for i, e := range entries {
+		opts[i] = e.Name
+	}
+	info := r.Sess.WorkspaceInfo()
+	if idx, ok := r.menu(i18n.Tf("ws.title", info.Root), opts, 0); ok {
+		r.applySwitchWorkspace(entries[idx].Path)
+		return
+	}
+	// 兜底：数字选择（与 /provider 同一方式）。
+	fmt.Fprintf(r.out, "%s\n", i18n.Tf("ws.current", info.Root))
+	for i, e := range entries {
+		fmt.Fprintf(r.out, "%d) %s\n", i+1, e.Name)
+	}
+	fmt.Fprint(r.out, style.FG(style.Muted, i18n.T("ws.pick_num")))
+	r.out.Flush()
+	var ans string
+	if err := r.readAnswer(&ans); err != nil {
+		return
+	}
+	n := strings.TrimSpace(ans)
+	v, convErr := strconv.Atoi(n)
+	if convErr != nil || v < 1 || v > len(entries) {
+		fmt.Fprintln(r.out, style.FG(style.Muted, i18n.T("ws.cancelled")))
+		r.out.Flush()
+		return
+	}
+	r.applySwitchWorkspace(entries[v-1].Path)
+}
+
+// applySwitchWorkspace 执行一次工作区切换并给出反馈（cdFlow / workspaceSelectFlow 共用）。
+//
+// 切换成功后：底栏与备用屏状态栏按新工作区刷新；上下文用量归零（对话已清空）。
+// 失败时只报错，保持原工作区不变。
+func (r *REPL) applySwitchWorkspace(path string) {
+	if err := r.Sess.SwitchWorkspace(path); err != nil {
+		fmt.Fprintf(r.out, "%s\n", style.FG(style.Error, i18n.Tf("ws.switch_failed", err.Error())))
+		r.out.Flush()
+		return
+	}
+	info := r.Sess.WorkspaceInfo()
+	fmt.Fprintf(r.out, "%s\n", style.FG(style.Accent, i18n.Tf("ws.switched", info.Root)))
+	fmt.Fprintln(r.out, style.FG(style.Muted, i18n.T("ws.context_cleared")))
+	// 对话已清空：底栏上下文用量/吞吐归零，并按新工作区刷新静态字段与底栏。
+	r.bar.ContextUsed = 0
+	r.bar.TokPerSec = 0
+	r.syncBarStatic()
+	if r.scr != nil {
+		r.scr.status = r.screenStatusText()
+	}
+	r.drawBar()
+	r.out.Flush()
+	r.render()
+}
+
 // applyMode 是切换模式的统一入口（带参 /mode 与菜单选择都走这里）。
 // extra 是 /mode goal 后面跟着的判据词（可为空）。
 func (r *REPL) applyMode(mode string, extra []string) {
@@ -1765,8 +2046,198 @@ func (r *REPL) handleProvider(parts []string) {
 	}
 }
 
-// providerActions 对一个选中的 provider 弹出二级操作菜单（里程碑 187）。
+// handleMCP 处理 /mcp 命令族（T4，docs/09 §5）。
 //
+//	/mcp                 列出全部 server 及状态（菜单可选 server 查看工具/开关）
+//	/mcp list|status     同上，纯文本
+//	/mcp tools [server]  列出已注册的 MCP 工具（可选只看某 server）
+//	/mcp on|enable <s>   运行时连接并注册该 server 的工具
+//	/mcp off|disable <s> 运行时断开并移除该 server 的工具
+//
+// 设计：开关走 Sess.MCPSetEnabled，内部重建会话让工具立即对下一轮生效。
+func (r *REPL) handleMCP(cmd string, parts []string) {
+	sub := ""
+	if len(parts) > 1 {
+		sub = strings.ToLower(parts[1])
+	}
+	switch sub {
+	case "":
+		// 无参：列出状态 + 弹菜单（选 server 看工具/开关）。空列表则提示。
+		stats := r.Sess.MCPStatuses()
+		if len(stats) == 0 {
+			fmt.Fprintln(r.out, style.FG(style.Muted, i18n.T("mcp.none_configured")))
+			return
+		}
+		r.mcpSelectFlow(stats)
+
+	case "list", "status", "ls":
+		r.printMCPStatuses(r.Sess.MCPStatuses())
+
+	case "tools", "tool":
+		filter := ""
+		if len(parts) > 2 {
+			filter = parts[2]
+		}
+		r.printMCPTools(filter)
+
+	case "on", "enable":
+		if len(parts) < 3 {
+			fmt.Fprintln(r.out, i18n.T("mcp.usage_on"))
+			return
+		}
+		r.applyMCPEnabled(parts[2], true)
+
+	case "off", "disable":
+		if len(parts) < 3 {
+			fmt.Fprintln(r.out, i18n.T("mcp.usage_off"))
+			return
+		}
+		r.applyMCPEnabled(parts[2], false)
+
+	default:
+		fmt.Fprintln(r.out, i18n.T("mcp.usage"))
+	}
+}
+
+// printMCPStatuses 打印全部 MCP server 状态（/mcp list）。
+func (r *REPL) printMCPStatuses(stats []MCPStatus) {
+	if len(stats) == 0 {
+		fmt.Fprintln(r.out, style.FG(style.Muted, i18n.T("mcp.none_configured")))
+		return
+	}
+	fmt.Fprintln(r.out, style.FG(style.Accent, i18n.T("mcp.list_header")))
+	for _, s := range stats {
+		var state string
+		switch {
+		case s.Connected:
+			state = style.FG(style.ToolDone, i18n.Tf("mcp.state_connected", s.ToolCount))
+		case s.Error != "":
+			state = style.FG(style.Error, i18n.Tf("mcp.state_failed", s.Error))
+		default:
+			state = style.FG(style.Muted, i18n.T("mcp.state_disabled"))
+		}
+		fmt.Fprintf(r.out, "  %-16s %s\n", s.Name, state)
+	}
+}
+
+// printMCPTools 打印已注册的 MCP 工具（/mcp tools [server]）。
+func (r *REPL) printMCPTools(filter string) {
+	tools := r.Sess.MCPTools(filter)
+	if len(tools) == 0 {
+		if filter != "" {
+			fmt.Fprintln(r.out, style.FG(style.Muted, i18n.Tf("mcp.no_tools_for", filter)))
+		} else {
+			fmt.Fprintln(r.out, style.FG(style.Muted, i18n.T("mcp.no_tools")))
+		}
+		return
+	}
+	fmt.Fprintln(r.out, style.FG(style.Accent, i18n.Tf("mcp.tools_header", len(tools))))
+	for _, t := range tools {
+		// token 估算 + 降级标记（T3）：被预算剪枝降级的工具显式标出，否则用户
+		// 会疑惑"为什么这个工具的描述只剩一句话"。
+		tag := ""
+		if t.Tokens > 0 {
+			tag = fmt.Sprintf("  ~%dtok", t.Tokens)
+		}
+		if t.Brief {
+			tag += "  " + i18n.T("mcp.brief_tag")
+		}
+		fmt.Fprintf(r.out, "  %s%s\n", style.FG(style.User, t.Name), style.FG(style.Muted, tag))
+		// 描述已由桥接层截断（descMax），这里原样展示。
+		fmt.Fprintf(r.out, "      %s\n", style.FG(style.Muted, t.Description))
+	}
+}
+
+// applyMCPEnabled 执行一次 /mcp on|off 并反馈结果。
+func (r *REPL) applyMCPEnabled(name string, on bool) {
+	if err := r.Sess.MCPSetEnabled(name, on); err != nil {
+		fmt.Fprintf(r.out, "%s\n", style.FG(style.Error, i18n.Tf("mcp.set_failed", err.Error())))
+		return
+	}
+	if on {
+		fmt.Fprintf(r.out, "%s\n", style.FG(style.Accent, i18n.Tf("mcp.enabled", name)))
+	} else {
+		fmt.Fprintf(r.out, "%s\n", style.FG(style.Accent, i18n.Tf("mcp.disabled", name)))
+	}
+	r.out.Flush()
+}
+
+// mcpSelectFlow 是 /mcp 无参时的交互菜单：列 server，选中后弹二级操作
+// （查看工具 / 连接或断开）。整行模式退化为数字选择，与 /provider 同套。
+func (r *REPL) mcpSelectFlow(stats []MCPStatus) {
+	opts := make([]string, len(stats))
+	for i, s := range stats {
+		mark := "  "
+		st := i18n.T("mcp.state_disabled")
+		if s.Connected {
+			mark = "* "
+			st = i18n.Tf("mcp.state_connected", s.ToolCount)
+		} else if s.Error != "" {
+			st = i18n.T("mcp.state_failed_short")
+		}
+		opts[i] = fmt.Sprintf("%s%-16s %s", mark, s.Name, st)
+	}
+	if idx, ok := r.menu(i18n.T("mcp.select_title"), opts, 0); ok {
+		r.mcpActions(stats[idx])
+		return
+	}
+	// 兜底：数字选择。
+	r.printMCPStatuses(stats)
+	fmt.Fprint(r.out, style.FG(style.Muted, i18n.Tf("mcp.pick_num", len(stats))))
+	r.out.Flush()
+	var ans string
+	if err := r.readAnswer(&ans); err != nil {
+		return
+	}
+	ans = strings.TrimSpace(ans)
+	if ans == "" {
+		return
+	}
+	n, err := strconv.Atoi(ans)
+	if err != nil || n < 1 || n > len(stats) {
+		fmt.Fprintln(r.out, style.FG(style.Muted, i18n.T("mcp.cancelled")))
+		return
+	}
+	r.mcpActions(stats[n-1])
+}
+
+// mcpActions 对一个选中的 server 弹二级操作菜单。
+func (r *REPL) mcpActions(s MCPStatus) {
+	var opts []string
+	opts = append(opts, i18n.T("mcp.act_view_tools"))
+	if s.Connected {
+		opts = append(opts, i18n.T("mcp.act_disable"))
+	} else {
+		opts = append(opts, i18n.T("mcp.act_enable"))
+	}
+	if idx, ok := r.menu(i18n.Tf("mcp.act_title", s.Name), opts, 0); ok {
+		r.applyMCPAction(s, idx)
+		return
+	}
+	// 兜底：数字选择。
+	for i, o := range opts {
+		fmt.Fprintf(r.out, "%d) %s\n", i+1, o)
+	}
+	fmt.Fprint(r.out, style.FG(style.Muted, i18n.T("mcp.pick_num2")))
+	r.out.Flush()
+	var ans string
+	if err := r.readAnswer(&ans); err != nil {
+		return
+	}
+	if n, err := strconv.Atoi(strings.TrimSpace(ans)); err == nil && n >= 1 && n <= len(opts) {
+		r.applyMCPAction(s, n-1)
+	}
+}
+
+// applyMCPAction 执行二级菜单的选择：0=查看工具，1=连接/断开。
+func (r *REPL) applyMCPAction(s MCPStatus, idx int) {
+	if idx == 0 {
+		r.printMCPTools(s.Name)
+		return
+	}
+	r.applyMCPEnabled(s.Name, !s.Connected)
+}
+
 //  1. 启用/禁用   2. 编辑   3. 删除   4. 切换为当前（若尚非当前）
 //
 // 这就是"选中一个 provider → 回车 → 弹操作菜单"的维护闭环。
