@@ -62,6 +62,9 @@ func (s *Store) CleanSessions(r SessionRetention) (int, int64, error) {
 			freed += info.Size()
 		}
 		if rmErr := os.Remove(p); rmErr == nil || os.IsNotExist(rmErr) {
+			// 连带删除该会话的附件目录（T7/T8 上传落盘），避免自动清理留下孤儿文件。
+			// 附件目录名 = 会话 id（见 DeleteSessions / live.go UploadAttachments）。
+			_ = os.RemoveAll(s.attachmentsDir(e.ID))
 			removed++
 			continue
 		}

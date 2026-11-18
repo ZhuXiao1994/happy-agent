@@ -77,7 +77,7 @@ func runForcedToolCall(t *testing.T, tool, args string, extraFlags ...string) st
 	cmd.Env = append(os.Environ(),
 		"HAPPY_BASE_URL="+srv.URL,
 		"HAPPY_MODEL=mock",
-		"HAPPY_HOME="+t.TempDir(),
+		"HAPPY_TEST_HOME="+t.TempDir(),
 		"NO_COLOR=1",
 	)
 	out, _ := cmd.CombinedOutput()

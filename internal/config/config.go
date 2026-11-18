@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+
+	"happy-agent/internal/homedir"
 )
 
 // Config 是合并后的最终配置。
@@ -72,12 +74,7 @@ type Env func(string) string
 func Load(workspace string) (*Config, error) {
 	cfg := defaults()
 
-	home := os.Getenv("HAPPY_HOME")
-	if home == "" {
-		if h, err := os.UserHomeDir(); err == nil {
-			home = filepath.Join(h, ".happy")
-		}
-	}
+	home := homedir.Get()
 	if home != "" {
 		if err := applyFile(cfg, filepath.Join(home, "config.toml")); err != nil {
 			return nil, err

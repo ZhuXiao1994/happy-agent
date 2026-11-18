@@ -12,7 +12,7 @@ import (
 // 用户设的 high 静默失效。这里模拟"设置 → 落盘 → 新进程读取"。
 func TestThinkingPersistence(t *testing.T) {
 	home := t.TempDir()
-	t.Setenv("HAPPY_HOME", home)
+	setTestHome(t, home)
 
 	if got := loadThinking(); got != "" {
 		t.Fatalf("初始应为空（默认），实际 %q", got)
@@ -40,7 +40,7 @@ func TestThinkingPersistence(t *testing.T) {
 // TestLoadThinkingRejectsInvalid 验证历史脏值不污染请求。
 func TestLoadThinkingRejectsInvalid(t *testing.T) {
 	home := t.TempDir()
-	t.Setenv("HAPPY_HOME", home)
+	setTestHome(t, home)
 
 	cases := []struct {
 		content string

@@ -6,6 +6,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -73,10 +74,32 @@ func (c *Client) Caps() llm.Caps {
 }
 
 type wireMessage struct {
-	Role       string         `json:"role"`
-	Content    string         `json:"content,omitempty"`
+	Role string `json:"role"`
+	// Content 可以是：
+	//   - string：纯文本（绝大多数消息）；
+	//   - []wireContentPart：多模态消息（文本段 + 图片段，T7 图片上传）。
+	// 用 any 承载，序列化时 string 原样输出、切片输出为数组——
+	// 这样对"不支持多模态"的现有行为零影响（纯文本仍是 string）。
+	Content    any            `json:"content,omitempty"`
 	ToolCalls  []wireToolCall `json:"tool_calls,omitempty"`
 	ToolCallID string         `json:"tool_call_id,omitempty"`
+}
+
+// wireContentPart 是多模态 content 数组的一段。
+//
+// 文本段：{type:"text", text:"..."}
+// 图片段：{type:"image_url", image_url:{url:"data:image/png;base64,..."}}
+// （OpenAI 兼容协议的标准形态，DeepSeek/多数网关一致。）
+type wireContentPart struct {
+	Type     string        `json:"type"`
+	Text     string        `json:"text,omitempty"`
+	ImageURL *wireImageURL `json:"image_url,omitempty"`
+}
+
+type wireImageURL struct {
+	URL string `json:"url"`
+	// Detail 可选：low/high/auto。留空由服务端决定。
+	Detail string `json:"detail,omitempty"`
 }
 
 type wireToolCall struct {
@@ -153,7 +176,7 @@ func toWireMessages(system string, msgs []core.Message) []wireMessage {
 	for _, m := range msgs {
 		switch m.Role {
 		case core.RoleUser:
-			out = append(out, wireMessage{Role: "user", Content: m.Text})
+			out = append(out, wireMessage{Role: "user", Content: userContent(m)})
 		case core.RoleAssistant:
 			wm := wireMessage{Role: "assistant", Content: m.Text}
 			for _, tc := range m.ToolCalls {
@@ -176,6 +199,37 @@ func toWireMessages(system string, msgs []core.Message) []wireMessage {
 		}
 	}
 	return out
+}
+
+// userContent 把一条 user 消息转成 wire content：
+//   - 无图片 → 纯字符串（与原行为完全一致）；
+//   - 有图片 → []wireContentPart（文本段在前，图片段在后），OpenAI 多模态标准形态。
+//
+// 图片以 data URL 内联（base64），不依赖外部可访问 URL——因为用户上传的是本地文件。
+func userContent(m core.Message) any {
+	if len(m.Images) == 0 {
+		return m.Text
+	}
+	parts := make([]wireContentPart, 0, len(m.Images)+1)
+	if m.Text != "" {
+		parts = append(parts, wireContentPart{Type: "text", Text: m.Text})
+	}
+	for _, im := range m.Images {
+		mt := im.MediaType
+		if mt == "" {
+			mt = "image/png"
+		}
+		dataURL := "data:" + mt + ";base64," + base64.StdEncoding.EncodeToString(im.Data)
+		parts = append(parts, wireContentPart{
+			Type:     "image_url",
+			ImageURL: &wireImageURL{URL: dataURL},
+		})
+	}
+	// 若只有图片没有文本，也补一个空文本段——某些服务端要求至少一个 text 段。
+	if len(parts) == 0 || (len(m.Images) > 0 && m.Text == "") {
+		parts = append([]wireContentPart{{Type: "text", Text: ""}}, parts...)
+	}
+	return parts
 }
 
 // Stream 发起流式请求。
@@ -633,6 +687,12 @@ func bodyHint(body string) string {
 		return "排查：鉴权失败。检查 api_key 是否正确、是否过期"
 	case containsAny(l, "rate limit", "too many requests"):
 		return "排查：触发限流。稍后重试或降低频率"
+	case containsAny(l, "image", "vision", "multimodal", "image_url", "does not support image",
+		"not support image", "text-only", "text only"):
+		// T7 图片降级：当前模型不支持视觉输入时，明确告诉用户换模型，而不是让它
+		// 反复尝试"用脚本读像素"（那会触发一串权限确认，像卡死）。
+		return "排查：**当前模型可能不支持图片输入**（视觉/多模态）。请换一个支持视觉的模型，" +
+			"或移除图片改用文字描述——不要试图用 Bash 脚本逐像素读图。"
 	case containsAny(l, "invalid_request_error", "invalid parameter", "malformed"):
 		return "排查：请求参数不合法。可能是该 provider 不支持某个字段，或 tool 定义格式不符"
 	}

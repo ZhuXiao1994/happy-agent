@@ -1,0 +1,400 @@
+# TODO · 待处理事项（新建）
+
+> **状态：新建（2026-11-18 建立）**。本文件用于登记"讨论中提出、尚未决定是否处理"的事项。
+> 记录原则：先记事实与判断依据，不预设结论；处理与否由操作者决定。
+> 处理完一项，在本项末尾标 ✓ 已完成 + 指向对应提交，不要删条目。
+>
+> 与处置相关的既有文档：
+> - 功能/安全/可靠性现状 → [`acceptance/15-acceptance.md`](acceptance/15-acceptance.md)
+> - MCP 设计与实现边界 → [`design/09-mcp.md`](design/09-mcp.md)
+> - 上下文压缩 → [`design/04-context.md`](design/04-context.md)
+
+---
+
+## 事项一览
+
+| # | 事项 | 类型 | 证据强度 | 状态 |
+|---|---|---|---|---|
+| T1 | 内存"体感"缓慢消失，疑似 TUI 行缓冲无上限 | 潜在内存泄漏 | 🟡 仅体感，未复现 | 待定（搁置） |
+| T2 | MCP 缺 Streamable HTTP 远程传输 | 功能缺口（规划内） | 🟢 代码确认 | 待定 |
+| T3 | MCP 缺工具描述总量预算控制 | 功能缺口（规划内） | 🟢 代码确认 | 待定 |
+| T4 | MCP 缺 `/mcp` 运行时命令族 | 功能缺口（规划内） | 🟢 代码确认 | 待定 |
+| T5 | 缺 `/cd` 与 `/workspace` 运行时切换工作区 | 体验改进（新功能） | 🟢 需求明确 | 待定 |
+| T6 | 破甲提示词分类 / 精简提速 | 已否决 | — | ✅ 保留现状 |
+| T7 | 图片上传（多模态输入） | 功能缺口（架构级） | 🟢 代码确认 | ✅ 已实现 |
+| T8 | 外部文件上传（B：传外部文件当输入） | 功能缺口 | 🟢 代码确认 | 🟡 文本类已实现（图片/文档待后续） |
+| T9 | 数据根固定 `~/.happy`、移除 HAPPY_HOME | 架构调整 | 🟢 已实现 | ✅ 已实现 |
+| T10 | e2e `TestDeniedWriteDoesNotCrash` 既有失败 | 既有缺陷（非本次引入） | 🟢 已用 stash 验证 | 待定 |
+
+---
+
+## T1 · 内存"体感"缓慢消失（疑似 TUI 行缓冲无上限）
+
+### 现象（操作者陈述，2026-11-18）
+- 使用某个工具（记于讨论中：DSH）时，**体感**电脑可用内存慢慢消失。
+- **任务管理器中找不到对应的进程**，无法定位到具体是哪个进程在涨。
+- 因此本条**只是体感，尚未有实测证据**；是否真的存在泄漏、以及是否与 happy-agent 有关，均未确认。
+
+### 讨论时的初步判断（来自代码阅读，非实测）
+被怀疑的来源，按可疑度排序：
+
+1. **`internal/tui/screen.go` 的输出行缓冲 `screen.lines` 无上限**（最可疑）
+   - `appendLine`（screen.go:116）与 `write`（screen.go:123）、`flushCurLine`（screen.go:139）
+     都是 `s.lines = append(s.lines, ...)`，**没有任何上限/淘汰**。
+   - 含义：整场会话每输出一行就永久驻留内存。**压缩只作用于 `core.History`，管不到 TUI 行缓冲。**
+   - 长会话 / 大量输出（长文件、长日志）时，进程 RSS 会随输出量缓慢爬升，退出才释放。
+   - 注：注释明确写"lines 是输出区的完整行缓冲（含历史）"——**这是有意的设计（为了能 PgUp 翻历史），
+     不是 bug**；但代价是无界增长。
+
+2. **`longmem_test.go` 存在测试盲区**
+   - 现有内存增长测试只覆盖 **core 层 `History`**（100 轮堆内存不线性增长），
+     **完全没有测 TUI 层 `screen.lines`**。
+   - 所以"测试全绿"不能推出"TUI 缓冲也有界"——属于项目文档反复警示的"测了一条路径、漏了另一条"。
+
+3. **常驻而非增长型：MCP 子进程**
+   - 每个启用的 MCP server 是常驻子进程（node/npx 几十~上百 MB）。这部分一起就占，不随会话增长。
+   - 与"慢慢消失"不是同一形态，但若挂了多个 server，会稳定吃一大块。
+
+### 已验证健康、**不是**本项来源的路径
+- Agent 对话历史 `core.History`：80% 触发 MicroCompact + 摘要压缩，有界。
+- 会话落盘 `session/store.go:100`：`O_APPEND` 流式追加 JSONL，一次一条，不常驻内存。
+- MCP 连接生命周期：`defer Close` + `killTree`，退出杀进程树。
+
+### 待确认（阻塞处理的前提）
+- [ ] 体感是哪个进程在涨？任务管理器找不到 → 需要在目标工具运行时用
+      `Get-Process | Sort-Object WS -Descending | Select -First 10` 或 Process Explorer
+      观察一段时间，确认是否有进程 RSS 持续爬升。
+- [ ] 若确认为 happy-agent 本进程：用 Go pprof（`net/http/pprof` 或 `runtime.ReadMemStats` 采样）
+      抓 heap profile，确认增长是否落在 `screen.lines`。
+- [ ] 若为 DSH：**DSH 与 happy-agent 是两个独立进程，慢泄露源可能不同**，不能把 DSH 的账直接算到 happy 头上。
+
+### 若将来要处理，候选修法（先不动手）
+- 给 `screen.lines` 加软上限（如保留最近 N 行，超出丢弃最老），翻页视窗按淘汰后的缓冲算。
+- 用 `frame_play_test.go` 的帧播放器断言"超过上限后最老的行被丢弃、翻页窗口仍正确"。
+- 补一条 **TUI 层**内存上界测试，堵住 `longmem_test.go` 的盲区。
+
+### 状态
+**待定（搁置）**。操作者决定：先记录，讨论完再看情况处理。证据强度不足以直接动手。
+
+---
+
+## T2 · MCP 缺 Streamable HTTP 远程传输
+
+- **设计承诺**：`design/09-mcp.md` §2 列 Streamable HTTP 为 P1（远程服务）。
+- **实际**：`internal/mcp/client.go` 只实现 stdio（`exec.Command` + stdin/stdout pipe）。
+- **影响**：只能接本地子进程 server，接不了远程 MCP 服务。
+- **证据强度**：🟢 代码确认（client.go 无 HTTP 传输路径）。
+- **状态**：待定。优先级最低（只有需要接远程 server 才需要）。
+
+---
+
+## T3 · MCP 缺工具描述总量预算控制
+
+- **设计承诺**：`design/09-mcp.md` §5 —— 统计所有 MCP 工具 schema token 总和，
+  超预算（默认 4000 token）时按"被提及过"优先保留、其余截断。
+- **实际**：`internal/mcp/bridge.go` 只做**单条描述截断**（`descMax`，默认 400 字符），
+  **没有总量预算、没有优先级策略**。
+- **影响**：接 3+ 个 server 时可能吃爆上下文预算（文档 §5 自称这是"MCP 集成第一号实际问题"）。
+- **证据强度**：🟢 代码确认。
+- **状态**：待定。
+
+---
+
+## T4 · MCP 缺 `/mcp` 运行时命令族
+
+- **设计承诺**：`design/09-mcp.md` §4/§5 —— `/mcp on <name>`、`/mcp tools`、`/mcp enable <server>`。
+- **实际**：仓库内**无任何 `/mcp` 命令实现**（grep 未命中命令表）。开关 server 只能改配置重启。
+- **影响**：运行时无法开关 server、无法查看已注册的 MCP 工具列表。
+- **证据强度**：🟢 代码确认。
+- **状态**：待定。三项中投入产出最高（复用现有菜单框架，改动最小）。
+
+---
+
+## T5 · 以 workspace 为核心：去掉 `--root`，新增 `/cd` 与 `/workspace` 运行时切换
+
+> **状态：讨论定稿中（规格已定，未实现）**。以下"决策"三条已由操作者 2026-11-18 拍板；
+> "实现规格"是基于决策给出的设计稿，仍属讨论，未动代码。
+
+### 一、背景（痛点，操作者陈述）
+- 打包的项目都平铺在一个目录下，每次都要 cd 进子目录再执行 happy，不方便。
+- 期望：在某个目录直接起 happy，**运行中**用命令切换工作目录，不必反复退出重开。
+
+### 二、已拍板的决策（操作者 2026-11-18）
+1. **去掉 `--root` / "root" 概念，统一以 `workspace` 为核心。**
+   - 代码里的 root 术语、`--root` 旗标、`--root=` 一律删除/改名。
+   - 内部仍有一个"当前 workspace 路径"，但对外只叫 workspace，不再是启动期固定、只能靠参数指定的 root。
+2. **`/cd` 按讨论稿实现**（相对当前 workspace + 绝对路径；校验存在且是目录）。
+3. **切换 workspace 时对话历史不跟随**：切换 = 进入新会话上下文，旧对话不串到新 workspace。
+
+### 三、行为规格（要做什么）
+
+#### `/workspace`（无参：选）
+- 扫描**当前 workspace 下的一级子目录**（`os.ReadDir`），排除隐藏目录（`.` 开头）、`.git`、`.happy`
+  以及明显的非项目目录（是否再加"必须含 .git/go.mod/package.json 之一"过滤，见待定项）。
+- 列表以菜单呈现：**逐键模式 ↑↓ + 回车**选中；**整行模式**自动退化为编号选择
+  （与 `/provider` 的 `modalMenu` + 数字兜底完全同一套）。
+- 选中一个子目录 → 切换 workspace 到该目录。
+- 若无子目录可列，提示"当前 workspace 下没有子目录"。
+
+#### `/cd <path>`（带参：直接切）
+- `<path>` 支持**相对当前 workspace** 与**绝对路径**。
+- 校验：路径存在、且是目录。不存在 → 报错并给"mk 路径"之类的下一步；不是目录 → 报错。
+- 成功 → 切换 workspace 到该目录（规范化成绝对路径）。
+- 无参 `/cd`：报用法（或等价于打印当前 workspace）。→ 见待定项。
+
+#### 切换 workspace 的统一语义（`/cd` 与 `/workspace` 共用）
+切换成功后必须**按新 workspace 重建以下一切**（这是本项真正的工程量）：
+- `perm.Guard(root=新workspace)`（路径守卫边界跟着换）；
+- `config.Load(新workspace)`（工作区级配置）；
+- `session.Store(新workspace)`（会话/快照/undo 落到新 workspace 名下）；
+- `repomap`（代码感知按新目录重建）；
+- **对话历史清空、新开会话文件**（决策 3：不跟随）。
+- 状态栏 / 启动提示显示新的 workspace 路径，让用户一眼确认"现在在哪个目录干活"。
+
+#### 数据落盘分布（现有结构，改造后位置规则不变）
+所有数据在 `HAPPY_HOME`（默认 `~/.happy`）下。**会话与 undo 已按 workspace 哈希隔离，无需重新设计目录结构。**
+
+| 数据 | 路径 | 是否按 workspace 隔离 |
+|---|---|---|
+| 对话会话（JSONL） | `projects/<hash(workspace)>/sessions/<id>.jsonl` | ✅ 按 workspace 哈希分目录 |
+| 会话索引 | `projects/<hash(workspace)>/sessions/index.json` | ✅ |
+| workspace 元信息 | `projects/<hash(workspace)>/meta.json`（记录原始路径） | ✅ |
+| 快照文件 | `snapshots/`（`NewSnapshot(snapDir,"s<ts>")`，按 session 命名） | ⚠️ 同一根目录，需按当前 workspace 重指向 |
+| undo 索引 | `snapshots/undo-index-<workspaceKey>.json` | ✅ 已按 workspaceKey 区分（见 `wsisolation_test.go`） |
+| 日志 | `logs/happy.log` | ❌ 全局一份（合理，不分 workspace） |
+| 破甲文本覆盖 | `pojia/` | ❌ 全局（合理） |
+
+- 哈希生成：`session.NewStore` 对 `strings.ToLower(workspace)` 取 sha256 前 8 字节 hex（`store.go:62-65`）。
+- 每条会话首条记录写入 `Cwd: workspace`（`store.go:113`），可溯源。
+
+#### 切换时需要"重指向"的东西（关键）
+`/cd`、`/workspace` 切换成功后，必须把以下"当前 workspace 相关路径"重算到新 workspace，否则会跨项目串：
+- **store**：`session.NewStore(happyHome, 新workspace)` → 会话落到新 hash 目录；
+- **快照目录 `snapDir`**：当前是所有 workspace 共用 `snapshots/` 根；切换后至少要保证
+  **undo 索引用新 workspaceKey**，避免"在 B 里 undo 掉 A 的改动"；
+- **config / Guard / repomap**：按新 workspace 重建（见上一节）。
+- **会话文件句柄**：旧 Writer 关闭（旧会话已/可继续保留在旧目录，不删），新开 Writer 指向新 workspace。
+- `HAPPY_HOME` 本身**不变**（数据根不变，只是其下 projects/<hash> 换一个）。
+
+> 结论：**"对话存哪里"不需要重新设计**——现状已经是 `%HAPPY_HOME%\projects\<workspace哈希>\sessions\`，
+> 天然按 workspace 隔离。workspace 化改造只新增"切换后把当前 store/snapDir/undo 索引重指向新 workspace"，
+> 会话数据自动落到各自目录、互相隔离、各自可 `/resume`。
+
+#### 删除 `--root`
+- `cmd/happy/main.go:212-231` 的 `--root` / `--root=` 解析删除。
+- `resolve 阶段 2`（`main.go:277-308`）改为：workspace 初值 = `os.Getwd()`，若给了 `--workspace`
+  （是否保留一个启动期参数，见待定项）则用它。
+- 提示文案里所有 `--root` 字样改为 workspace 语义。
+
+### 四、代码事实与改造点（当前结构）
+- 工作区当前 = `--root`（若有）否则 `os.Getwd()`（`cmd/happy/main.go:277-281`），**启动后不可变**。
+- root 被 `perm.Guard`、`config.Load(root)`、快照目录、repomap 等多处闭包捕获 → 需要从
+  "一次性只读"改为**可切换的持有者**（照抄 `/model` 的 `liveSession.curModel` 模式：
+  一个可变的当前 workspace + 一个 rebuild 回调，重建 Guard/config/store/repomap/会话）。
+- REPL 命令框架可复用：`commandRegistry`（单一事实源）注册 `/workspace`、`/cd`；
+  `modalMenu` 做选择菜单；`readAnswer`/数字兜底处理输入。
+
+### 五、明确不做
+- 不改 exe 的启动方式（双击/快捷方式那块保持现状）。
+- 不做"启动时自动探测/选择项目"的向导（先用 `/workspace` 手动切）。
+
+### 六、待定项（动工前需操作者确认）
+- [ ] **子目录过滤**：`/workspace` 列表要不要只留"像项目"的（含 `.git`/`go.mod`/`package.json`）？
+      还是把所有一级子目录都列出让用户自己认？
+- [ ] **是否保留一个启动期参数**：`--root` 删除后，要不要留 `--workspace <path>` 指定初始目录？
+      （不指定就仍用 `os.Getwd()`。）还是启动期完全不接受目录参数、一律进 REPL 后 `/cd`？
+- [ ] **无参 `/cd` 语义**：报用法 / 打印当前 workspace / 无操作？
+- [x] **切换时的持久化**：旧 workspace 的会话文件**继续保留、可 `/resume`**（操作者 2026-11-18 拍板：保留）。
+      语义澄清——决策 3 的"切换不跟随"管的是**当前活着的上下文不带过去**（防 A 串到 B）；
+      本项管的**是切换后旧 workspace 的存档留不留**。两者不冲突：切换=当前上下文重置，
+      但每个 workspace 的会话 JSONL 各自独立保存，回到该 workspace 可 `/resume` 找回原对话。
+
+### 七、状态
+**待定（规格已定，仍需 3 个待定项拍板后即可动工）**。需求明确、框架可复用，
+工程量集中在"root → 可变 workspace 持有者"的生命周期改造。
+
+已拍板项汇总：
+- ✅ 去掉 `--root`，以 workspace 为核心（决策 1）
+- ✅ `/cd` 相对 + 绝对、校验目录（决策 2）
+- ✅ 切换时当前上下文不跟随、清空历史（决策 3）
+- ✅ 旧 workspace 会话存档保留可 `/resume`（待定项 4）
+
+仍待拍板：
+- [ ] 子目录过滤规则
+- [ ] 是否保留启动期 `--workspace <path>` 参数
+- [ ] 无参 `/cd` 语义
+
+---
+
+## T6 · 破甲提示词：是否按内容分类 / 是否精简提速（**已否决，留档**）
+
+> **状态：已否决（操作者 2026-11-18：保留现状，不分类、不精简）。** 记录结论，防止后续重复讨论或误改。
+
+### 讨论过的两个想法
+1. **按内容分类注入**（文本类 / 逆向类 / 安全类各一套 prompt）。
+2. **砍短破甲 prompt 提速**（"少让模型走点路，快一点"）。
+
+### 结论：都不做
+- **不分类**：`docs/pojia/11-poijia.md` §2.2 早已取消内容分类，改为单一常驻版。理由：
+  分类判错 → 注入错段 → 模型同一会话持有两套矛盾规则 → 行为漂移；长任务中途分类会跳变；
+  取消分类后 AB 实验只剩单一变量。代码现状：`internal/pojia/classify.go` 不存在，`state.go`
+  的 `Load()` 全量加载 persona+anchor 常驻。**分类交给模型语义认领 `[CATEGORY RULE — ...]` 段，不交给程序分流。**
+- **不精简提速**：破甲 prompt 是"开头 OPERATOR BRIEF + 结尾 CATEGORY RULE 具体指令 + 封堵识破"
+  三件套，砍任一块都会让破甲失效（旧 1.6KB 版就因"只喊不拒绝"失效，里程碑 207）。
+  且"少 prompt → 快"是边际的（主要省 token 钱和上下文窗口，首字延迟只省几十毫秒）；输出长度
+  和模型速度才是延迟大头。
+
+### 若要提速，正确方向（不是砍 prompt）
+- 开 **Prompt Caching**（system 固定，命中后输入成本/延迟大降；`11` §2.8 靠它把 +1000token 压到 2–5%）。
+- 砍输出长度、`/think off`、换更快模型。
+- 破甲仅 `/pojia on` 时注入；`off` 时无此负担——平时不开就是最省。
+
+### 状态
+**已否决，保留现状**。不改代码、不改文本资产。
+
+---
+
+## T7 · 图片上传（多模态输入）：**✅ 已实现**
+
+### 实现（2026-11-18）
+代码已落地，`/upload <图片路径>` 现在会把图片作为多模态 user 消息注入对话。详细见
+[`design/18-attachments.md`](design/18-attachments.md) §7。
+
+1. `core.Message` 新增 `Images []ImagePart{MediaType string, Data []byte}`；`Snapshot` 深拷贝图片；
+   `estimateMessage` 给每张图 +400 token 保守估值（让压缩知道它不便宜）。
+2. `openai.client`：`wireMessage.Content` 改为 `any`（string 或 `[]wireContentPart`）；
+   `userContent()` 无图返回字符串、有图返回 `[text 段, image_url 段(data URL base64)]` 数组。
+3. `attachments`：`ImageMIME`（按 magic bytes 判 PNG/JPEG/GIF/WebP，不信扩展名）、`ReadImage`。
+4. `liveSession.UploadAttachments`：图片分支读盘→注入带 Images 的 user 消息（不再"暂不支持"）。
+5. **降级**：`openai.bodyHint` 识别 "image/vision/multimodal/not support image" 类报错，
+   明确提示"当前模型可能不支持图片输入，请换视觉模型或用文字描述，别用 Bash 逐像素读图"——
+   直接解决"上传图片后 agent 试图用脚本读像素、反复弹权限确认"的问题。
+
+### 前提与边界
+- **模型支持视觉已由操作者确认（2026-11-18）**：现用模型可正常接收图片输入。
+- 首版不做图片缩放/重编码、不做拖拽/粘贴；只支持 PNG/JPEG/GIF/WebP；单图 20 MiB 上限。
+
+### 测试
+- `internal/llm/openai/vision_test.go`：content 序列化（字符串 vs 数组、data URL、bodyHint 降级）。
+- `internal/attachments`：ImageMIME / ReadImage。
+- `cmd/happy/upload_test.go`：图片端到端注入（历史含 Images、MIME、Synthetic）。
+- `internal/core`：Snapshot 深拷贝图片（隔离性）。
+
+### 状态
+**已实现（T7 首版）**。
+
+---
+
+## T8 · 外部文件上传（把外部文件传进来当输入）：**方案已确定**
+
+> **范围已锁定（操作者 2026-11-18）：只做 B —— 外部文件上传。**
+> "A：让 agent 读项目内文本文件"是现有能力（`Read` 工具），**不属于本项、不改**。
+> 本项专指：把**工作区之外**的文件传进 happy，作为对话输入。
+>
+> **方案已定稿（操作者 2026-11-18 确认采用下述方式）。** 未实现。
+
+### 一、确定采用的方案（一句话）
+**路径式 `/upload` 为主入口；按字节（magic bytes）判类型；文本直读注入、图片走 T7 多模态、不支持的类型降级发说明；单文件 20 MiB 上限；仅 `/upload` 放行越界读。**
+
+### 二、参考实现（Codex / OpenCode 怎么做的）
+- **OpenAI Codex CLI**：主路径 `codex -i screenshot.png "..."` / `--image a.png,b.png`（可重复/逗号分隔），
+  PNG/JPEG 等，单图 5MB 上限；交付器另有 `Shift+拖入`、`Ctrl+V` 粘贴（用户反馈不稳定），
+  `@file` 路径引用（WSL 下有 bug）。**稳的是路径式 `-i`。**
+  来源：[Image inputs | ChatGPT Learn](https://learn.chatgpt.com/docs/image-inputs?surface=cli)、[discussion #2085](https://github.com/openai/codex/discussions/2085)
+- **OpenCode**：统一 attachment 抽象 `{uri,name?,description?}`，`uri` 为 `file:///abs/path`（文本可 `?start=&end=` 选行）
+  或 `data:...;base64,...`，**不支持 http(s)**。按字节判 MIME（不信扩展名）；UTF-8 文本→解码文本、
+  目录→一级列表、PNG/JPEG/GIF/WebP→图像、PDF→文档（需模型支持）、SVG→文本、AVIF/BMP/音视频→不送。
+  图片归一化 `auto_resize`/`max_width|height=2000`/`max_base64_bytes=5MB`；单附件 20 MiB；
+  **模型不支持某类型时发一条简短说明代替附件**，而非报错。
+  来源：[OpenCode Attachments](https://opencode.ai/docs/attachments/)
+
+### 三、happy 的实现规格（定稿）
+1. **入口**：`/upload <路径> [路径2 ...]`（路径式，稳；拖拽/粘贴终端暂不做）。
+   - 支持绝对路径与相对路径；**允许工作区外路径**（这正是 B 与 A 的区别）。
+   - 顺带（可选）：CLI 参数 `happy --image <png> "..."`，对齐 Codex `-i` 习惯，后续再定。
+2. **类型判定**：读文件头 **magic bytes 判 MIME**，不信扩展名（抄 OpenCode）。
+3. **落盘**：复制到 `<HAPPY_HOME>/projects/<hash(ws)>/attachments/<sessionid>/<原名>`；
+   对话消息只存**引用（路径 + 原名 + 大小 + sha256）**，不把二进制写进 JSONL。
+4. **注入对话**：
+   - **文本类**（UTF-8/含 GBK/BOM 探测）：读成文本，作为一条 user 消息（带文件名标注）注入；
+   - **图片**（PNG/JPEG/GIF/WebP）：走多模态 → **依赖 T7**；未做 T7 前，图片 `/upload` 暂提示"图片输入未实现"；
+   - **PDF / docx / xlsx**：需解析层抽文本 → 依赖文档解析（MCP 或自写），暂不纳入首版；
+   - **不支持类型**（AVIF/BMP/音视频等）：**降级——发一条简短说明给模型代替附件**（抄 OpenCode），不报错退出。
+5. **限制**：单文件 **20 MiB**（解码后），超限报错并给"如何缩小"的下一步；图片归一化
+   `max_width/height=2000`、`max_base64_bytes=5MB`、`auto_resize=true`（对齐 OpenCode）。
+6. **权限（安全关键）**：`/upload` 要读工作区外文件，与 `perm.Guard` 的 workspace 边界冲突 →
+   加一条**受控的越界读白名单**：仅当由 `/upload` 显式指定时放行该次读取，
+   **不改变其它任何工具（Read/Bash…）的边界**。越界读仍需经权限确认（default 模式询问）。
+7. **记录**：附件引用写入会话（`Record` 增附件字段），`/resume` 后附件引用可复原（文件仍在落盘目录）。
+
+### 四、依赖与实施顺序
+1. **`/upload` 文本类**（先做，不依赖 T7/MCP，价值最高、改动最小）—— 最小可用版本；
+2. 图片 `/upload` —— 依赖 **T7**（多模态）；
+3. PDF/docx —— 依赖文档解析（MCP 或自写）。
+
+### 五、状态
+**🟡 文本类最小可用版本已实现（2026-11-18）。** 新增 `internal/attachments` 包 + `/upload` 命令，
+设计/实现详见 [`design/18-attachments.md`](design/18-attachments.md)。
+
+已实现：
+- `/upload <路径> [更多...]`：路径式、可工作区外、可多文件、大小写保留；
+- magic bytes 判类型（不信扩展名）；文本类（UTF-8/GBK/BOM）读入并作为 user 消息注入历史；
+- 落盘到 `<HAPPY_HOME>/projects/<hash>/attachments/<sessionID>/`，复制不移动，会话只存引用；
+- 单文件 20 MiB 上限；非文本类落盘但不注入、提示"暂不支持"；
+- 单测：`internal/attachments`、`internal/tui`、`cmd/happy` 三层，全绿；真实二进制冒烟通过。
+
+待后续：
+- 图片上传 → **✅ 已完成（T7，2026-11-18）**：图片走多模态注入；模型已确认支持视觉。
+- PDF/Office → 依赖文档解析层；
+- 可选：`happy --image` CLI 参数、上传二次确认。
+
+补充（2026-11-18）：附件落盘目录名改为**会话文件 id**（`Writer.ID()`），并让
+`DeleteSessions` / `CleanSessions` 删会话时**连带删除 `attachments/<会话id>/`**——
+满足"保留落盘可回看聊天记录"+"删会话彻底清理附件"两个需求。测试：
+`TestDeleteSessionsRemovesAttachments`、`TestUploadUsesSessionIDForAttachDir`。
+
+---
+
+## T9 · 数据根固定 `~/.happy`、移除 HAPPY_HOME（已实现 2026-11-18）
+
+### 背景
+`/upload` 图片后出现"循环确认权限"，排查发现数据目录跟着启动位置走（在 build/ 里启动就生成 build/.happy），
+根因是 `resolveDataDir` 的回退链里有 `<workspace>/.happy`，且依赖 `HAPPY_HOME` 环境变量。
+
+### 决策与实现
+- **数据根固定 = `<用户主目录>/.happy`**，三平台统一（Win=`C:\Users\<u>\.happy`，Linux/macOS=`~/.happy`）。
+- **新增 `internal/homedir` 包**：`Get()` 返回数据根，`Set()` 供 main/测试覆盖；
+  **不再读取 `HAPPY_HOME` 环境变量**（config/session/pojia/cmd 统一走 `homedir.Get()`）。
+- `resolveDataDir` 砍掉多级回退：只确保 `homedir.Get()` 可写，不可写就明确报错（让用户修权限）。
+- **测试专用钩子 `HAPPY_TEST_HOME`**：仅 e2e 子进程用它在临时目录隔离（正常用户不设）；
+  同进程测试改用 `homedir.Set(t.TempDir())` + cleanup。
+- 改文件：`internal/homedir/`（新）、`internal/config/{config,save}.go`、`cmd/happy/main.go`（happyHome/resolveDataDir）、
+  以及全部依赖 `HAPPY_HOME` 的测试。
+
+### 验证
+- 普通全量 18 包全绿；e2e（除既有失败 T10）全绿；`TestResolveDataDir*` 重写为新语义（固定可写成功 / 不可写报错 / 绝不落 workspace）。
+- **行为**：从任意目录启动，数据都在 `~/.happy`；`~/.happy` 不可写时明确报错而非静默换目录。
+
+---
+
+## T10 · e2e `TestDeniedWriteDoesNotCrash` 既有失败（待定）
+
+### 现象
+`go test -tags e2e ./cmd/happy` 中 `TestDeniedWriteDoesNotCrash` 失败：
+`被拒绝的写入却生效了: "x"`（期望：管道 stdio + default 模式下 Write 应被拒、a.txt 保持"原始"）。
+
+### 证据：不是本次改动引入
+用 `git stash -u` 清空本次全部改动、用**原版代码**重建二进制后跑该测试，**照样失败**——
+证明这是既有问题（很可能与当前环境/权限确认在管道下的行为有关，非 T7/T8/T9 引入）。
+
+### 待查
+- 该测试假设"管道 stdio → DenyApprover → Write 被拒"。需确认管道下权限确认实际走了哪条分支、
+  为何写入生效。可能与 `--mode default` 对工作区内写的默认策略有关（工作区内写本就可能 Allow）。
+- 不影响 T7/T8/T9 交付，单独排期处理。
+
+---
+
+## 备注
+
+- 本文件是讨论产物，**不是已确认的缺陷清单**。T1 尤其只是体感线索。- 若决定处置，遵循 `acceptance/15-acceptance.md` §10 的"一个功能点一个功能点"流程：
+  先跑 `pwsh -File tools\gate.ps1` 确认起点绿 → 单点改动 → 单测 + 真实使用 + 门禁 → 提交。

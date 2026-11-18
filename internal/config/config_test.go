@@ -7,7 +7,7 @@ import (
 )
 
 func TestDefaults(t *testing.T) {
-	t.Setenv("HAPPY_HOME", t.TempDir()) // 隔离真实用户配置
+	setDataHome(t, t.TempDir())
 	cfg, err := Load("")
 	if err != nil {
 		t.Fatal(err)
@@ -21,7 +21,7 @@ func TestDefaults(t *testing.T) {
 }
 
 func TestProjectFileAndUnknownKey(t *testing.T) {
-	t.Setenv("HAPPY_HOME", t.TempDir())
+	setDataHome(t, t.TempDir())
 	dir := t.TempDir()
 	hh := filepath.Join(dir, ".happy")
 	os.MkdirAll(hh, 0o755)
@@ -40,7 +40,7 @@ func TestProjectFileAndUnknownKey(t *testing.T) {
 }
 
 func TestUnknownKeyRejected(t *testing.T) {
-	t.Setenv("HAPPY_HOME", t.TempDir())
+	setDataHome(t, t.TempDir())
 	dir := t.TempDir()
 	hh := filepath.Join(dir, ".happy")
 	os.MkdirAll(hh, 0o755)

@@ -86,6 +86,27 @@ type Session interface {
 	Compact(ctx context.Context) (before, after int, changed, summarized bool)
 	// SessionStats 返回会话统计（轮/步/模型用时/工具用时/TTFT），供底栏展示。
 	SessionStats() SessionStatsInfo
+	// UploadAttachments 上传外部文件当输入（/upload，T8）。
+	//
+	// 对每个路径：校验→判类型→落盘到本会话附件目录→文本类读成文本注入历史。
+	// 文本类会作为一条 user 消息（含文件内容）追加进对话，下一轮模型可见；
+	// 图片/PDF/docx 等暂不支持的类型，返回明确分类让 REPL 提示"尚不支持"，不报错也不注入。
+	//
+	// 返回每个文件的结果（成功/不支持/失败+原因），REPL 据此逐条展示。
+	// 绝不因单个文件失败而中止其余文件；也绝不因读取工作区外文件而被 Guard 拦截——
+	// 上传本身就是"读工作区外文件"，这是它区别于 Read 工具的地方（见 docs/design/18）。
+	UploadAttachments(paths []string) []UploadResult
+}
+
+// UploadResult 是单个文件的上传结果。
+type UploadResult struct {
+	Path     string // 原始路径（展示用）
+	Name     string // 文件名
+	Kind     string // 类型分类：text/image/pdf/office/unsupported（tui 层用字符串，避免依赖 attachments 包）
+	Size     int64  // 文件字节数
+	Stored   string // 落盘路径（成功落盘时非空）
+	Injected bool   // 是否已作为文本注入对话
+	Err      string // 失败原因（成功时为空）；unsupported 类型也通过此字段给出说明
 }
 
 // SessionStatsInfo 是会话级累计统计（对应 DSH「会话统计」面板）。
@@ -938,6 +959,13 @@ func (r *REPL) handleCommand(cmd string) bool {
 		}
 		r.out.Flush()
 
+	case "/upload":
+		// 外部文件上传（T8）。注意：路径必须用 parts[1:] 原始值，
+		// 用**原始命令串**自己做带引号的参数解析（不能用 parts[1:]，那是按空格
+		// 硬切的，会把 `"C:\a b\x.png"` 切成碎片、引号也带进路径）。见 parseQuotedArgs。
+		r.uploadFlow(parseQuotedArgs(cmd))
+		r.out.Flush()
+
 	case "/mode":
 		if arg == "" {
 			// 里程碑 188：无参 /mode 改成和 /provider 一样的交互菜单——
@@ -1058,6 +1086,96 @@ func (r *REPL) handleCommand(cmd string) bool {
 //	/provider add <名字>      交互式新增（base_url / model / key 或 key_env）
 //	/provider rm <名字>       删除（不能删当前在用的）
 //
+// parseQuotedArgs 从一条完整命令串里解析出"命令名之后的参数"，
+// 支持双引号包裹含空格的路径（Windows 路径常见）。
+//
+// 例：`/upload "C:\Users\a b\x.png" notes.txt`
+//
+//	→ ["C:\Users\a b\x.png", "notes.txt"]
+//
+// 规则（简化的 shell 式解析）：
+//   - 跳过命令名（第一个空白前）；
+//   - 双引号内的空白不切分，引号本身不进结果；
+//   - 支持连续多个参数；空参数丢弃；
+//   - 未闭合的引号（用户漏写右引号）→ 把剩余整段当作一个参数（尽量容错）。
+//
+// 为什么需要它：`strings.Fields` 按空白硬切，会把带空格的引号路径切碎、
+// 且把引号当普通字符留在路径里（2026-11-18 实测：`/upload "C:\...\图片.png"`
+// 被当成 `...\build\"C:\...\图片.png"`，报"无法访问"）。
+func parseQuotedArgs(cmd string) []string {
+	s := cmd
+	// 跳过命令名（到第一个空白）。
+	i := 0
+	for i < len(s) && s[i] != ' ' && s[i] != '\t' {
+		i++
+	}
+	var out []string
+	var cur strings.Builder
+	inQuote := false
+	flush := func() {
+		if cur.Len() > 0 {
+			out = append(out, cur.String())
+			cur.Reset()
+		}
+	}
+	for ; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case c == '"':
+			inQuote = !inQuote // 切换引号态，引号本身不加入
+		case (c == ' ' || c == '\t') && !inQuote:
+			flush() // 引号外的空白 → 切分
+		default:
+			cur.WriteByte(c)
+		}
+	}
+	flush()
+	return out
+}
+
+// uploadFlow 处理 /upload <路径> [路径2 ...]（外部文件上传，T8）。
+
+// 文案与分工：真正的落盘/判类型/注入逻辑在 Session.UploadAttachments（cmd/happy/live.go）；
+// 这里只负责：① 解析参数（保留原始大小写）；② 调 Session；③ 逐条把结果展示给用户。
+//
+// 展示规则（对每个文件一行）：
+//   - 文本类且已注入：✓ 已上传并加入对话：<名>（<大小>）
+//   - 其它类型（图片/PDF/Office/不支持）：提示"已落盘但暂不支持"，给出路径
+//   - 失败：✗ 原因
+//
+// 无参时打印用法。所有输出都走 r.out（备用屏下由 screenWriter 接管）。
+func (r *REPL) uploadFlow(paths []string) {
+	if len(paths) == 0 {
+		fmt.Fprintln(r.out, i18n.T("upload.usage"))
+		return
+	}
+	// paths 已由 parseQuotedArgs 解析好（支持带引号含空格的路径、多文件）。
+	results := r.Sess.UploadAttachments(paths)
+	success, skipped := 0, 0
+	for _, res := range results {
+		name := res.Name
+		if name == "" {
+			name = res.Path
+		}
+		switch {
+		case res.Injected:
+			success++
+			fmt.Fprintf(r.out, "%s\n", style.FG(style.Accent,
+				i18n.Tf("upload.ok", name, humanBytes(res.Size))))
+		case res.Err != "":
+			skipped++
+			// unsupported 类型（已落盘）与真正失败的区分：Err 里已写明原因，直接展示。
+			fmt.Fprintf(r.out, "%s\n", style.FG(style.Muted,
+				i18n.Tf("upload.skip", name, res.Err)))
+		}
+	}
+	if success > 0 {
+		fmt.Fprintln(r.out, style.FG(style.Accent, i18n.Tf("upload.summary", success)))
+	}
+	_ = skipped
+	r.drawBar() // 上下文用量可能变化（注入了一条消息），刷新底栏
+}
+
 // applyMode 是切换模式的统一入口（带参 /mode 与菜单选择都走这里）。
 // extra 是 /mode goal 后面跟着的判据词（可为空）。
 func (r *REPL) applyMode(mode string, extra []string) {

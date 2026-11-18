@@ -64,7 +64,7 @@ func TestMCPCrashDoesNotHang(t *testing.T) {
 	defer cancel()
 	cmd := exec.CommandContext(ctx, bin, "--root", t.TempDir(), "--yolo", "调用 crash__boom")
 	cmd.Env = append(os.Environ(),
-		"HAPPY_HOME="+home, "HAPPY_BASE_URL="+mock.URL, "HAPPY_MODEL=mock", "NO_COLOR=1")
+		"HAPPY_TEST_HOME="+home, "HAPPY_BASE_URL="+mock.URL, "HAPPY_MODEL=mock", "NO_COLOR=1")
 	out, _ := cmd.CombinedOutput()
 
 	if ctx.Err() != nil {
@@ -107,7 +107,7 @@ func TestDeniedWriteDoesNotCrash(t *testing.T) {
 	// single task + 管道 stdio → DenyApprover
 	cmd := exec.CommandContext(ctx, bin, "--root", ws, "--mode", "default", "写文件")
 	cmd.Env = append(os.Environ(),
-		"HAPPY_HOME="+t.TempDir(), "HAPPY_BASE_URL="+mock.URL, "HAPPY_MODEL=mock", "NO_COLOR=1")
+		"HAPPY_TEST_HOME="+t.TempDir(), "HAPPY_BASE_URL="+mock.URL, "HAPPY_MODEL=mock", "NO_COLOR=1")
 	out, _ := cmd.CombinedOutput()
 
 	if ctx.Err() != nil {

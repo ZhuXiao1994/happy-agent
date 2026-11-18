@@ -10,7 +10,7 @@ import (
 // 崩溃时能落盘，方便事后排查。
 func TestCrashLogWritten(t *testing.T) {
 	home := t.TempDir()
-	t.Setenv("HAPPY_HOME", home)
+	setTestHome(t, home)
 
 	path := writeCrashLog("测试用 panic")
 	if path == "" {
@@ -32,7 +32,7 @@ func TestCrashLogWritten(t *testing.T) {
 // 崩溃日志数量有上限。
 func TestCrashLogsPruned(t *testing.T) {
 	home := t.TempDir()
-	t.Setenv("HAPPY_HOME", home)
+	setTestHome(t, home)
 	os.MkdirAll(home, 0o755)
 
 	for i := 0; i < 15; i++ {

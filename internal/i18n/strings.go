@@ -34,6 +34,7 @@ func init() {
 		"cmd.sessions": {ZH: "列出 / 删除历史会话（选中可恢复或删除）", EN: "list / delete sessions (select to resume or delete)"},
 		"cmd.new":      {ZH: "开一个新对话（清空当前上下文）", EN: "start a new conversation (clear context)"},
 		"cmd.resume":   {ZH: "恢复指定会话", EN: "resume a session by id"},
+		"cmd.upload":   {ZH: "上传外部文件当输入（目前支持文本类）", EN: "upload external file as input (text only for now)"},
 		"cmd.help":     {ZH: "查看帮助", EN: "show help"},
 		"cmd.quit":     {ZH: "退出", EN: "quit"},
 
@@ -206,6 +207,12 @@ func init() {
 		// ---- /new ----
 		"new.failed":  {ZH: "新建对话失败: %s", EN: "failed to start new conversation: %s"},
 		"new.started": {ZH: "已开始新对话（上下文已清空）", EN: "new conversation started (context cleared)"},
+
+		// ---- /upload（外部文件上传，T8）----
+		"upload.usage":   {ZH: "用法: /upload <文件路径> [更多路径...]（目前支持文本类文件；工作区外也可）", EN: "usage: /upload <file-path> [more...] (text files only for now; outside workspace allowed)"},
+		"upload.ok":      {ZH: "✓ 已上传并加入对话: %s（%s）", EN: "✓ uploaded and added to chat: %s (%s)"},
+		"upload.skip":    {ZH: "• %s: %s", EN: "• %s: %s"},
+		"upload.summary": {ZH: "共 %d 个文件已注入对话，下一轮模型可见。", EN: "%d file(s) injected into the chat; visible next turn."},
 
 		// ---- goal 判据 ----
 		"goal.criteria_set": {ZH: "已设定判据: %s", EN: "criteria set: %s"},

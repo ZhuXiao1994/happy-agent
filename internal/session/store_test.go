@@ -187,3 +187,35 @@ func TestDeleteSessionsNoMatch(t *testing.T) {
 		t.Fatalf("原会话应保留，实际 %d", len(e))
 	}
 }
+
+// 删除会话时，其附件目录也应被连带删除（T7/T8 上传落盘），避免遗留孤儿文件。
+func TestDeleteSessionsRemovesAttachments(t *testing.T) {
+	home := t.TempDir()
+	st := NewStore(home, "/p")
+	w, err := st.NewSession("/p", "m")
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := w.ID()
+	w.Close()
+
+	// 造该会话的附件目录 + 一个文件（模拟 /upload 落盘）。
+	adir := st.attachmentsDir(id)
+	if err := os.MkdirAll(adir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(adir, "pic.png"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(adir); err != nil {
+		t.Fatalf("附件目录应已创建: %v", err)
+	}
+
+	if _, err := st.DeleteSessions([]string{id}); err != nil {
+		t.Fatal(err)
+	}
+	// 附件目录应被删除。
+	if _, err := os.Stat(adir); !os.IsNotExist(err) {
+		t.Fatalf("删会话后附件目录应被删除，实际 err=%v", err)
+	}
+}

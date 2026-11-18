@@ -23,7 +23,7 @@ agent 会话不需要 SQL 查询。列表、按时间排序这些用文件名就
 会话记录、快照、缓存、日志属于**程序状态**，留在 `~/.happy`。
 
 ```
-~/.happy/                          # HOME，可用 HAPPY_HOME 覆盖
+~/.happy/                          # 数据根（固定；三平台统一，见下注）
 ├── config.toml                    全局配置
 ├── projects/
 │   └── <hash-of-abs-path>/         # 每个工作目录一个项目
@@ -44,8 +44,12 @@ agent 会话不需要 SQL 查询。列表、按时间排序这些用文件名就
 └── rules.md                       项目约定（见 04 §5.4）
 ```
 
-> **关于 plan / goal 的落盘**：`14-modes.md` 定稿后，`plan` 是「只读产出计划文本」，**不强制落盘**——
-> 计划作为一条 assistant 消息留在会话 JSONL 里即可。若用户要留档，模型可用 `Write` 自己写文件（走正常权限）。
+> **数据根固定（2026-11-18）**：`~/.happy` 是**固定**的数据根，由 `internal/homedir` 统一提供
+> （Windows: `C:\Users\<u>\.happy`，Linux/macOS: `~/.`）。**不再读取 `HAPPY_HOME` 环境变量**，
+> 也不回退到 AppData/Temp 或当前目录——数据目录与"在哪个目录启动 happy"彻底解耦。
+> 需要用其它目录（测试隔离等）时通过 `homedir.Set()` 覆盖，不经过环境变量。
+
+> **关于 plan / goal 的落盘**：`14-modes.md` 定稿后，`plan` 是「只读产出计划文本」，**不强制落盘**——> 计划作为一条 assistant 消息留在会话 JSONL 里即可。若用户要留档，模型可用 `Write` 自己写文件（走正常权限）。
 > 同理 `goal` 的判据保存在会话 JSONL 中，不需要 `<workspace>/.happy/goals/`。
 > 因此**不存在** `<workspace>/.happy/plans/` 和 `goals/` 目录——这是相对早期设计的简化（见 `14` §6「设计演进」）。
 

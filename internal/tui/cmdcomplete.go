@@ -39,6 +39,7 @@ var commandRegistry = []commandSpec{
 	{Name: "/sessions", HelpKey: "cmd.sessions"},
 	{Name: "/new", HelpKey: "cmd.new"},
 	{Name: "/resume", HelpKey: "cmd.resume"},
+	{Name: "/upload", HelpKey: "cmd.upload"},
 	{Name: "/help", Aliases: []string{"/h"}, HelpKey: "cmd.help"},
 	{Name: "/quit", Aliases: []string{"/exit", "/q"}, HelpKey: "cmd.quit"},
 }

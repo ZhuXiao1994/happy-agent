@@ -5,17 +5,17 @@
 ## 快速开始
 
 ```powershell
-# 构建
-go build -o happy.exe ./cmd/happy
+# 构建（所有构建产物统一输出到 build/）
+go build -o build/happy.exe ./cmd/happy
 
 # 检查环境
-.\happy.exe --doctor
+.\build\happy.exe --doctor
 
 # 交互模式
-.\happy.exe
+.\build\happy.exe
 
 # 单次任务
-.\happy.exe "把这个包里的日志换成 slog"
+.\build\happy.exe "把这个包里的日志换成 slog"
 ```
 
 ## 配置

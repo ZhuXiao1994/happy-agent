@@ -3,78 +3,62 @@ package main
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+
+	"happy-agent/internal/homedir"
 )
 
-// 默认目录不可写时，应回退到 <workspace>/.happy 并固定 HAPPY_HOME。
-//
-// 里程碑 178：原实现在数据目录不可写时直接 return 1，程序起不来。
-// 这里用"默认目录指向一个文件"来模拟不可写（对文件做 MkdirAll 必失败）。
-func TestResolveDataDirFallsBackWhenDefaultUnwritable(t *testing.T) {
-	tmp := t.TempDir()
+// 2026-11-18 设计：数据根固定 = <用户主目录>/.happy（homedir.Get），
+// 不读 HAPPY_HOME、不回退到 AppData/Temp/当前目录。
+// 可写 → 成功；不可写 → 明确报错（而不是悄悄换地方）。
 
-	// 造一个"假家目录"：把 HAPPY_HOME 指向的文件当成默认位置不可写。
-	// 但 resolveDataDir 只在 HAPPY_HOME 未设置时才回退，所以要清空它。
-	t.Setenv("HAPPY_HOME", "")
-	// 让 happyHome 的默认路径不可写：通过 HOME/USERPROFILE 指向临时，
-	// 并在其下预置一个同名文件阻止建目录。
-	home := filepath.Join(tmp, "home")
-	if err := os.MkdirAll(home, 0o755); err != nil {
-		t.Fatal(err)
+// 数据根可写时应成功。
+func TestResolveDataDirUsesFixedHomeWhenWritable(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), ".happy")
+	setTestHome(t, dir)
+
+	if err := resolveDataDir("C:\\whatever\\ws"); err != nil {
+		t.Fatalf("可写的数据根不应报错: %v", err)
 	}
-	t.Setenv("USERPROFILE", home)
-	t.Setenv("HOME", home)
-	// ~/.happy 位置放一个普通文件，让 MkdirAll 失败。
-	block := filepath.Join(home, ".happy")
+	if _, err := os.Stat(dir); err != nil {
+		t.Fatalf("数据根目录应被创建: %v", err)
+	}
+}
+
+// 数据根不可写时应报错（不静默回退）。
+func TestResolveDataDirFailsWhenHomeUnwritable(t *testing.T) {
+	tmp := t.TempDir()
+	// 用一个"文件"充当数据根：MkdirAll 必失败，模拟不可写。
+	block := filepath.Join(tmp, "as-file")
 	if err := os.WriteFile(block, []byte("x"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	setTestHome(t, block)
 
-	ws := filepath.Join(tmp, "ws")
-	if err := os.MkdirAll(ws, 0o755); err != nil {
-		t.Fatal(err)
+	err := resolveDataDir("C:\\ws")
+	if err == nil {
+		t.Fatal("数据根不可写时必须报错，不能静默回退")
 	}
+	if !strings.Contains(err.Error(), "不可用") {
+		t.Fatalf("错误信息应说明数据目录不可用，实得: %v", err)
+	}
+}
+
+// 关键不变量：无论从哪个 workspace 启动，数据根都不应变成 <workspace>/.happy。
+func TestResolveDataDirNeverUsesWorkspace(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), ".happy")
+	setTestHome(t, dir)
+	ws := filepath.Join(t.TempDir(), "some-repo")
+	os.MkdirAll(ws, 0o755)
 
 	if err := resolveDataDir(ws); err != nil {
-		t.Fatalf("默认目录不可写时应回退成功，而非报错: %v", err)
-	}
-	got := os.Getenv("HAPPY_HOME")
-	want := filepath.Join(ws, ".happy")
-	if filepath.Clean(got) != filepath.Clean(want) {
-		t.Fatalf("应回退到 %s，实得 HAPPY_HOME=%s", want, got)
-	}
-	if info, err := os.Stat(want); err != nil || !info.IsDir() {
-		t.Fatalf("回退目录应被创建为目录: %v", err)
-	}
-}
-
-// 显式设置了 HAPPY_HOME 却不可写，必须报错（不静默换目录）。
-func TestResolveDataDirExplicitUnwritableFails(t *testing.T) {
-	tmp := t.TempDir()
-	bad := filepath.Join(tmp, "as-file")
-	if err := os.WriteFile(bad, []byte("x"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("HAPPY_HOME", bad)
-
-	if err := resolveDataDir(tmp); err == nil {
-		t.Fatal("显式 HAPPY_HOME 不可写时应报错，不能静默回退")
+	if filepath.Clean(homedir.Get()) != filepath.Clean(dir) {
+		t.Fatalf("数据根被改动了: %s", homedir.Get())
 	}
-}
-
-// HAPPY_HOME 可写时直接用它，不回退。
-func TestResolveDataDirUsesExplicitWhenWritable(t *testing.T) {
-	tmp := t.TempDir()
-	good := filepath.Join(tmp, "data")
-	t.Setenv("HAPPY_HOME", good)
-
-	if err := resolveDataDir(tmp); err != nil {
-		t.Fatalf("显式可写目录不应报错: %v", err)
-	}
-	if os.Getenv("HAPPY_HOME") != good {
-		t.Fatalf("不应改动显式 HAPPY_HOME")
-	}
-	if info, err := os.Stat(good); err != nil || !info.IsDir() {
-		t.Fatalf("应创建该目录: %v", err)
+	if _, err := os.Stat(filepath.Join(ws, ".happy")); err == nil {
+		t.Fatal("不应在 workspace 下创建 .happy")
 	}
 }

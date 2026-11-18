@@ -53,7 +53,7 @@ func TestResumeRestoresToolContext(t *testing.T) {
 	defer mock.Close()
 
 	env := []string{
-		"HAPPY_HOME=" + home,
+		"HAPPY_TEST_HOME=" + home,
 		"HAPPY_BASE_URL=" + mock.URL,
 		"HAPPY_MODEL=mock",
 		"NO_COLOR=1",

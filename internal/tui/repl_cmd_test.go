@@ -56,6 +56,8 @@ type fakeSession struct {
 	compactBefore, compactAfter int
 	compactChanged              bool
 	compactSummarized           bool
+	// /upload 测试用：记录最近一次收到的原始路径（验证大小写保留）。
+	lastUploadPaths []string
 }
 
 func (f *fakeSession) Run(ctx context.Context, text string) core.TurnResult {
@@ -166,6 +168,18 @@ func (f *fakeSession) Compact(ctx context.Context) (int, int, bool, bool) {
 	return f.compactBefore, f.compactAfter, f.compactChanged, f.compactSummarized
 }
 func (f *fakeSession) SessionStats() SessionStatsInfo { return SessionStatsInfo{} }
+
+// UploadAttachments 是 /upload 的测试桩：记录调用并把每个路径回报为"已注入文本"，
+// 供 repl_cmd_test 验证命令分发/参数大小写保留/多文件处理。
+func (f *fakeSession) UploadAttachments(paths []string) []UploadResult {
+	f.commands = append(f.commands, "Upload:"+strings.Join(paths, ","))
+	f.lastUploadPaths = append([]string(nil), paths...)
+	out := make([]UploadResult, 0, len(paths))
+	for _, p := range paths {
+		out = append(out, UploadResult{Path: p, Name: p, Kind: "text", Size: 3, Injected: true})
+	}
+	return out
+}
 func (f *fakeSession) SetProviderDisabled(name string, disabled bool) error {
 	f.commands = append(f.commands, fmt.Sprintf("SetDisabled:%s=%v", name, disabled))
 	if f.disableErr != nil {

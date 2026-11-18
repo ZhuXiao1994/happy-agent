@@ -9,7 +9,7 @@ import (
 func TestMultiProviderSelect(t *testing.T) {
 	dir := t.TempDir()
 	// HAPPY_HOME 指向临时目录
-	t.Setenv("HAPPY_HOME", dir)
+	setDataHome(t, dir)
 	os.WriteFile(filepath.Join(dir, "config.toml"), []byte(`
 default_provider = "cc"
 [providers.cc]
@@ -43,7 +43,7 @@ api_key_env = "DS_KEY"
 
 func TestEnvKeyOverridesFile(t *testing.T) {
 	dir := t.TempDir()
-	t.Setenv("HAPPY_HOME", dir)
+	setDataHome(t, dir)
 	t.Setenv("MY_KEY", "from-env")
 	os.WriteFile(filepath.Join(dir, "config.toml"), []byte(`
 default_provider = "p"
@@ -64,7 +64,7 @@ api_key_env = "MY_KEY"
 
 func TestUnknownProvider(t *testing.T) {
 	dir := t.TempDir()
-	t.Setenv("HAPPY_HOME", dir)
+	setDataHome(t, dir)
 	os.WriteFile(filepath.Join(dir, "config.toml"), []byte(`
 default_provider = "nope"
 [providers.p]
@@ -80,7 +80,7 @@ base_url = "https://x/v1"
 // 导致 HAPPY_BASE_URL / HAPPY_MODEL 完全无效（E2E 测试因此打到真实 API）。
 func TestEnvOverridesProviderConfig(t *testing.T) {
 	dir := t.TempDir()
-	t.Setenv("HAPPY_HOME", dir)
+	setDataHome(t, dir)
 	os.WriteFile(filepath.Join(dir, "config.toml"), []byte(`
 default_provider = "cc"
 [providers.cc]
@@ -107,7 +107,7 @@ api_key = "k"
 // 无环境变量时仍使用配置。
 func TestNoEnvUsesConfig(t *testing.T) {
 	dir := t.TempDir()
-	t.Setenv("HAPPY_HOME", dir)
+	setDataHome(t, dir)
 	os.WriteFile(filepath.Join(dir, "config.toml"), []byte(`
 [provider]
 base_url = "https://from-file/v1"

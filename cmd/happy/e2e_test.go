@@ -66,7 +66,7 @@ func TestE2E(t *testing.T) {
 		"HAPPY_BASE_URL="+srv.URL,
 		"HAPPY_MODEL=mock",
 		"HAPPY_MODEL_UNUSED=x",
-		"HAPPY_HOME="+t.TempDir(),
+		"HAPPY_TEST_HOME="+t.TempDir(),
 	)
 	// 本地 mock 不需要 key，但 needsKey 对 127.0.0.1 返回 false
 	out, err := cmd.CombinedOutput()

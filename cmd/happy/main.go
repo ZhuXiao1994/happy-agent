@@ -20,6 +20,7 @@ import (
 
 	"happy-agent/internal/config"
 	"happy-agent/internal/core"
+	"happy-agent/internal/homedir"
 	"happy-agent/internal/i18n"
 	"happy-agent/internal/llm"
 	"happy-agent/internal/llm/openai"
@@ -474,11 +475,10 @@ func run(args []string) int {
 	// 实测在受限环境（沙箱 / 无家目录写权限）下 `happy.exe` 一启动就失败，
 	// 用户连 REPL 都进不去。改为：
 	//   - 未显式设置 HAPPY_HOME 时，回退到 <workspace>/.happy，回退成功则继续运行；
-	//   - 显式设置了 HAPPY_HOME 却不可写，才硬失败（用户明确指定，报错纠错更合理）。
+	// 数据目录固定为 ~/.happy（internal/homedir）；不可用时 resolveDataDir 已给出
+	// 明确的"路径 + 原因 + 怎么办"，这里不再重复打印旧文案。
 	if err := resolveDataDir(root); err != nil {
 		fmt.Fprintf(os.Stderr, "数据目录不可用：%v\n", err)
-		fmt.Fprintf(os.Stderr, "  happy 需要在这里保存会话与快照（用于 /undo 和 /resume）\n")
-		fmt.Fprintf(os.Stderr, "  HAPPY_HOME 是否指向了一个文件，或该位置是否有写权限？\n")
 		return 1
 	}
 
@@ -1330,14 +1330,13 @@ func restoreHistory(sess *core.Session, recs []session.Record) {
 }
 
 // happyHome 返回 happy 数据目录。
+// happyHome 返回数据根目录（docs/08）。
+//
+// 2026-11-18 起：恒定 <用户主目录>/.happy，由 internal/homedir 统一提供；
+// **不再读取 HAPPY_HOME 环境变量**（避免数据目录跟着启动位置/环境漂移）。
+// 需要覆盖（测试隔离等）走 homedir.Set，不通过环境变量。
 func happyHome() string {
-	if h := os.Getenv("HAPPY_HOME"); h != "" {
-		return h
-	}
-	if home, err := os.UserHomeDir(); err == nil {
-		return filepath.Join(home, ".happy")
-	}
-	return ".happy"
+	return homedir.Get()
 }
 
 // initLang 初始化界面语言：环境变量 HAPPY_LANG > 持久化 <HAPPY_HOME>/lang > 默认中文。
@@ -1740,44 +1739,28 @@ func providerNames(cfg *config.Config) []string {
 	return names
 }
 
-// resolveDataDir 确保一个可用的数据目录，必要时回退。
+// resolveDataDir 确保数据根目录可用。
 //
-// 里程碑 178：数据目录不可写时不再直接让程序起不来。
+// 2026-11-18 最终设计：**数据根固定为 <用户主目录>/.happy，三平台语义统一**
+// （Windows: C:\Users\<u>\.happy，Linux/macOS: ~/.happy），由 internal/homedir 提供。
 //
-//  1. 显式设置了 HAPPY_HOME → 只认它，不可写就报错（用户明确指定了，
-//     静默换目录会让人以为会话存在原处，反而更糟）。
-//  2. 未显式设置 → 依次尝试默认的 ~/.happy、<workspace>/.happy、
-//     系统临时目录下的 happy-home-<user>。第一个可写的即选定，
-//     用 os.Setenv("HAPPY_HOME", ...) 固定下来，让后续 happyHome() 一致。
+//   - **不读取 HAPPY_HOME 环境变量**（彻底移除；覆盖走 homedir.Set）；
+//   - **不回退**到 AppData/Temp/当前目录——固定一个位置，避免数据目录漂移；
+//   - 不可写时**明确报错**（而不是悄悄换地方），让用户去修权限或处理环境。
+//
+// 这样"在哪个目录启动"与"数据存哪"彻底解耦：无论从 build/ 还是任意仓库启动，
+// 数据都在 ~/.happy。
+//
+// 保留 workspace 参数仅为兼容调用签名（不再参与路径计算）。
 func resolveDataDir(workspace string) error {
-	if explicit := os.Getenv("HAPPY_HOME"); explicit != "" {
-		return ensureDataDir(explicit)
+	_ = workspace
+	home := homedir.Get()
+	if err := ensureDataDir(home); err != nil {
+		return fmt.Errorf("数据目录 %s 不可用：%w\n"+
+			"  happy 需要在这里保存会话与快照（用于 /undo 和 /resume）。\n"+
+			"  请确认该目录存在且当前用户有写权限（或先用管理员修复其 ACL）。", home, err)
 	}
-	def := happyHome() // ~/.happy
-	if err := ensureDataDir(def); err == nil {
-		return nil
-	}
-	// 回退候选：工作区下的 .happy（通常可写），再退系统临时目录。
-	cands := []string{}
-	if workspace != "" {
-		cands = append(cands, filepath.Join(workspace, ".happy"))
-	}
-	cands = append(cands, filepath.Join(os.TempDir(), "happy-home"))
-	var lastErr error
-	for _, c := range cands {
-		if err := ensureDataDir(c); err == nil {
-			_ = os.Setenv("HAPPY_HOME", c)
-			fmt.Fprintf(os.Stderr, "提示：默认数据目录 ~/.happy 不可写，已改用 %s\n", c)
-			fmt.Fprintf(os.Stderr, "      会话与快照将保存在这里（如需自定义，设置环境变量 HAPPY_HOME）\n")
-			return nil
-		} else {
-			lastErr = err
-		}
-	}
-	if lastErr == nil {
-		lastErr = fmt.Errorf("默认目录 %s 不可写，且无可用回退目录", def)
-	}
-	return lastErr
+	return nil
 }
 
 // ensureDataDir 确认数据目录存在、是目录、且可写。
