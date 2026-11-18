@@ -69,6 +69,7 @@ func newMCPManager(cfgs []config.MCPServerConfig, descMax, budget int, verbose b
 	for _, sc := range cfgs {
 		m.servers = append(m.servers, mcp.Server{
 			Name: sc.Name, Command: sc.Command, Args: sc.Args, Env: sc.Env,
+			URL: sc.URL, Headers: sc.Headers,
 			Prefix: sc.Prefix, Enabled: sc.Enabled,
 		})
 	}

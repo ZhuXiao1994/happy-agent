@@ -50,6 +50,11 @@ type MCPServerConfig struct {
 	Command string
 	Args    []string
 	Env     map[string]string
+	// URL 是 Streamable HTTP 远程端点（docs/09 §2 P1 / T2）。非空则走 HTTP，
+	// 忽略 Command，不起本地子进程。
+	URL string
+	// Headers 是 HTTP 传输附加请求头（如 Authorization）。
+	Headers map[string]string
 	Prefix  string
 	Enabled bool
 }
@@ -268,6 +273,15 @@ func setKey(cfg *Config, section, key, val, path string, ln int) error {
 			cur.Command = val
 		case "args":
 			cur.Args = parseArray(val)
+		case "url":
+			cur.URL = val
+		case "headers":
+			// 内联表：headers = { Authorization = "Bearer xxx" }
+			m, perr := parseInlineEnv(val)
+			if perr != nil {
+				return fmt.Errorf("%s:%d mcp.servers.headers 解析失败: %w", path, ln, perr)
+			}
+			cur.Headers = m
 		case "tool_prefix":
 			cur.Prefix = val
 		case "enabled":

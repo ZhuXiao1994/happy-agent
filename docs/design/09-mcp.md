@@ -31,6 +31,32 @@ session, err := client.Connect(ctx, transport, nil)
 - **进程生命周期**：`defer session.Close()`，程序退出时必须杀掉所有 MCP 子进程（Windows 上用 `taskkill /T /F`，见 `03-tools.md` §7.2）
 - **启动失败不能拖垮主程序**：某个 MCP server 起不来 → 记日志 + 状态栏显示 `mcp: 1 failed`，其余照常工作
 
+### 2.1 传输抽象（T2 已实现）
+
+`internal/mcp/client.go` 的 `Client` 只依赖 `Transport` 接口，两种实现共用同一套上层逻辑
+（`readLoop` 循环 `Recv` → 按 id 分发；`call` 用 `Send` 发请求）：
+
+```go
+type Transport interface {
+    Recv() ([]byte, error) // 阻塞读出一条完整 JSON-RPC 消息
+    Send([]byte) error     // 写出一条消息（传输决定加换行/发 HTTP）
+    Close() error
+}
+```
+
+- `stdioTransport`：`Send` 往子进程 stdin 写一行 JSON，`Recv` 从 stdout 读一行（P0，默认）。
+- `httpTransport`（`httptransport.go`）：Streamable HTTP（P1）。每条消息 POST 到同一端点，
+  `Accept: application/json, text/event-stream`；兼容三种响应：
+  1. `202 Accepted`（仅通知被接受，无 body）；
+  2. `application/json`（body 即响应）；
+  3. `text/event-stream`（SSE，逐 `data:` 事件解析，忽略注释/心跳）。
+  - 服务端下发 `Mcp-Session-Id` 时自动存下并在后续请求回传，维持会话。
+  - `Recv` 从内部队列取消息（`Send` 收到响应后入队），因此与 stdio 共用 `readLoop`。
+  - v1 简化：不实现服务端独立 GET SSE 推送流；每个请求一个 POST。
+
+`Connect(ctx, Server)` 按 `Server.URL` 是否为空自动选择传输：非空 → HTTP，否则 → stdio。
+配置里对应的键：`url`（远程端点）、`headers`（如 `Authorization`）。
+
 ## 3. 配置
 
 ```toml
@@ -55,6 +81,13 @@ name = "ghidra"
 command = "C:\\tools\\ghidra-mcp\\ghidra_mcp_server.exe"
 args = []
 enabled = false             # 逆向场景才开（见 §6）
+
+# 远程 Streamable HTTP 服务（T2）：填 url 则走 HTTP、忽略 command，不起子进程
+[[mcp.servers]]
+name = "remote-tools"
+url = "https://mcp.example.com/mcp"
+headers = { Authorization = "Bearer ${MCP_TOKEN}" }
+enabled = false
 ```
 
 ## 4. 工具命名与冲突
@@ -140,6 +173,6 @@ MCP 工具是**外部代码**，比内置工具更危险：
 | 3 | 描述长度控制（§5）+ 命名前缀（§4） | ✅ 已实现（单条截断 descMax + 总量预算 BudgetTools，2026-11-18） |
 | 4 | 生命周期管理（启动/关闭/失败降级） |
 | 5 | `/mcp` 命令族 | ✅ 已实现（2026-11-18） |
-| 6 | Streamable HTTP |
+| 6 | Streamable HTTP | ✅ 已实现（2026-11-18，传输抽象 + httpTransport） |
 
 **在核心 6 个工具稳定之前不要开始**。MCP 很容易变成一个"看起来很酷但主流程还没打磨好"的陷阱。

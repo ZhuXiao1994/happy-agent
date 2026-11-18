@@ -7,6 +7,14 @@ import (
 	"time"
 )
 
+// readerTransport 是测试用传输：从 reader 逐行 Recv，Send 丢弃。
+// 用于直接驱动 readLoop，不需要真实子进程。
+type readerTransport struct{ r *bufio.Reader }
+
+func (t *readerTransport) Recv() ([]byte, error) { return t.r.ReadBytes('\n') }
+func (t *readerTransport) Send(b []byte) error   { return nil }
+func (t *readerTransport) Close() error          { return nil }
+
 // readLoop 要能忽略三种"不该当响应处理"的行：
 //  1. 无法解析的 JSON（server 可能往 stdout 打日志）
 //  2. 没有 id 的通知（server -> client）
@@ -24,7 +32,7 @@ func TestReadLoopIgnoresNoise(t *testing.T) {
 	}, "\n") + "\n"
 
 	c := &Client{
-		stdout:  bufio.NewReader(strings.NewReader(input)),
+		tr:      &readerTransport{r: bufio.NewReader(strings.NewReader(input))},
 		pending: map[int64]chan jsonRPC{},
 		done:    make(chan struct{}),
 	}
@@ -58,7 +66,7 @@ func TestReadLoopOrphanResponseDoesNotBlock(t *testing.T) {
 	}, "\n") + "\n"
 
 	c := &Client{
-		stdout:  bufio.NewReader(strings.NewReader(input)),
+		tr:      &readerTransport{r: bufio.NewReader(strings.NewReader(input))},
 		pending: map[int64]chan jsonRPC{},
 		done:    make(chan struct{}),
 	}

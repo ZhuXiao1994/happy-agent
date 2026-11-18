@@ -16,7 +16,7 @@
 | # | 事项 | 类型 | 证据强度 | 状态 |
 |---|---|---|---|---|
 | T1 | 内存"体感"缓慢消失，疑似 TUI 行缓冲无上限 | 潜在内存泄漏 | 🟡 仅体感，未复现 | 待定（搁置） |
-| T2 | MCP 缺 Streamable HTTP 远程传输 | 功能缺口（规划内） | 🟢 代码确认 | 待定 |
+| T2 | MCP 缺 Streamable HTTP 远程传输 | 功能缺口（规划内） | 🟢 代码确认 | ✅ 已实现 |
 | T3 | MCP 缺工具描述总量预算控制 | 功能缺口（规划内） | 🟢 代码确认 | ✅ 已实现 |
 | T4 | MCP 缺 `/mcp` 运行时命令族 | 功能缺口（规划内） | 🟢 代码确认 | ✅ 已实现 |
 | T5 | 缺 `/cd` 与 `/workspace` 运行时切换工作区 | 体验改进（新功能） | 🟢 需求明确 | ✅ 已实现 |
@@ -78,13 +78,47 @@
 
 ---
 
-## T2 · MCP 缺 Streamable HTTP 远程传输
+## T2 · MCP 缺 Streamable HTTP 远程传输（✅ 已实现 2026-11-18）
 
 - **设计承诺**：`design/09-mcp.md` §2 列 Streamable HTTP 为 P1（远程服务）。
-- **实际**：`internal/mcp/client.go` 只实现 stdio（`exec.Command` + stdin/stdout pipe）。
+- **原状**：`internal/mcp/client.go` 只实现 stdio（`exec.Command` + stdin/stdout pipe）。
 - **影响**：只能接本地子进程 server，接不了远程 MCP 服务。
-- **证据强度**：🟢 代码确认（client.go 无 HTTP 传输路径）。
-- **状态**：待定。优先级最低（只有需要接远程 server 才需要）。
+
+### 实现记录（2026-11-18）
+**传输抽象（`internal/mcp/client.go`）**
+- `Client` 不再直接持有 `cmd/stdin/stdout`，改为持有 `Transport` 接口：
+  `Recv() ([]byte,error)` / `Send([]byte) error` / `Close() error`。
+  `readLoop`（循环 Recv 再按 id 分发）、`call`（Send + 等 pending）、initialize、
+  Close 全部改成走 `Transport`，**stdio 与 HTTP 共用同一套上层逻辑**。
+- `Server` 增 `URL string`、`Headers map[string]string`；`Connect` 按 `URL` 是否为空分流：
+  非空 → `connectHTTP`，否则 → `connectStdio`。
+- 抽出 `finishConnect(ctx, name, tr)`：建 Client、起 readLoop、initialize+list tools（传输无关）。
+- `stdioTransport`：Send 往 stdin 写一行、Recv 从 stdout 读一行、Close 杀进程树（原逻辑平移）。
+
+**HTTP 传输（`internal/mcp/httptransport.go`，新增）**
+- `httpTransport` 实现 Streamable HTTP：每条消息 POST 到同一端点，
+  `Accept: application/json, text/event-stream`；兼容三种响应：
+  ① `202 Accepted`（仅通知，无 body）；② `application/json`（body 即响应）；
+  ③ `text/event-stream`（SSE，逐 `data:` 事件解析，忽略注释/心跳）。
+- 服务端下发 `Mcp-Session-Id` 时自动保存并后续回传（维持会话）。
+- `Send` 收到响应后入内部队列，`Recv` 从队列取（无则阻塞等 `notify`）——与 stdio 互通 readLoop。
+- v1 简化：不实现服务端独立 GET SSE 推送流；每请求一个 POST。
+
+**配置（`internal/config/config.go`）**
+- `MCPServerConfig` 增 `URL`、`Headers`；解析 `url`、`headers`（内联表，复用 `parseInlineEnv`）。
+- `mcpManager` 构造 server 时透传 `URL`/`Headers`。
+
+**测试**
+- `internal/mcp/httptransport_test.go`（httptest.Server）：JSON 传输全链路、SSE 传输、
+  `Mcp-Session-Id` 回传、自定义请求头、双空(command+url)报错。
+- `readloop_test.go` 改用 `readerTransport` 直接驱动 readLoop（不再依赖 `c.stdout`）。
+- `config_test.go`：`TestMCPServerURLHeadersConfig`（url + headers 解析）。
+- **真机冒烟**（`build/happy.exe` + 本地 HTTP MCP server）：配置 `url = http://127.0.0.1:8791/mcp`
+  → `/mcp list` 显示 `httpsrv 已连接 · 1 个工具` → `/mcp tools` 列 `httpsrv__remote_ping`。正常。
+- 全量 `go test ./...` 全绿；`go vet` 干净；改动文件 gofmt 干净。
+
+- **证据强度**：🟢 代码确认。
+- **状态**：✅ 已实现。
 
 ---
 
