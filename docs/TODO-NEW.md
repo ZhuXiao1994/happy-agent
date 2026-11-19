@@ -26,7 +26,7 @@
 | T9 | 数据根固定 `~/.happy`、移除 HAPPY_HOME | 架构调整 | 🟢 已实现 | ✅ 已实现 |
 | T10 | e2e `TestDeniedWriteDoesNotCrash` 既有失败 | 既有缺陷（非本次引入） | 🟢 测试前提错误 | ✅ 已修复 |
 | T11 | 既有门禁基线债（gofmt/loop.go 行数/discarded） | 既有技术债 | 🟢 门禁实测 | ✅ 已清零 |
-| T12 | 对话历史 fork（从某节点开新会话续聊） | 功能缺口（新功能） | 🟢 代码确认无实现 | 待实现 |
+| T12 | 对话历史 fork（从某 user 节点开新会话续聊）`/fork [n]` | 功能缺口（新功能） | 🟢 代码确认无实现 | 待实现（设计已定稿） |
 | T13 | 通用并行子 agent 工具（模型对任意独立子任务并行派发；章节写作为用法示例） | 功能缺口（新功能） | 🟢 代码确认无实现 | 待实现 |
 
 ---
@@ -580,7 +580,7 @@
 
 ---
 
-## T12 · 对话历史 fork：从某节点开新会话续聊（待实现）
+## T12 · 对话历史 fork：从某节点开新会话续聊（待实现，设计已定稿）
 
 ### 需求（操作者 2026-11-19）
 在对话中，需要**以某个历史节点之前的上下文为起点，创建一个新会话，在新会话里继续沟通**。
@@ -588,19 +588,76 @@
 
 ### 现状（代码确认）
 - **全仓无 fork 实现**：grep `fork/Fork/分支会话` 无相关代码（`branch` 均为 git 分支或 UI 显示）。
-- 可复用的底座：`session.Store.LoadRecords`（读某会话全部记录）、`NewSession`（开新会话）、`/resume`（恢复）。
-- **缺的中间环**：把「某会话前 K 条历史」截出来 → 灌进一个新会话文件。
+- 可复用的三个底座（已存在、已核实）：
+  1. `session.Store.LoadRecords(entry)` —— 读出某会话的全部 `[]Record`（JSONL 逐行）。
+  2. `session.Store.NewSession(ws, model)` —— 开新会话文件（新 id + 新 jsonl + 写 meta 记录）。
+  3. `liveSession.NewSession()`（`/new` 命令，live.go:395）——**现成的模板**：关旧 writer → 开新会话文件
+     → `SetLast(新id)` → `History().Reset()`。fork 与它几乎只差「Reset 改成灌入截断历史」。
+- `restoreHistory(sess, recs)`（main.go:1423）—— 把 `[]Record` 灌进 `core.Session.History`，
+  fork 后可直接复用（保证 message 序列合法）。
+- **缺的中间环**：把「某会话前 K 条 Record」截出来 → 写进新会话文件。
 
 ### 与 sub-agent 的区别
-**不是同一层**。fork 是「会话/历史管理」，改 `session` + `tui` 命令层，**不碰 core 的 sub-agent**。
+**不是同一层**。fork 是「会话/历史管理」，改 `session` + `tui` 命令层 + `liveSession`，
+**不碰 core 的 sub-agent / 主循环**。
 
-### 若要实现（候选设计，未定稿）
-- `session` 层：新增「按消息序号/时间戳截断出一段历史」的方法。
-- `tui` 层：`/fork [n]` 命令——以当前会话第 n 条（或「往回退 n 条」）为界，截取之前历史，开新会话文件接着聊。
-- 待定：定位方式（第 N 轮 / 第 N 条 / 从现在回退 N 条）；是否沿用原会话的 workspace/模型。
+### 定稿设计
+
+**命令形态**：`/fork [n]`
+- `/fork`（无参）：列出当前会话的「可 fork 节点」（每条 user 消息为一个节点，编号 + 首句），
+  用现有菜单选择（与 `/provider` 同套 ↑↓/数字兜底）；选中即以该 user 消息**之前**（含该条）为界分叉。
+- `/fork <n>`：直接以第 n 个节点分叉（n = 第 n 条 user 消息，1-based）。
+- 语义：「以该节点及其之前的上下文为起点，开一个新会话继续」。**旧会话原样保留**，可 `/resume` 回。
+
+**分层落点**：
+1. `session` 层（`store.go`）：新增 `ForkSession(entry IndexEntry, uptoRecordIndex int) (*Writer, error)`
+   ——读 `LoadRecords(entry)` → 截取前 `uptoRecordIndex` 条（保留 meta 记录）→ `NewSession` 开新文件 →
+   把截断的 records 逐条 `Append` 进新文件 → 返回新 Writer。
+2. `liveSession` 层（`live.go`）：新增 `Fork(n int) error`，参考 `NewSession()` 模板：
+   - 取当前会话 entry（当前 writer 对应 entry / 或传当前会话 id）；
+   - 调 `store.ForkSession` 得新 writer；
+   - 关旧 writer、`l.writer = 新writer`、`SetLast(新id)`；
+   - 用截断后的 records 重建 `l.sess`（`loader(truncatedRecs)`，复用现有 loader + restoreHistory）；
+   - **保留**模式/边界/破甲/思考深度等设置（与 `/new` 一致）。
+3. `tui` 层（`repl.go`）：`/fork` 分发 + 节点选择菜单（打印当前会话 user 消息列表）；`Session` 接口加
+   `Fork(n int) error` 与「列 fork 节点」的方法（如 `ForkPoints() []SessionInfo` 或复用 `Sessions` 形态）。
+4. `cmdcomplete.go` 注册 `/fork`；i18n 补 `cmd.fork` + `fork.*` 文案。
+
+**定位「节点」的粒度**：以 **user 消息**为节点（最直观：一个「你说的话」= 一个分叉点）。
+截断到「第 n 条 user 消息的 Record 为止」（含该条 user 及其之前全部 assistant/tool 记录），
+不做「单条消息级」的精细截断——够用、且保证 tool 配对不被切断（截断后仍 `restoreHistory` 会 Sanitize）。
+
+**必须注意**：
+- 截断点要**保证 tool_call / tool_result 配对完整**（不能在一个 tool_call 后、其结果前截断）。
+  实现上：以 user 消息为边界（user 消息之前一定是完整的 assistant+tool 序列），天然配对完整。
+- 新会话文件是**新 id**，与旧文件互不影响；旧文件字节不动（旧会话仍可 `/resume`）。
+- 附件（`attachments/<会话id>/`）：fork 不改旧附件；新会话如需附件引用，记录里存的是路径，仍可读。
+
+### 要改/新增（未动）
+| # | 文件 | 动作 |
+|---|---|---|
+| 1 | `internal/session/store.go` | 加 `ForkSession(entry, uptoRecordIndex) (*Writer,error)` |
+| 2 | `internal/session/store_test.go` | 加单测（截断正确、新文件独立、旧文件不变、tool 配对） |
+| 3 | `cmd/happy/live.go` | 加 `liveSession.Fork(n)` + 列 fork 节点方法（参考 NewSession 模板） |
+| 4 | `internal/tui/repl.go` | `/fork` 分发 + 节点选择菜单；`Session` 接口加 `Fork`/`ForkPoints` |
+| 5 | `internal/tui/cmdcomplete.go` | 注册 `/fork` |
+| 6 | `internal/i18n/strings.go` | `cmd.fork` + `fork.*` 文案 |
+| 7 | `cmd/happy/main.go` | 接 `live.fork` / `live.forkPoints` 闭包（复用 loader/restoreHistory） |
+| 8 | `cmd/happy/fork_test.go` / `internal/tui/*_test.go` | 端到端：fork 后新会话历史 = 截断点之前，旧会话仍可 resume |
+
+### 第一步明确不做（划界）
+- 不做「在旧会话里回退/删除某节点」（fork 是**复制**出新会话，旧的不变）。
+- 不做「跨 workspace fork」：只在当前 workspace 的会话内分叉。
+- 不做「任意单条消息级」精细截断（以 user 消息为节点足够）。
+
+### 待确认（动手前需操作者拍板）
+1. **命令名/形态**：`/fork [n]` 可以吗？（无参=菜单选节点，带参=直接第 n 个 user 消息）。
+2. **节点粒度**：以「user 消息」为分叉点，可接受吗？（还是想按「轮次」）。
+3. **fork 后模型**：沿用当前模型，还是沿用旧会话记录里的模型？（建议沿用当前，简单）。
 
 ### 状态
-**待实现**（仅登记，本次不动代码）。
+**待实现（设计已定稿）**：`/fork` 命令 + `session.ForkSession`，复用 `/new` 与 `restoreHistory` 现有底座。
+等操作者确认上面 3 点即可开写。
 
 ---
 
