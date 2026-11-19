@@ -26,6 +26,8 @@
 | T9 | 数据根固定 `~/.happy`、移除 HAPPY_HOME | 架构调整 | 🟢 已实现 | ✅ 已实现 |
 | T10 | e2e `TestDeniedWriteDoesNotCrash` 既有失败 | 既有缺陷（非本次引入） | 🟢 测试前提错误 | ✅ 已修复 |
 | T11 | 既有门禁基线债（gofmt/loop.go 行数/discarded） | 既有技术债 | 🟢 门禁实测 | ✅ 已清零 |
+| T12 | 对话历史 fork（从某节点开新会话续聊） | 功能缺口（新功能） | 🟢 代码确认无实现 | 待实现 |
+| T13 | 真并行章节写作 `WriteChapters`（架构乙） | 功能缺口（新功能） | 🟢 方案已定 | 待实现 |
 
 ---
 
@@ -575,6 +577,68 @@
 - `pwsh -File tools/gate.ps1`：**9 项全通过**（含 e2e）。
 - 全量 `go test ./...` 18 包全绿；`go vet` 干净；`gofmt -l cmd internal tools` 无输出。
 - **无功能变更**：loop.go 拆分是纯移动，core 单测全绿印证行为不变。
+
+---
+
+## T12 · 对话历史 fork：从某节点开新会话续聊（待实现）
+
+### 需求（操作者 2026-11-19）
+在对话中，需要**以某个历史节点之前的上下文为起点，创建一个新会话，在新会话里继续沟通**。
+（旧会话保留，可再次 `/resume`。）
+
+### 现状（代码确认）
+- **全仓无 fork 实现**：grep `fork/Fork/分支会话` 无相关代码（`branch` 均为 git 分支或 UI 显示）。
+- 可复用的底座：`session.Store.LoadRecords`（读某会话全部记录）、`NewSession`（开新会话）、`/resume`（恢复）。
+- **缺的中间环**：把「某会话前 K 条历史」截出来 → 灌进一个新会话文件。
+
+### 与 sub-agent 的区别
+**不是同一层**。fork 是「会话/历史管理」，改 `session` + `tui` 命令层，**不碰 core 的 sub-agent**。
+
+### 若要实现（候选设计，未定稿）
+- `session` 层：新增「按消息序号/时间戳截断出一段历史」的方法。
+- `tui` 层：`/fork [n]` 命令——以当前会话第 n 条（或「往回退 n 条」）为界，截取之前历史，开新会话文件接着聊。
+- 待定：定位方式（第 N 轮 / 第 N 条 / 从现在回退 N 条）；是否沿用原会话的 workspace/模型。
+
+### 状态
+**待实现**（仅登记，本次不动代码）。
+
+---
+
+## T13 · 真并行章节写作 `WriteChapters`（待实现，方案已定 · 架构乙）
+
+### 需求（操作者 2026-11-19）
+写小说：背景/大纲已构建，**每章一个任务，3~4 章一起真·并行写**。要求加速 + 省 token；
+章节**低依赖**（按各章大纲即可），故可用纯并行。
+
+### 方案（已拍板：架构乙）
+**模型自主判断**（说「写章节，用子代理加速」→ 模型自己决定调工具），调**一个** `WriteChapters` 工具，
+**工具内部真并行**（每个章节一个隔离子 Session 写手）。**不改 core 主循环**（主循环是串行执行工具的，
+架构乙把并发封装在工具内，最可控）。
+> 架构甲（改循环让多个 Task 并发）已否决：碰 core、并发写冲突、风险高。
+
+### 要改/新增（未动）
+| # | 文件 | 动作 |
+|---|---|---|
+| 1 | `internal/core/subagent.go` | 改：`RunExplore` 泛化出通用 `RunSubagent`（返回正文） |
+| 2 | `internal/write/writer.go` | 新增：并发编排核心（读设定/大纲、起 N 个隔离子 Session、收集、写文件、汇总） |
+| 3 | `internal/write/writer_test.go` | 新增：单测（解析/并发耗时/失败降级/产出） |
+| 4 | `cmd/happy/writer.go` | 新增：适配成 `tools.Tool`（`Name()="WriteChapters"`, `Parallel()=false`） |
+| 5 | `cmd/happy/main.go` | 改：注册 `WriteChapters` |
+| 6 | `internal/config/config.go` | 改：`write.max_parallel`(默认4)、`write.timeout_minutes`(默认10) |
+| 7 | `internal/prompt/system.go` | 改：引导模型何时调 `WriteChapters` |
+| 8 | `docs/` | 记录设计 |
+
+### 输入约定（待确认）
+`novel/setting.md`（共享设定）+ `novel/outline/NNN.md`（每章大纲）→ `novel/chapters/NNN.md`（产出）。
+
+### 第一步明确不做（划界）
+不做前文摘要传递、不做一致性审校（低依赖先验证「能同时写」）；真出现章节打架再加（第二步）。
+
+### 待确认（动手前需操作者拍板）
+1. 目录/文件名约定（`012.md` vs `第12章`）；2. 并行上限/超时默认值；3. 章节写手默认 prompt 可否覆盖。
+
+### 状态
+**待实现**（方案已定，等操作者确认 3 细节后开写）。
 
 ---
 
