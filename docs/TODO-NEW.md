@@ -659,20 +659,33 @@
 - 其它场景同理，**无需为章节单独做工具**。
 - （可选，若将来章节写作需要额外便利，可再叠一个 `WriteChapters` 薄封装**调用**通用工具，但**通用工具是主入口**。）
 
-### 分层
+### 分层（已按拍板定稿）
 1. **通用底座** `internal/parallel/`：`RunParallel(ctx, tasks, maxParallel)`——并发跑 N 个隔离子 Session
    （独立 History、独立超时；信号量限并发；单点失败降级为该条 error，不影响其它）。
-   `SubTask = {Title, Prompt, SharedContext, Tools(只读), Model}` → 返回正文+错误。
+   `SubTask = {Title, Prompt, SharedContext, Tools, Model}` → 返回**摘要+状态**（正文不回流）。
 2. **工具适配** `cmd/happy/parallel.go`：把底座适配成 `tools.Tool`（`Name()="Parallel"`, `Parallel()=false`）。
 3. **章节等多用途 = 调用方的用法示例**，不是独立实现。
+
+### 已拍板的关键设计（操作者 2026-11-19）
+1. **工具名**：`Parallel`。
+2. **结果返回形态 = B（省 token 优先）**：工具**只回**「每条子任务的摘要/状态（成功/失败 + 简要结论）」，
+   **正文不回流主上下文**；正文由子 agent **自行落盘**到文件。主上下文只收摘要 → 最省 token。
+   - 具体：每个子任务结果含 `{title, ok, summary, files_written[]}`（summary 为子 agent 自报的一句话结论；
+     files_written 为其写入的文件路径，便于主 agent 知道产物在哪）。
+3. **子 agent 权限 = 允许写**：子 agent 拿到**可写工具集**（Read/Glob/Grep/**Write/Edit**/Bash 按需），
+   能把正文写到目标文件。安全边界：仍在 workspace 内由 `perm.Guard` 约束（越界写照常走权限判定）。
+4. **并行上限/超时默认值**：`parallel.max`=4、`parallel.timeout_minutes`=10（可配置）。
+
+> 设计含义：因为「正文落盘 + 只回摘要」，`tools` 不能是只读集——必须含 Write/Edit（拍板 3）。
+> 也因此通用工具**不硬编码文件约定**：写到哪由子任务 prompt 自行表达（如「正文写入 chapters/012.md」）。
 
 ### 要改/新增（未动）
 | # | 文件 | 动作 |
 |---|---|---|
-| 1 | `internal/core/subagent.go` | 改：`RunExplore` 泛化出通用 `RunSubagent`（system/tools 可传入，返回正文） |
-| 2 | `internal/parallel/parallel.go` | 新增：**通用并行底座**（RunParallel + 并发上限 + 失败降级） |
-| 3 | `internal/parallel/parallel_test.go` | 新增：单测（真并发耗时/上限/失败降级） |
-| 4 | `cmd/happy/parallel.go` | 新增：适配成通用 `tools.Tool`（`Parallel`） |
+| 1 | `internal/core/subagent.go` | 改：`RunExplore` 泛化出通用 `RunSubagent`（system/tools 可传入，返回结果摘要） |
+| 2 | `internal/parallel/parallel.go` | 新增：**通用并行底座**（RunParallel + 并发上限 + 失败降级 + 结果摘要聚合） |
+| 3 | `internal/parallel/parallel_test.go` | 新增：单测（真并发耗时/上限/失败降级/摘要聚合） |
+| 4 | `cmd/happy/parallel.go` | 新增：适配成通用 `tools.Tool`（`Parallel`），子 agent 工具集含 Write/Edit |
 | 5 | `cmd/happy/parallel_test.go` | 新增：工具端到端（含一个「章节写作」示例用法，反证通用性） |
 | 6 | `cmd/happy/main.go` | 改：注册 `Parallel` 工具 |
 | 7 | `internal/config/config.go` | 改：`parallel.max`(默认4)、`parallel.timeout_minutes`(默认10) |
@@ -680,22 +693,16 @@
 | 9 | `docs/` | 记录设计（通用底座 + 工具），章节写作仅作示例 |
 
 ### 章节写作**示例用法**（仅演示通用工具的用法，非工具本身）
-模型调用时：`shared_context`=设定底稿，`tasks`=[{title:"第12章", prompt:大纲12}, …]；
-各子 agent 产出正文后由模型/用户决定落盘（或子任务 prompt 里写明「写入 chapters/012.md」）。
-> 文件落盘不再由工具硬编码目录——**通用工具只负责并行跑任务、回结果**；「写哪个文件」由子任务的
-> prompt 自行表达（用现有 Write 工具即可）。保持工具通用、不绑定文件约定。
+模型调用时：`shared_context`=设定底稿，`tasks`=[{title:"第12章", prompt:"按以下大纲写第12章正文，并写入 novel/chapters/012.md。大纲：…"}, …]；
+子 agent **自己把正文写到文件**，工具只回「第12章 ✓ 已写入 novel/chapters/012.md，摘要：…」。
+> 通用工具只负责并行跑任务、回摘要；「写哪个文件」由子任务 prompt 自行表达。保持工具通用、不绑定文件约定。
 
 ### 第一步明确不做（划界）
 不做前文摘要传递、不做一致性审校（先验证「能同时跑」）；这些是**用法层**的增强，不塞进通用工具。
 
-### 待确认（动手前需操作者拍板）
-1. **工具名**：`Parallel` 还是别的（如 `ParallelAgents` / `Batch`）？
-2. **结果返回形态**：每个子任务返回完整正文（token 大），还是工具只回「每条的摘要/首段 + 是否成功」，
-   正文各自落文件、主上下文只收摘要（更省 token）？——这影响「省 token」效果。
-3. **并行上限/超时默认值**（默认 4 / 10 分钟？）；子 agent 是否**只读**（安全）还是允许写。
-
 ### 状态
-**待实现**（方向已定：**通用并行子 agent 工具**，不特化章节；等操作者确认上面 3 点后开写）。
+**待实现（方案已定稿）**：通用并行子 agent 工具 `Parallel`（架构乙；结果回摘要、正文落盘、子 agent 允许写）。
+下一步即可开写。
 
 ---
 
