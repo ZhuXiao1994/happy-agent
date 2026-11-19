@@ -27,7 +27,7 @@
 | T10 | e2e `TestDeniedWriteDoesNotCrash` 既有失败 | 既有缺陷（非本次引入） | 🟢 测试前提错误 | ✅ 已修复 |
 | T11 | 既有门禁基线债（gofmt/loop.go 行数/discarded） | 既有技术债 | 🟢 门禁实测 | ✅ 已清零 |
 | T12 | 对话历史 fork（从某节点开新会话续聊） | 功能缺口（新功能） | 🟢 代码确认无实现 | 待实现 |
-| T13 | 真并行章节写作 `WriteChapters`（架构乙） | 功能缺口（新功能） | 🟢 方案已定 | 待实现 |
+| T13 | 并行子 agent（通用能力；真并行章节写作是其目的之一） | 功能缺口（新功能） | 🟢 代码确认无实现 | 待实现 |
 
 ---
 
@@ -604,41 +604,64 @@
 
 ---
 
-## T13 · 真并行章节写作 `WriteChapters`（待实现，方案已定 · 架构乙）
+## T13 · 并行子 agent（通用能力；真并行章节写作是其目的之一）（待实现，方案方向已定 · 架构乙）
 
-### 需求（操作者 2026-11-19）
-写小说：背景/大纲已构建，**每章一个任务，3~4 章一起真·并行写**。要求加速 + 省 token；
-章节**低依赖**（按各章大纲即可），故可用纯并行。
+> ⚠️ 澄清（操作者 2026-11-19）：**核心需求是「并行子 agent」这个通用能力**。
+> 「真并行写章节」只是它**第一个应用场景（目的之一）**，不是能力本身。
+> 设计上要把「并发执行多个子 agent」做成可复用的底座，章节写作是它的一个封装/调用方。
 
-### 方案（已拍板：架构乙）
-**模型自主判断**（说「写章节，用子代理加速」→ 模型自己决定调工具），调**一个** `WriteChapters` 工具，
-**工具内部真并行**（每个章节一个隔离子 Session 写手）。**不改 core 主循环**（主循环是串行执行工具的，
-架构乙把并发封装在工具内，最可控）。
-> 架构甲（改循环让多个 Task 并发）已否决：碰 core、并发写冲突、风险高。
+### 需求
+- **通用**：能**同时**跑多个**相互独立**的子 agent 子任务（各自独立上下文、各自产出），
+  把「一个个串行派」变成「一批并行跑」——**加速**且**中间过程不污染主上下文（省 token）**。
+- **应用场景之一（写小说）**：背景/大纲已构建好，**每章一个任务、3~4 章一起真·并行写**；
+  章节低依赖，按各章大纲写即可。（这是当前最迫切、用来验证该能力的场景。）
+
+### 现状（代码确认）
+- 现有 `Task`/`RunExplore`（`internal/core/subagent.go`）= **一次一个**子 agent、**串行**、**同步阻塞**主循环。
+- **没有并行能力**：主循环 `internal/core/loop.go:314` 逐个串行 `Exec` 工具；
+  也没有「一次派 N 个隔离子 agent 并发跑」的机制。
+
+### 方案（架构乙：并发封装在工具内，不改 core 主循环）
+**模型自主判断**（说「用子代理加速/并行」→ 模型自己决定调工具）→ 调**一个**「并行子 agent」工具，
+**工具内部真并行**（起 N 个隔离子 Session，各自 ctx+超时，收集结果）。不改 core 主循环。
+> 架构甲（改循环让多个工具并发）已否决：碰 core、并发写冲突、风险高。
+
+### 分层（关键：底座与用途分离）
+1. **通用底座** `internal/parallel/`（或 `internal/paragent/`）：
+   - `RunParallel(ctx, tasks []SubTask, maxParallel int) []Result`：并发跑 N 个隔离子 Session
+     （每个独立 History、独立超时；信号量限并发；单点失败降级为该条 error，不影响其它）。
+   - 每个 `SubTask` = `{System, UserText, Tools(只读), Model}` → 返回正文。
+2. **应用封装**：
+   - **章节写作** `WriteChapters`（第一个用途）——读 `novel/setting.md` + 各章大纲 → 组 N 个 SubTask
+     → 调通用底座 → 各章正文落盘 → 汇总。
+   - 将来其它用途（批量代码审计、批量调研等）复用同一底座，套不同封装。
 
 ### 要改/新增（未动）
 | # | 文件 | 动作 |
 |---|---|---|
-| 1 | `internal/core/subagent.go` | 改：`RunExplore` 泛化出通用 `RunSubagent`（返回正文） |
-| 2 | `internal/write/writer.go` | 新增：并发编排核心（读设定/大纲、起 N 个隔离子 Session、收集、写文件、汇总） |
-| 3 | `internal/write/writer_test.go` | 新增：单测（解析/并发耗时/失败降级/产出） |
-| 4 | `cmd/happy/writer.go` | 新增：适配成 `tools.Tool`（`Name()="WriteChapters"`, `Parallel()=false`） |
-| 5 | `cmd/happy/main.go` | 改：注册 `WriteChapters` |
-| 6 | `internal/config/config.go` | 改：`write.max_parallel`(默认4)、`write.timeout_minutes`(默认10) |
-| 7 | `internal/prompt/system.go` | 改：引导模型何时调 `WriteChapters` |
-| 8 | `docs/` | 记录设计 |
+| 1 | `internal/core/subagent.go` | 改：`RunExplore` 泛化出通用 `RunSubagent`（system/tools 可传入，返回正文） |
+| 2 | `internal/parallel/parallel.go` | 新增：**通用并行底座**（RunParallel + 并发上限 + 失败降级） |
+| 3 | `internal/parallel/parallel_test.go` | 新增：单测（真并发耗时/上限/失败降级） |
+| 4 | `internal/parallel/chapters.go` | 新增：章节写作封装（读设定/大纲→SubTask→底座→落盘→汇总）——**第一个用途** |
+| 5 | `internal/parallel/chapters_test.go` | 新增：章节封装单测（解析/产出/缺文件报错） |
+| 6 | `cmd/happy/parallel.go` | 新增：适配成 `tools.Tool`（如 `WriteChapters`；通用并发也可能另起 `Parallel` 工具） |
+| 7 | `cmd/happy/main.go` | 改：注册工具 |
+| 8 | `internal/config/config.go` | 改：`parallel.max`(默认4)、`parallel.timeout_minutes`(默认10) |
+| 9 | `internal/prompt/system.go` | 改：引导模型何时用并行子 agent |
+| 10 | `docs/` | 记录设计（底座 + 用途） |
 
-### 输入约定（待确认）
+### 章节写作用途的输入约定（待确认）
 `novel/setting.md`（共享设定）+ `novel/outline/NNN.md`（每章大纲）→ `novel/chapters/NNN.md`（产出）。
 
 ### 第一步明确不做（划界）
-不做前文摘要传递、不做一致性审校（低依赖先验证「能同时写」）；真出现章节打架再加（第二步）。
+不做前文摘要传递、不做一致性审校（低依赖先验证「能同时跑」）；真出现章节打架再加（第二步）。
 
 ### 待确认（动手前需操作者拍板）
-1. 目录/文件名约定（`012.md` vs `第12章`）；2. 并行上限/超时默认值；3. 章节写手默认 prompt 可否覆盖。
+1. **工具形态**：`WriteChapters`（章节专用）够不够，还是也要一个通用 `Parallel(subtasks=[...])` 工具让模型随便并行任意子任务？
+2. 章节写作用途：目录/文件名约定（`012.md` vs `第12章`）；并行上限/超时默认值；默认 prompt 可否覆盖。
 
 ### 状态
-**待实现**（方案已定，等操作者确认 3 细节后开写）。
+**待实现**（方向已定：通用并行子 agent 底座 + 章节写作封装；等操作者确认工具形态后开写）。
 
 ---
 
