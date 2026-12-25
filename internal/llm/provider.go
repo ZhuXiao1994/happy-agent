@@ -29,10 +29,12 @@ type ToolCallDelta struct {
 	Args  string // JSON 片段，逐块累加
 }
 
-// Usage 是 token 用量。
+// Usage 是 token 用量（含可选缓存命中/写入量）。
 type Usage struct {
-	InputTokens  int
-	OutputTokens int
+	InputTokens      int
+	OutputTokens     int
+	CacheReadTokens  int
+	CacheWriteTokens int
 }
 
 // StopReason 是结束原因。

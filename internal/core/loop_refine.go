@@ -294,6 +294,7 @@ func (s *Session) RunLoopRefine(ctx context.Context, userText string, lcfg LoopR
 		r := newTurnResult(reason, totalTurns, totalIn, totalOut)
 		r.VerifyStatus = vs
 		r.Final = finalText
+		s.UsageLedger().SetTaskVerifyStatus(s.cfg.SessionID, vs)
 		return r
 	}
 
@@ -498,6 +499,14 @@ func mutatingToolsSince(msgs []Message, fromIdx int) []string {
 	return out
 }
 
+// criticModel 返回用于 Loop 独立审稿的模型：优先使用阶段三配置的 JudgeModel，否则复用主模型。
+func (s *Session) criticModel() Model {
+	if s.cfg.JudgeModel != nil {
+		return s.cfg.JudgeModel
+	}
+	return s.cfg.Model
+}
+
 func (s *Session) buildCriticRequest(userText, draft, toolSummary, focus string, round, maxRounds int) ModelRequest {
 	var b strings.Builder
 	fmt.Fprintf(&b, "## 审稿轮次\n第 %d / %d 轮\n\n", round, maxRounds)
@@ -522,13 +531,15 @@ func (s *Session) buildCriticRequest(userText, draft, toolSummary, focus string,
 	if maxTok <= 0 || maxTok > 2048 {
 		maxTok = 2048
 	}
+	cm := s.criticModel()
 	req := ModelRequest{
-		Model:       s.cfg.Model.Name(),
-		System:      loopCriticSystemPrompt,
-		Messages:    []Message{{Role: RoleUser, Text: b.String(), Meta: Meta{Timestamp: now()}}},
-		Tools:       nil, // 严格隔离：Critic 不暴露任何工具
-		MaxTokens:   maxTok,
-		Temperature: 0,
+		Model:           cm.Name(),
+		System:          loopCriticSystemPrompt,
+		Messages:        []Message{{Role: RoleUser, Text: b.String(), Meta: Meta{Timestamp: now()}}},
+		Tools:           nil, // 严格隔离：Critic 不暴露任何工具
+		MaxTokens:       maxTok,
+		Temperature:     0,
+		ReasoningEffort: s.cfg.JudgeReasoningEffort,
 	}
 	if s.cfg.RequestHook != nil {
 		s.cfg.RequestHook(req)
@@ -536,15 +547,21 @@ func (s *Session) buildCriticRequest(userText, draft, toolSummary, focus string,
 	return req
 }
 
-// callCritic 以干净单轮流式调用模型，不发 EvTextDelta（不泄露内部审稿块到正文），仅累计用量。
-func (s *Session) callCritic(ctx context.Context, req ModelRequest) (ChatResult, error) {
+// callCritic 以干净单轮流式调用审稿模型（Judge），不发 EvTextDelta，统一计入 UsageLedger。
+func (s *Session) callCritic(ctx context.Context, req ModelRequest) (res ChatResult, retErr error) {
+	cm := s.criticModel()
+	start := now()
+	hasUsage := false
+	defer func() {
+		s.recordModelCall(RoleJudge, cm, res.Usage, hasUsage, now().Sub(start), retErr)
+	}()
+
 	callCtx, cancelCall := context.WithCancel(ctx)
 	defer cancelCall()
-	stream, err := s.cfg.Model.Stream(callCtx, req)
+	stream, err := cm.Stream(callCtx, req)
 	if err != nil {
 		return ChatResult{}, err
 	}
-	var res ChatResult
 	firstTimer := time.NewTimer(criticFirstTokenWait)
 	defer firstTimer.Stop()
 	gotFirst := false
@@ -575,7 +592,13 @@ func (s *Session) callCritic(ctx context.Context, req ModelRequest) (ChatResult,
 			res.Text += d.Text
 		}
 		if d.HasUsage {
-			res.Usage = Usage{InputTokens: d.UsageIn, OutputTokens: d.UsageOut}
+			hasUsage = true
+			res.Usage = Usage{
+				InputTokens:      d.UsageIn,
+				OutputTokens:     d.UsageOut,
+				CacheReadTokens:  d.CacheRead,
+				CacheWriteTokens: d.CacheWrite,
+			}
 			if s.cost != nil {
 				s.cost.Add(d.UsageIn, d.UsageOut)
 			}
