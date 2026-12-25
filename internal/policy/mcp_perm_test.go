@@ -31,16 +31,21 @@ func TestMCPToolRequiresApproval(t *testing.T) {
 	t.Logf("拒绝原因: %v", err)
 }
 
-// yolo 模式下 MCP 工具不询问（与内置工具一致）。
-func TestMCPToolYoloSkipsApproval(t *testing.T) {
-	g, _ := perm.NewGuard(perm.Policy{Root: t.TempDir(), Boundary: perm.BoundaryWorkspace})
-	ap := &countApprover{choice: perm.ChoiceNo}
-	gate := perm.NewGate(g, ap, perm.ModeYolo)
-	h := NewHook(gate, nil, t.TempDir())
+// R-01：yolo/goal/loop 模式下外部 MCP 工具同样属于必须批准项，不得静默跳过。
+func TestMCPToolYoloStillRequiresApproval(t *testing.T) {
+	for _, mode := range []perm.Mode{perm.ModeYolo, perm.ModeGoal, perm.ModeLoop} {
+		g, _ := perm.NewGuard(perm.Policy{Root: t.TempDir(), Boundary: perm.BoundaryWorkspace})
+		ap := &countApprover{choice: perm.ChoiceNo}
+		gate := perm.NewGate(g, ap, mode)
+		h := NewHook(gate, nil, t.TempDir())
 
-	_ = h.Before(context.Background(), "mcp__fs__list", []byte(`{"path":"."}`))
-	if ap.called {
-		t.Error("yolo 模式不应询问 MCP 工具")
+		err := h.Before(context.Background(), "mcp__fs__list", []byte(`{"path":"."}`))
+		if !ap.called {
+			t.Errorf("%s 模式下外部 MCP 工具必须触发确认，实际被跳过", mode)
+		}
+		if err == nil {
+			t.Errorf("%s 模式下拒绝外部 MCP 工具后应返回错误", mode)
+		}
 	}
 }
 

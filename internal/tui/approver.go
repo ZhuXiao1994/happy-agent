@@ -74,11 +74,15 @@ func (a *ConsoleApprover) Approve(ctx context.Context, req perm.ApprovalRequest)
 	}
 }
 
-// AutoApprover 总是允许（--yolo）。
+// AutoApprover 仅自动允许可自动批准项；任何 MustApprove 请求（破坏性命令、
+// 环境变量写路径、外部 MCP 工具等）必须拒绝，绝不静默绕过（R-01）。
 type AutoApprover struct{}
 
-// Approve 总是允许。
+// Approve 对普通请求返回允许；对 MustApprove 请求返回拒绝。
 func (AutoApprover) Approve(ctx context.Context, req perm.ApprovalRequest) perm.Choice {
+	if req.MustApprove {
+		return perm.ChoiceNo
+	}
 	return perm.ChoiceYes
 }
 

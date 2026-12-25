@@ -9,7 +9,18 @@ import (
 	"happy-agent/internal/policy"
 	"happy-agent/internal/session"
 	"happy-agent/internal/tools"
+	"happy-agent/internal/tui"
 )
+
+// selectStartupApprover 按运行载体而非模式选择初始审批器（R-01）。
+// 非交互单次 CLI 无人工在场，使用 DenyApprover 确保 MustApprove 项安全拒绝；
+// 交互终端使用 ConsoleApprover（TUI REPL 与 Web 启动后会替换为各自的交互审批器）。
+func selectStartupApprover(singleShot, interactive bool) perm.Approver {
+	if singleShot && !interactive {
+		return tui.DenyApprover{}
+	}
+	return tui.NewConsoleApprover()
+}
 
 // subagentTool 把 core.SubagentTool 适配成 tools.Tool（docs/04 §4）。
 type subagentTool struct {

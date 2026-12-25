@@ -43,10 +43,15 @@ func TestConsoleApproverEOF(t *testing.T) {
 	}
 }
 
-// 高风险请求应标注。
+// 高风险与 MustApprove 请求的审批器行为验证。
 func TestAutoAndDenyApprovers(t *testing.T) {
 	if got := (AutoApprover{}).Approve(context.Background(), perm.ApprovalRequest{}); got != perm.ChoiceYes {
-		t.Fatal("AutoApprover 应总是允许")
+		t.Fatal("AutoApprover 对可自动批准项应允许")
+	}
+	if got := (AutoApprover{}).Approve(context.Background(), perm.ApprovalRequest{
+		Tool: "Bash", Target: "git reset --hard", MustApprove: true,
+	}); got != perm.ChoiceNo {
+		t.Fatal("R-01：AutoApprover 对 MustApprove 请求必须拒绝，不得静默放行")
 	}
 	if got := (DenyApprover{}).Approve(context.Background(), perm.ApprovalRequest{}); got != perm.ChoiceNo {
 		t.Fatal("DenyApprover 应总是拒绝")

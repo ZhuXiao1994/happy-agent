@@ -93,7 +93,7 @@ func TestWorkspaceBashRedirectOutsideBlocked(t *testing.T) {
 	}
 }
 
-// L7：loop 模式下放行审批同 yolo/goal，但硬 Deny 与越界保护绝对不变。
+// L7 + R-01：loop 模式下硬 Deny、越界保护以及外部 MCP 必须批准均不可绕过。
 func TestLoopMode_L7_SecurityBoundaryIntact(t *testing.T) {
 	root := t.TempDir()
 	g, _ := NewGuard(Policy{Root: root, Boundary: BoundaryWorkspace})
@@ -108,8 +108,14 @@ func TestLoopMode_L7_SecurityBoundaryIntact(t *testing.T) {
 	if err := gate.CheckWrite(context.Background(), "Write", `C:\Windows\System32\drivers\etc\hosts`, ""); err == nil {
 		t.Fatal("loop 模式下写系统保护目录必须被拦截")
 	}
-	if err := gate.CheckForeignTool(context.Background(), "mcp_echo", "arg", ""); err != nil {
-		t.Fatalf("loop 模式下外部工具放行策略应同 yolo/goal，实得: %v", err)
+	// R-01：外部 MCP 工具属于必须批准项，无交互审批器时不得静默放行
+	if err := gate.CheckForeignTool(context.Background(), "mcp_echo", "arg", ""); err == nil {
+		t.Fatal("loop 模式下无审批器时外部 MCP 工具必须被拒绝")
+	}
+	// 经人工明确批准后才允许执行
+	allowGate := NewGate(g, &tierCountingApprover{choice: ChoiceYes}, ModeLoop)
+	if err := allowGate.CheckForeignTool(context.Background(), "mcp_echo", "arg", ""); err != nil {
+		t.Fatalf("loop 模式下经人工批准的外部 MCP 工具应放行，实得: %v", err)
 	}
 }
 

@@ -365,7 +365,11 @@ func run(args []string) int {
 		fmt.Fprintf(os.Stderr, "配置错误: %v\n", err)
 		return 1
 	}
-	// 【阶段 3】命令行覆盖配置：--mode / --provider 覆盖刚加载的 cfg 并做严格校验。
+	// 【阶段 3】命令行覆盖配置：--yolo / --mode / --provider 覆盖刚加载的 cfg 并做严格校验。
+	if yoloArg && modeArg == "" {
+		// 与 --plan 对称：--yolo 等价于 --mode yolo，确保 CLI / TUI / Web 启动态一致（R-01）。
+		modeArg = "yolo"
+	}
 	if modeArg != "" {
 		// 和 REPL 的 /mode 一致：非法模式名必须拒绝。
 		// 接受它会让 Gate 里 plan/yolo 的判断全部落空，行为退化成 default，
@@ -571,15 +575,10 @@ func run(args []string) int {
 	// 界面语言：环境变量 HAPPY_LANG 优先，其次读持久化的 <HAPPY_HOME>/lang，默认中文。
 	initLang()
 
-	var approver perm.Approver
-	switch {
-	case yoloArg || cfg.Mode == "yolo" || cfg.Mode == "goal" || cfg.Mode == "loop":
-		approver = tui.AutoApprover{}
-	case single != "" && !interactiveTerminal():
-		approver = tui.DenyApprover{}
-	default:
-		approver = tui.NewConsoleApprover()
-	}
+	// 启动审批器仅由运行载体决定，不再按 --yolo / --mode 偷偷替换成 AutoApprover（R-01）：
+	// 权限档位统一由 perm.Gate 控制，确保 CLI 单次、TUI、Web 在启动与运行时切换下
+	// 对硬拒绝、必须批准（confirmPatterns / EnvVarPaths / MCP）、可自动批准三类决策完全一致。
+	approver := selectStartupApprover(single != "", interactiveTerminal())
 
 	// 快照自动清理（docs/08 §1.4）。
 	// 背景：备份只增不减，实测改一个 5KB 文件 30 轮就积累 287KB。
