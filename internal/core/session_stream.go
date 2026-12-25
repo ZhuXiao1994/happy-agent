@@ -18,21 +18,69 @@ type ChatResult struct {
 	Usage     Usage
 }
 
-// Usage 是 token 用量。
+// Usage 是 token 用量（含可选缓存命中/写入 token）。
 type Usage struct {
-	InputTokens  int
-	OutputTokens int
+	InputTokens      int
+	OutputTokens     int
+	CacheReadTokens  int
+	CacheWriteTokens int
+}
+
+// recordModelCall 将单次模型调用统一写入 UsageLedger（冻结当次 provider/model 费率，阶段三）。
+func (s *Session) recordModelCall(stage ModelRole, m Model, u Usage, hasUsage bool, dur time.Duration, err error) {
+	if stage == "" {
+		stage = RoleMain
+	}
+	prov := providerNameOf(m)
+	modelName := ""
+	if m != nil {
+		modelName = m.Name()
+	}
+	status := UsageUnknown
+	if hasUsage {
+		status = UsageKnown
+	}
+	var pricing ModelPricing
+	if s.cfg.PricingFor != nil {
+		pricing = s.cfg.PricingFor(prov, modelName)
+	}
+	rec := UsageRecord{
+		TaskID:           s.cfg.SessionID,
+		Stage:            stage,
+		Provider:         prov,
+		Model:            modelName,
+		InputTokens:      u.InputTokens,
+		OutputTokens:     u.OutputTokens,
+		CacheReadTokens:  u.CacheReadTokens,
+		CacheWriteTokens: u.CacheWriteTokens,
+		UsageStatus:      status,
+		DurationMs:       dur.Milliseconds(),
+		ErrorClass:       ClassifyError(err),
+	}
+	if err != nil {
+		rec.ErrorMsg = err.Error()
+	}
+	_ = s.UsageLedger().Record(rec, pricing)
 }
 
 // callModel 流式调用并把文本增量转成事件，聚合工具调用。
-func (s *Session) callModel(ctx context.Context, req ModelRequest, turn int) (ChatResult, error) {
+func (s *Session) callModel(ctx context.Context, req ModelRequest, turn int) (res ChatResult, retErr error) {
+	start := now()
+	hasUsage := false
+	stage := s.cfg.Stage
+	if stage == "" {
+		stage = RoleMain
+	}
+	defer func() {
+		s.recordModelCall(stage, s.cfg.Model, res.Usage, hasUsage, now().Sub(start), retErr)
+	}()
+
 	callCtx, cancelCall := context.WithCancel(ctx)
 	defer cancelCall()
 	stream, err := s.cfg.Model.Stream(callCtx, req)
 	if err != nil {
 		return ChatResult{}, err
 	}
-	var res ChatResult
 	type buf struct {
 		id, name string
 		args     []byte
@@ -78,7 +126,13 @@ func (s *Session) callModel(ctx context.Context, req ModelRequest, turn int) (Ch
 			}
 		}
 		if d.HasUsage {
-			res.Usage = Usage{InputTokens: d.UsageIn, OutputTokens: d.UsageOut}
+			hasUsage = true
+			res.Usage = Usage{
+				InputTokens:      d.UsageIn,
+				OutputTokens:     d.UsageOut,
+				CacheReadTokens:  d.CacheRead,
+				CacheWriteTokens: d.CacheWrite,
+			}
 			if s.cost != nil {
 				s.cost.Add(d.UsageIn, d.UsageOut)
 			}

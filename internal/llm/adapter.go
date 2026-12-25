@@ -16,7 +16,8 @@ type modelAdapter struct {
 	model string
 }
 
-func (a *modelAdapter) Name() string { return a.model }
+func (a *modelAdapter) Name() string         { return a.model }
+func (a *modelAdapter) ProviderName() string { return a.p.Name() }
 
 func (a *modelAdapter) Stream(ctx context.Context, req core.ModelRequest) (<-chan core.ModelDelta, error) {
 	lreq := Request{
@@ -48,6 +49,8 @@ func (a *modelAdapter) Stream(ctx context.Context, req core.ModelRequest) (<-cha
 					md.HasUsage = true
 					md.UsageIn = d.Usage.InputTokens
 					md.UsageOut = d.Usage.OutputTokens
+					md.CacheRead = d.Usage.CacheReadTokens
+					md.CacheWrite = d.Usage.CacheWriteTokens
 				}
 				if d.StopReason != StopNone {
 					md.Stop = string(d.StopReason)

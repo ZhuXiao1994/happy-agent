@@ -110,7 +110,12 @@ func (s *Summarizer) SummarizeWithUsage(ctx context.Context, previous string, ms
 				goto done
 			}
 			if d.HasUsage {
-				usage = Usage{InputTokens: d.UsageIn, OutputTokens: d.UsageOut}
+				usage = Usage{
+					InputTokens:      d.UsageIn,
+					OutputTokens:     d.UsageOut,
+					CacheReadTokens:  d.CacheRead,
+					CacheWriteTokens: d.CacheWrite,
+				}
 				hasUsage = true
 			}
 			if d.Err != nil {

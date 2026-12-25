@@ -204,12 +204,14 @@ func (s *Session) RunGoal(ctx context.Context, userText string, gcfg GoalConfig)
 		case "met":
 			r := withTotals(res)
 			r.VerifyStatus = VerifyPass
+			s.UsageLedger().SetTaskVerifyStatus(s.cfg.SessionID, VerifyPass)
 			return r, true
 		case "blocked":
 			r := withTotals(res)
 			r.Reason = "blocked"
 			r.VerifyStatus = VerifyBlocked
 			r.Final += "\n\n[goal 报告] 受阻：" + evidence
+			s.UsageLedger().SetTaskVerifyStatus(s.cfg.SessionID, VerifyBlocked)
 			return r, false
 		}
 

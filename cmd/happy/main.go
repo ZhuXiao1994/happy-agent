@@ -620,6 +620,13 @@ func run(args []string) int {
 		pojiaState = pojiaStore.Set(pojiaState)
 	}
 
+	// 阶段三：统一用量账本、按供应商独立费率查表与四角色模型路由（均可选，未配回落主模型）
+	usageLedger := core.NewUsageLedger()
+	pricingFn := pricingForConfig(cfg)
+	exploreRole := resolveRoleModel(cfg, "explore", model)
+	summarizerRole := resolveRoleModel(cfg, "summarizer", nil)
+	judgeRole := resolveRoleModel(cfg, "judge", nil)
+
 	// buildWorkspace 构建/重建"与当前工作区绑定"的全部组件（T5 的核心）：
 	// 工具注册表（含 subagent、把不依赖工作区的 MCP 工具重新挂上）、权限守卫、
 	// 权限闸门、策略钩子、undo 栈、prompt 中间块（含 repo map）、system prompt、会话存储。
@@ -639,7 +646,10 @@ func run(args []string) int {
 			Approver:              approver,
 			Snap:                  snap,
 			EnableSubagent:        cfg.Subagent,
-			Model:                 model,
+			Model:                 exploreRole.Model,
+			SubagentThinking:      exploreRole.Thinking,
+			UsageLedger:           usageLedger,
+			PricingFor:            pricingFn,
 			MaxOutputTokens:       cfg.MaxOutput,
 			SubagentContextBudget: effectiveContextSize(cfg.Provider.ContextSize) * 60 / 100,
 			ExternalTools:         mgr.Tools(),
@@ -874,7 +884,7 @@ func run(args []string) int {
 		}
 
 		sess := core.NewSession(core.LoopConfig{
-			Model:         model,
+			Model:         wrapProviderModel(model, cfg.Provider.Name),
 			Tools:         runner,
 			System:        taskSystem,
 			MaxTurns:      cfg.MaxTurns,
@@ -882,13 +892,20 @@ func run(args []string) int {
 			ContextBudget: budget,
 			Summarizer:    &core.Summarizer{Model: model},
 			SummarizerFor: func() *core.Summarizer {
-				return &core.Summarizer{Model: model}
+				if summarizerRole.Configured && summarizerRole.Model != nil {
+					return &core.Summarizer{Model: summarizerRole.Model}
+				}
+				return &core.Summarizer{Model: wrapProviderModel(model, cfg.Provider.Name)}
 			},
-			Cost:      costTracker,
-			Guard:     pojiaGuard,
-			SessionID: sid,
-			PlanMode:  curMode == "plan",
-			OnEvent:   recSink,
+			Cost:                 costTracker,
+			UsageLedger:          usageLedger,
+			PricingFor:           pricingFn,
+			JudgeModel:           judgeRole.Model,
+			JudgeReasoningEffort: judgeRole.Thinking,
+			Guard:                pojiaGuard,
+			SessionID:            sid,
+			PlanMode:             curMode == "plan",
+			OnEvent:              recSink,
 		})
 		restoreHistory(sess, restored)
 
@@ -975,28 +992,36 @@ func run(args []string) int {
 	// 否则切换模式会丢失上下文（真实 bug：切 /mode plan 后模型忘记之前说过的话）。
 	var makeSess func(mode string, sink func(core.Event), carry []core.Message) *core.Session
 	makeSess = func(mode string, sink func(core.Event), carry []core.Message) *core.Session {
+		activeModel := wrapProviderModel(curModel, cfg.Provider.Name)
 		s := core.NewSession(core.LoopConfig{
-			Model:         curModel,
+			Model:         activeModel,
 			Tools:         runner,
 			System:        system,
 			MaxTurns:      cfg.MaxTurns,
 			MaxTokens:     cfg.MaxOutput,
 			ContextBudget: budget,
-			Summarizer:    &core.Summarizer{Model: curModel},
-			// 动态摘要路由：每次摘要使用"当前模型"（切换后即最后生效的那个）。
-			// 参照 DSH——用最后答话的路由摘要，避免用溢出模型总结自己的溢出。
+			Summarizer:    &core.Summarizer{Model: activeModel},
+			// 动态摘要路由：显式配置了 [roles.summarizer] 时优先使用摘要角色模型，
+			// 否则沿用"当前模型"（切换后即最后生效的那个）。
 			SummarizerFor: func() *core.Summarizer {
+				if summarizerRole.Configured && summarizerRole.Model != nil {
+					return &core.Summarizer{Model: summarizerRole.Model}
+				}
 				if curModel == nil {
 					return nil
 				}
-				return &core.Summarizer{Model: curModel}
+				return &core.Summarizer{Model: wrapProviderModel(curModel, cfg.Provider.Name)}
 			},
-			Cost:            costTracker,
-			Guard:           pojiaGuard,
-			SessionID:       sid,
-			PlanMode:        mode == "plan",
-			OnEvent:         sink,
-			ReasoningEffort: live.thinking,
+			Cost:                 costTracker,
+			UsageLedger:          usageLedger,
+			PricingFor:           pricingFn,
+			JudgeModel:           judgeRole.Model,
+			JudgeReasoningEffort: judgeRole.Thinking,
+			Guard:                pojiaGuard,
+			SessionID:            sid,
+			PlanMode:             mode == "plan",
+			OnEvent:              sink,
+			ReasoningEffort:      live.thinking,
 			// 每轮请求前刷新"用户最近一条消息"：MCP 工具描述总量预算（T3）用它判定
 			// "被提及过的工具"并优先保留。只在注册表里存在 MCP 工具时有意义——
 			// 纯内置工具时 SetUserText 是廉价赋值，不影响性能。

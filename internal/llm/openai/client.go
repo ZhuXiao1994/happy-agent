@@ -159,8 +159,14 @@ type wireStreamResp struct {
 		FinishReason string    `json:"finish_reason"`
 	} `json:"choices"`
 	Usage *struct {
-		PromptTokens     int `json:"prompt_tokens"`
-		CompletionTokens int `json:"completion_tokens"`
+		PromptTokens             int `json:"prompt_tokens"`
+		CompletionTokens         int `json:"completion_tokens"`
+		PromptCacheHitTokens     int `json:"prompt_cache_hit_tokens"`
+		CacheReadInputTokens     int `json:"cache_read_input_tokens"`
+		CacheCreationInputTokens int `json:"cache_creation_input_tokens"`
+		PromptTokensDetails      *struct {
+			CachedTokens int `json:"cached_tokens"`
+		} `json:"prompt_tokens_details"`
 	} `json:"usage"`
 	Error *struct {
 		Message string `json:"message"`
@@ -538,7 +544,19 @@ func parseSSE(ctx context.Context, r io.Reader, ch chan<- llm.Delta) {
 			}
 		}
 		if sp.Usage != nil {
-			if !sendDelta(ctx, ch, llm.Delta{Usage: &llm.Usage{InputTokens: sp.Usage.PromptTokens, OutputTokens: sp.Usage.CompletionTokens}}) {
+			cacheRead := sp.Usage.PromptCacheHitTokens
+			if sp.Usage.PromptTokensDetails != nil && sp.Usage.PromptTokensDetails.CachedTokens > cacheRead {
+				cacheRead = sp.Usage.PromptTokensDetails.CachedTokens
+			}
+			if sp.Usage.CacheReadInputTokens > cacheRead {
+				cacheRead = sp.Usage.CacheReadInputTokens
+			}
+			if !sendDelta(ctx, ch, llm.Delta{Usage: &llm.Usage{
+				InputTokens:      sp.Usage.PromptTokens,
+				OutputTokens:     sp.Usage.CompletionTokens,
+				CacheReadTokens:  cacheRead,
+				CacheWriteTokens: sp.Usage.CacheCreationInputTokens,
+			}}) {
 				return
 			}
 		}

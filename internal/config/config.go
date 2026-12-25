@@ -18,6 +18,8 @@ type Config struct {
 	Providers map[string]ProviderConfig
 	// DefaultProvider 是默认供应商名（为空则用 Provider）。
 	DefaultProvider string
+	// Roles 是按角色配置的模型路由（阶段三：main / explore / summarizer / judge，可选）。
+	Roles map[string]RoleConfig
 
 	Mode      string // plan | default | yolo | goal | loop
 	MaxTurns  int
@@ -76,6 +78,13 @@ type MCPServerConfig struct {
 	Enabled bool
 }
 
+// RoleConfig 描述单个角色（main / explore / summarizer / judge）的模型与推理强度覆盖（阶段三）。
+type RoleConfig struct {
+	Provider string // 可选：指定供应商名（留空复用默认/当前供应商）
+	Model    string // 可选：指定模型 ID（留空复用该供应商默认模型）
+	Thinking string // 可选：off | low | medium | high | max
+}
+
 // ProviderConfig 是单个 provider 的配置。
 type ProviderConfig struct {
 	Name        string // 供应商名，如 "commandcode"
@@ -86,6 +95,10 @@ type ProviderConfig struct {
 	APIKey      string // 直接填写（优先级低于 env）；合并后填充
 	ContextSize int
 	MaxOutput   int
+	// 供应商独立费率（美元/百万 token，阶段三）；0 表示未单独配置，绝不跨供应商假设。
+	PriceInPerM        float64
+	PriceOutPerM       float64
+	PriceCacheReadPerM float64
 	// Disabled 为 true 时该 provider 被禁用（/provider 里可切换）。
 	// 用"禁用"而非"启用"，这样零值(未写该键)=启用，符合直觉。
 	Disabled bool
@@ -168,6 +181,15 @@ func (c *Config) ResolveProvider() error {
 				if p.MaxOutput > 0 {
 					merged.MaxOutput = p.MaxOutput
 				}
+				if p.PriceInPerM > 0 {
+					merged.PriceInPerM = p.PriceInPerM
+				}
+				if p.PriceOutPerM > 0 {
+					merged.PriceOutPerM = p.PriceOutPerM
+				}
+				if p.PriceCacheReadPerM > 0 {
+					merged.PriceCacheReadPerM = p.PriceCacheReadPerM
+				}
 				merged.Name = name
 				c.Provider = merged
 			}
@@ -199,6 +221,7 @@ func defaults() *Config {
 			MaxOutput:   8192,
 		},
 		Providers: map[string]ProviderConfig{},
+		Roles:     map[string]RoleConfig{},
 		Mode:      "default",
 		MaxTurns:  200,
 		MaxOutput: 8192,
@@ -363,12 +386,44 @@ func setKey(cfg *Config, section, key, val, path string, ln int) error {
 			p.ContextSize = atoiOr(p.ContextSize, val)
 		case "max_output":
 			p.MaxOutput = atoiOr(p.MaxOutput, val)
+		case "price_in_per_m":
+			p.PriceInPerM = atofOr(p.PriceInPerM, val)
+		case "price_out_per_m":
+			p.PriceOutPerM = atofOr(p.PriceOutPerM, val)
+		case "price_cache_read_per_m":
+			p.PriceCacheReadPerM = atofOr(p.PriceCacheReadPerM, val)
 		case "disabled":
 			p.Disabled = val == "true" || val == "1"
 		default:
 			return fmt.Errorf("%s:%d 未知配置项 %q（检查拼写）", path, ln, section+"."+key)
 		}
 		cfg.Providers[name] = p
+		return nil
+	}
+
+	// [roles.<role>] 段（阶段三：main / explore / summarizer / judge）
+	if strings.HasPrefix(section, "roles.") {
+		role := strings.ToLower(strings.TrimSpace(strings.TrimPrefix(section, "roles.")))
+		switch role {
+		case "main", "explore", "summarizer", "judge":
+		default:
+			return fmt.Errorf("%s:%d 未知角色 %q（可用: main | explore | summarizer | judge）", path, ln, role)
+		}
+		if cfg.Roles == nil {
+			cfg.Roles = map[string]RoleConfig{}
+		}
+		rc := cfg.Roles[role]
+		switch key {
+		case "provider":
+			rc.Provider = val
+		case "model":
+			rc.Model = val
+		case "thinking":
+			rc.Thinking = strings.ToLower(strings.TrimSpace(val))
+		default:
+			return fmt.Errorf("%s:%d 未知配置项 %q（检查拼写）", path, ln, section+"."+key)
+		}
+		cfg.Roles[role] = rc
 		return nil
 	}
 

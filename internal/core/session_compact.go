@@ -324,9 +324,11 @@ func (s *Session) trySummarize(ctx context.Context, retain int) (string, bool) {
 			}
 		}
 	}
+	sumStart := now()
 	sum, usage, hasUsage, err := sm.SummarizeWithUsage(ctx, prevSummary, head)
-	// 先记账再校验：即使失败、重试或因"摘要不够小"被丢弃，实际产生的 token 消耗也必须入账（P1-04）。
+	// 先记账再校验：即使失败、重试或因"摘要不够小"被丢弃，实际产生的 token 消耗也必须入账（P1-04 & 阶段三）。
 	s.recordSummaryUsage(usage, hasUsage)
+	s.recordModelCall(RoleSummarizer, sm.Model, usage, hasUsage, now().Sub(sumStart), err)
 	if err != nil || sum == "" {
 		return "", false
 	}

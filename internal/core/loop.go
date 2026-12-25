@@ -58,6 +58,12 @@ type LoopConfig struct {
 	// MaxDuration 是单轮任务的墙钟上限（0 => defaultTurnMaxDuration）。
 	// 只有轮次上限时，慢模型下 200 轮可能跑数小时。
 	MaxDuration time.Duration
+	// 阶段三：角色化调度与统一用量账本（均可选，向后兼容）。
+	Stage                ModelRole                                 // 默认 RoleMain；探索子代理为 RoleExplore
+	UsageLedger          *UsageLedger                              // 共享用量账本（nil 时由 Session 独立创建）
+	PricingFor           func(provider, model string) ModelPricing // 按 provider/model 解析独立费率
+	JudgeModel           Model                                     // 可选：Loop 独立评审模型（nil 时复用 Model）
+	JudgeReasoningEffort string                                    // 可选：独立评审推理强度
 }
 
 // Guard 是 core 依赖的破甲接口（由 pojia.Guard 实现）。
@@ -89,6 +95,7 @@ type Session struct {
 	pendingCompactOut   int
 	pendingCompactKnown bool
 	ledger              *EvidenceLedger // 阶段二：任务级轻量证据账本
+	usageLedger         *UsageLedger    // 阶段三：统一模型调用与成本计量账本
 }
 
 // NewSession 创建会话。
@@ -99,17 +106,30 @@ func NewSession(cfg LoopConfig) *Session {
 	if cfg.OnEvent == nil {
 		cfg.OnEvent = func(Event) {}
 	}
+	ul := cfg.UsageLedger
+	if ul == nil {
+		ul = NewUsageLedger()
+	}
 	return &Session{
-		cfg:       cfg,
-		history:   NewHistory(),
-		compactor: NewCompactor(),
-		cost:      cfg.Cost,
-		ledger:    NewEvidenceLedger(),
+		cfg:         cfg,
+		history:     NewHistory(),
+		compactor:   NewCompactor(),
+		cost:        cfg.Cost,
+		ledger:      NewEvidenceLedger(),
+		usageLedger: ul,
 	}
 }
 
 // History 暴露只读历史（测试用）。
 func (s *Session) History() *History { return s.history }
+
+// UsageLedger 返回当前会话的统一模型调用计量账本（阶段三）。
+func (s *Session) UsageLedger() *UsageLedger {
+	if s.usageLedger == nil {
+		s.usageLedger = NewUsageLedger()
+	}
+	return s.usageLedger
+}
 
 // Ledger 返回当前会话的任务级证据账本（阶段二 & R-06）。
 func (s *Session) Ledger() *EvidenceLedger {

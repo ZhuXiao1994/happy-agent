@@ -7,7 +7,7 @@ import (
 	"time"
 )
 
-// SubagentConfig 是 subagent 的配置（docs/04 §4）。
+// SubagentConfig 是 subagent 的配置（docs/04 §4 & 阶段三）。
 type SubagentConfig struct {
 	Model         Model
 	Tools         ToolRunner // 应是只读工具集
@@ -17,6 +17,11 @@ type SubagentConfig struct {
 	ContextBudget int
 	// MaxDuration 是子代理的时长上限；<=0 用 defaultSubagentTimeout（5 分钟）。
 	MaxDuration time.Duration
+	// 阶段三：独立探索推理强度与共享用量账本
+	ReasoningEffort string
+	UsageLedger     *UsageLedger
+	PricingFor      func(provider, model string) ModelPricing
+	TaskID          string
 }
 
 // SubagentResult 是探索结果。
@@ -70,12 +75,17 @@ func RunExplore(ctx context.Context, cfg SubagentConfig, question string) Subage
 		sys = exploreSystem
 	}
 	s := NewSession(LoopConfig{
-		Model:         cfg.Model,
-		Tools:         cfg.Tools,
-		System:        sys,
-		MaxTurns:      cfg.MaxTurns,
-		MaxTokens:     cfg.MaxTokens,
-		ContextBudget: cfg.ContextBudget,
+		Model:           cfg.Model,
+		Tools:           cfg.Tools,
+		System:          sys,
+		MaxTurns:        cfg.MaxTurns,
+		MaxTokens:       cfg.MaxTokens,
+		ContextBudget:   cfg.ContextBudget,
+		ReasoningEffort: cfg.ReasoningEffort,
+		Stage:           RoleExplore,
+		UsageLedger:     cfg.UsageLedger,
+		PricingFor:      cfg.PricingFor,
+		SessionID:       cfg.TaskID,
 		// 不传 Guard：subagent 不做破甲兜底
 	})
 	res := s.Run(subCtx, question)

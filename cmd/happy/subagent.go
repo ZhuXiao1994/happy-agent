@@ -51,6 +51,10 @@ type workspaceToolsConfig struct {
 	Snap                  *session.Snapshot
 	EnableSubagent        bool
 	Model                 core.Model
+	SubagentThinking      string
+	UsageLedger           *core.UsageLedger
+	PricingFor            func(provider, model string) core.ModelPricing
+	TaskID                string
 	MaxOutputTokens       int
 	SubagentContextBudget int
 	ExternalTools         []tools.Tool
@@ -94,11 +98,15 @@ func assembleWorkspaceTools(cfg workspaceToolsConfig) (*workspaceToolsBundle, er
 		subHook := policy.NewSubagentHook(gate, cfg.Root)
 		reg.Add(&subagentTool{
 			cfg: core.SubagentConfig{
-				Model:         cfg.Model,
-				Tools:         tools.AsRunnerWithHook(subTools, subHook),
-				MaxTurns:      30,
-				MaxTokens:     cfg.MaxOutputTokens,
-				ContextBudget: cfg.SubagentContextBudget,
+				Model:           cfg.Model,
+				Tools:           tools.AsRunnerWithHook(subTools, subHook),
+				MaxTurns:        30,
+				MaxTokens:       cfg.MaxOutputTokens,
+				ContextBudget:   cfg.SubagentContextBudget,
+				ReasoningEffort: cfg.SubagentThinking,
+				UsageLedger:     cfg.UsageLedger,
+				PricingFor:      cfg.PricingFor,
+				TaskID:          cfg.TaskID,
 			},
 		})
 	}
