@@ -14,10 +14,17 @@ import (
 // 这是"像 /mode 一样上下选"的核心交互（里程碑 183）。
 // 仅在逐键可用时由调用方启用；不可用时调用方退回数字输入。
 //
-// 返回 (idx, ok)：ok=false 表示用户取消（Esc）或读取失败。
-func (r *REPL) selectMenu(title string, options []string, def int) (int, bool) {
+// 返回 (idx, ok, canceled)：
+//   - ok=true            → 选中 idx；
+//   - ok=false,canceled=true  → **用户按了 Esc/Ctrl+C**，整条命令应当作罢；
+//   - ok=false,canceled=false → 菜单不可用（非控制台/设置失败），调用方退回数字选择。
+//
+// 这个区分是必须的（里程碑 219）：原来 Esc 与"不可用"都返回 false，调用方于是
+// 打印"输入编号"并继续读一行——用户按 Esc 后敲的 `/quit` 正好被那行读走，
+// 表现为"要按两次 /quit 才退出"。
+func (r *REPL) selectMenu(title string, options []string, def int) (int, bool, bool) {
 	if len(options) == 0 {
-		return 0, false
+		return 0, false, false
 	}
 	// 备用屏模式：用 modal 覆盖层 + 整屏重绘（里程碑 199）。
 	// 与旧增量绘制彻底分道，避免两套渲染在备用屏里打架。
@@ -31,7 +38,7 @@ func (r *REPL) selectMenu(title string, options []string, def int) (int, bool) {
 		fmt.Fprintln(r.out, style.FG(style.Warn,
 			"[菜单] 取 stdin console 模式失败（stdin 非控制台句柄），退回数字选择"))
 		r.out.Flush()
-		return 0, false
+		return 0, false, false
 	}
 	oldOut, _ := getConsoleModeW(hOut)
 	newIn := oldIn &^ (enableLineInput | enableEchoInput | enableProcessedInput)
@@ -39,7 +46,7 @@ func (r *REPL) selectMenu(title string, options []string, def int) (int, bool) {
 		fmt.Fprintln(r.out, style.FG(style.Warn,
 			"[菜单] SetConsoleMode 关闭行缓冲失败，退回数字选择"))
 		r.out.Flush()
-		return 0, false
+		return 0, false, false
 	}
 	defer func() {
 		setConsoleModeW(hIn, oldIn)
@@ -65,7 +72,7 @@ func (r *REPL) selectMenu(title string, options []string, def int) (int, bool) {
 	for {
 		ke, ok := readConsoleOneKey(hIn)
 		if !ok {
-			return 0, false
+			return 0, false, false
 		}
 		if !ke.down {
 			continue
@@ -73,9 +80,12 @@ func (r *REPL) selectMenu(title string, options []string, def int) (int, bool) {
 		switch ke.vk {
 		case vkReturn:
 			r.clearMenu(menuLines)
-			fmt.Fprint(r.out, style.FG(style.User, "> ")+options[sel]+"\r\n")
+			// quietMenu：调用方会自己打更完整的结果，这里不再回显选项原文。
+			if !r.quietMenu {
+				fmt.Fprint(r.out, style.FG(style.User, "> ")+options[sel]+"\r\n")
+			}
 			r.out.Flush()
-			return sel, true
+			return sel, true, false
 		case vkUp:
 			sel--
 			if sel < 0 {
@@ -91,7 +101,7 @@ func (r *REPL) selectMenu(title string, options []string, def int) (int, bool) {
 		case vkEscape:
 			r.clearMenu(menuLines)
 			r.out.Flush()
-			return 0, false
+			return 0, false, true
 		}
 	}
 }
@@ -146,16 +156,16 @@ func (r *REPL) drawMenu(title string, options []string, sel int, prev int) int {
 
 // selectMenuAlt 是备用屏模式的 ↑↓ 菜单：设置 scr.modal 后整屏重绘，
 // 逐键改选中项、Enter 确认、Esc 取消。返回 (idx, ok)。
-func (r *REPL) selectMenuAlt(title string, options []string, def int) (int, bool) {
+func (r *REPL) selectMenuAlt(title string, options []string, def int) (int, bool, bool) {
 	hIn, _, _ := procGetStdHandle.Call(stdInputHandle)
 	oldIn, okIn := getConsoleModeW(hIn)
 	if !okIn {
-		return 0, false
+		return 0, false, false
 	}
 	newIn := oldIn &^ (enableLineInput | enableEchoInput)
 	newIn |= enableProcessedInput
 	if !setConsoleModeW(hIn, newIn) {
-		return 0, false
+		return 0, false, false
 	}
 	defer setConsoleModeW(hIn, oldIn)
 
@@ -170,7 +180,7 @@ func (r *REPL) selectMenuAlt(title string, options []string, def int) (int, bool
 	for {
 		ke, ok := readConsoleOneKey(hIn)
 		if !ok {
-			return 0, false
+			return 0, false, false
 		}
 		if !ke.down {
 			continue
@@ -178,10 +188,12 @@ func (r *REPL) selectMenuAlt(title string, options []string, def int) (int, bool
 		switch ke.vk {
 		case vkReturn:
 			r.scr.modal = nil
-			// 回显选择结果到输出区。
-			r.scr.write(style.FG(style.User, "> "+options[sel]) + "\n")
+			// 回显选择结果到输出区（quietMenu 时由调用方自己打结果）。
+			if !r.quietMenu {
+				r.scr.write(style.FG(style.User, "> "+options[sel]) + "\n")
+			}
 			r.scr.Render()
-			return sel, true
+			return sel, true, false
 		case vkUp:
 			sel--
 			if sel < 0 {
@@ -199,12 +211,12 @@ func (r *REPL) selectMenuAlt(title string, options []string, def int) (int, bool
 		case vkEscape:
 			r.scr.modal = nil
 			r.scr.Render()
-			return 0, false
+			return 0, false, true
 		case 0x43: // Ctrl+C
 			if ke.ctrl {
 				r.scr.modal = nil
 				r.scr.Render()
-				return 0, false
+				return 0, false, true
 			}
 		}
 	}

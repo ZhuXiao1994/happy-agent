@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 )
 
 // Approver 由 UI 实现，向用户请求确认（docs/01 §4.3）。
@@ -42,21 +43,72 @@ const (
 )
 
 // Gate 把守卫、模式、审批统一成一次判定。
+//
+// 里程碑 206：mode 必须**在运行时可变**——之前它是启动时按 cfg.Mode 定死的字段，
+// /mode 切换只重建了 core.Session（工具集过滤用的是新模式），却没动这里，
+// 于是 plan 模式下写命令仍走 default 的询问逻辑（用户实测：plan 里弹权限框），
+// 反向切换则会一直按 plan 拒绝写。字段改为私有 + 带锁读写：判定发生在工具
+// goroutine，切换发生在 REPL goroutine。
 type Gate struct {
-	Guard    *Guard
-	Approver Approver
-	Mode     Mode
+	Guard *Guard
+
+	mu       sync.RWMutex
+	mode     Mode
+	approver Approver
 }
 
 // NewGate 创建判定器。
 func NewGate(g *Guard, ap Approver, mode Mode) *Gate {
-	return &Gate{Guard: g, Approver: ap, Mode: mode}
+	return &Gate{Guard: g, approver: ap, mode: mode}
+}
+
+// SetApprover 替换审批器（里程碑 207）。
+//
+// 交互式 REPL 启动后要把审批接管过去：确认框改成画在备用屏的模态弹窗里，
+// 而不是直接往终端写（直写的框不会被整屏重绘擦掉）。单次任务路径不替换。
+func (g *Gate) SetApprover(ap Approver) {
+	if g == nil {
+		return
+	}
+	g.mu.Lock()
+	g.approver = ap
+	g.mu.Unlock()
+}
+
+// currentApprover 返回当前审批器（并发安全）。
+func (g *Gate) currentApprover() Approver {
+	if g == nil {
+		return nil
+	}
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	return g.approver
+}
+
+// Mode 返回当前运行模式（并发安全）。
+func (g *Gate) Mode() Mode {
+	if g == nil {
+		return ModeDefault
+	}
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	return g.mode
+}
+
+// SetMode 更新运行模式（/mode 切换时调用，并发安全）。
+func (g *Gate) SetMode(m Mode) {
+	if g == nil {
+		return
+	}
+	g.mu.Lock()
+	g.mode = m
+	g.mu.Unlock()
 }
 
 // CheckWrite 判定一次写入。返回 nil 表示允许；非 nil 表示拒绝原因。
 func (g *Gate) CheckWrite(ctx context.Context, tool, path, preview string) error {
-	if g.Mode == ModePlan {
-		return fmt.Errorf("当前处于 plan 模式（只读），不能修改文件")
+	if g.Mode() == ModePlan {
+		return fmt.Errorf("当前处于 plan 模式（只读），不能修改文件；如需写入，请让用户先切到 default（/mode default）")
 	}
 	d := g.Guard.Write(path)
 	switch d {
@@ -83,11 +135,11 @@ func (g *Gate) CheckWrite(ctx context.Context, tool, path, preview string) error
 
 // CheckCommand 判定一条命令。
 func (g *Gate) CheckCommand(ctx context.Context, cmd string) error {
-	if g.Mode == ModePlan {
+	if g.Mode() == ModePlan {
 		// plan 模式放行只读命令：聚合查询（统计行数/大小/匹配数）用一条 shell
 		// 命令远快于逐个 Read，而理解类任务恰恰需要它（docs/14 §1.1③）。
 		if !IsReadOnlyCommand(cmd) {
-			return fmt.Errorf("当前处于 plan 模式（只读），不执行会改变状态的命令")
+			return fmt.Errorf("当前处于 plan 模式（只读），不执行会改变状态的命令；如需执行，请让用户先切到 default（/mode default）")
 		}
 		// 只读命令仍要过硬 Deny 检查与边界检查
 		if dec := AnalyzeCommand(cmd); dec.Decision == Deny {
@@ -197,11 +249,12 @@ func (g *Gate) CheckCommand(ctx context.Context, cmd string) error {
 const confirmReasonDefault = "命令执行需确认"
 
 func (g *Gate) ask(ctx context.Context, tool, target, reason, preview, risk string) error {
-	if g.Approver == nil {
+	ap := g.currentApprover()
+	if ap == nil {
 		// 无 UI（单次任务/测试）：默认拒绝，避免静默写入
 		return fmt.Errorf("需要确认但无交互界面：%s %s", tool, target)
 	}
-	ch := g.Approver.Approve(ctx, ApprovalRequest{
+	ch := ap.Approve(ctx, ApprovalRequest{
 		Tool: tool, Target: target, Reason: reason, Preview: preview, Risk: risk,
 	})
 	switch ch {
@@ -246,7 +299,7 @@ var ErrUserStop = errors.New("用户拒绝并停止")
 //
 // yolo / goal 模式仍跳过确认（用户明确选择了"别问我"），与内置工具一致。
 func (g *Gate) CheckForeignTool(ctx context.Context, tool, target, preview string) error {
-	if g.Mode == ModeYolo || g.Mode == ModeGoal {
+	if m := g.Mode(); m == ModeYolo || m == ModeGoal {
 		return nil
 	}
 	return g.ask(ctx, tool, target,

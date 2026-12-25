@@ -16,6 +16,7 @@ import (
 	"runtime"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"happy-agent/internal/config"
@@ -141,6 +142,23 @@ func mustGetwd() string {
 	return "(未知)"
 }
 
+// applyPermMode 把运行模式同步到权限判定器与守卫（里程碑 206）。
+//
+// 为什么需要单独一步：core.Session 只看创建时传入的 PlanMode（决定模型能看见
+// 哪些工具），而**真正的拦截**发生在 perm.Gate / perm.Guard。两者必须一起切，
+// 否则出现"工具集是只读的、判定器却是 default"（plan 里弹权限框）或反过来
+// （切回 default 后写操作仍被 plan 规则拒绝）。
+//
+// gate/guard 允许为 nil：早期启动阶段或测试里没有装配权限层时按无操作处理。
+func applyPermMode(gate *perm.Gate, guard *perm.Guard, mode string) {
+	if gate != nil {
+		gate.SetMode(perm.Mode(mode))
+	}
+	if guard != nil {
+		guard.SetReadOnly(mode == "plan")
+	}
+}
+
 // run 是 happy 的**总装配入口**：解析参数、加载配置、按配置把各内部组件
 // （provider / 工具注册表 / MCP / 权限守卫 / 快照 / 钩子 / 破甲 / repo map /
 // 会话存储 / 预算）逐个装配起来，最后分两条路径之一启动：
@@ -180,6 +198,9 @@ func run(args []string) int {
 		showHelp    bool
 		dumpCfg     bool
 		pojiaDetect bool
+		webArg      bool   // --web：启动浏览器前端（docs/design/20 阶段1）
+		webPortArg  string // --web=PORT
+		noBrowser   bool   // --no-browser：--web 时不自动打开浏览器
 	)
 	for i := 0; i < len(args); i++ {
 		a := args[i]
@@ -199,6 +220,20 @@ func run(args []string) int {
 			modeArg = "plan"
 		case a == "--verbose":
 			verbose = true
+		case a == "--web" || a == "-web" || a == "--gui=web":
+			webArg = true
+			if a != "--gui=web" && i+1 < len(args) && isPortLiteral(args[i+1]) {
+				i++
+				webPortArg = args[i]
+			}
+		case strings.HasPrefix(a, "--web="):
+			webArg = true
+			webPortArg = strings.TrimPrefix(a, "--web=")
+		case strings.HasPrefix(a, "-web="):
+			webArg = true
+			webPortArg = strings.TrimPrefix(a, "-web=")
+		case a == "--no-browser":
+			noBrowser = true
 		case a == "--doctor":
 			doctorArg = true
 		case a == "--pojia":
@@ -233,6 +268,14 @@ func run(args []string) int {
 			fmt.Fprintf(os.Stderr, "未知参数: %s\n", a)
 			return 2
 		default:
+			if a == "web" && single == "" && !webArg {
+				webArg = true
+				if i+1 < len(args) && isPortLiteral(args[i+1]) {
+					i++
+					webPortArg = args[i]
+				}
+				continue
+			}
 			if single == "" {
 				single = a
 			}
@@ -246,6 +289,15 @@ func run(args []string) int {
 	if showHelp {
 		printHelp()
 		return 0
+	}
+	webPort, webPortErr := parseWebPort(webPortArg)
+	if webPortErr != nil {
+		fmt.Fprintln(os.Stderr, webPortErr)
+		return 2
+	}
+	if webArg && single != "" {
+		fmt.Fprintln(os.Stderr, "--web 不能与单次任务同时使用：请去掉任务文本，在网页里输入")
+		return 2
 	}
 
 	// 【阶段 1】--pojia-detect：从 stdin 读一段文本，输出 guard 的判定结果。
@@ -399,6 +451,56 @@ func run(args []string) int {
 	curModel := model
 	curProvName := firstNonEmpty(cfg.Provider.Name, cfg.DefaultProvider, "(顶层)")
 
+	// 供应商模型列表本地缓存（~/.happy/models-cache.json）：Web 与 TUI 共用，
+	// 设置/拉取/探针时落盘，打开模型选择器或点供应商时零延迟读缓存。
+	modelCachePath := config.DefaultModelCachePath()
+	var modelCacheMu sync.Mutex
+	modelCache := config.LoadModelCache(modelCachePath)
+	saveCachedModels := func(provName, baseURL string, models []string) {
+		if len(models) == 0 {
+			return
+		}
+		modelCacheMu.Lock()
+		if provName != "" {
+			modelCache.Set(provName, baseURL, models)
+		}
+		normTarget := strings.TrimRight(strings.TrimSpace(strings.ToLower(baseURL)), "/")
+		if normTarget != "" {
+			for n, p := range cfg.Providers {
+				if strings.TrimRight(strings.TrimSpace(strings.ToLower(p.BaseURL)), "/") == normTarget {
+					modelCache.Set(n, p.BaseURL, models)
+				}
+			}
+			if provName == "" {
+				modelCache.Set("", baseURL, models)
+			}
+		}
+		_ = config.SaveModelCache(modelCachePath, modelCache)
+		modelCacheMu.Unlock()
+	}
+
+	// 上下文窗口探针（里程碑 222）：配置里没写 context_window 时，启动时用
+	// 网关 /models 元数据取真实上限，而不是沿用写死的 64000。
+	// 探不到就保持 0（底栏只显示已用量，压缩预算用保守兜底，见 contextBudgetFor）。
+	if cfg.Provider.ContextSize <= 0 {
+		cs, probedModels := probeContextWindowWithModels(cfg.Provider.BaseURL, cfg.Provider.APIKey, cfg.Provider.Model)
+		if len(probedModels) > 0 {
+			saveCachedModels(curProvName, cfg.Provider.BaseURL, probedModels)
+		}
+		if cs > 0 {
+			cfg.Provider.ContextSize = cs
+			if pc, ok := cfg.Providers[curProvName]; ok {
+				pc.ContextSize = cs
+				cfg.Providers[curProvName] = pc
+			}
+			if verbose {
+				fmt.Fprintf(os.Stderr, "[context] 探针: %s 的上下文窗口 = %d tokens\n", cfg.Provider.Model, cs)
+			}
+		} else if verbose {
+			fmt.Fprintf(os.Stderr, "[context] 未能探测到 %s 的上下文窗口（可在配置里写 context_window）\n", cfg.Provider.Model)
+		}
+	}
+
 	// T5：工作区相关组件（工具注册表/权限守卫/钩子/undo/prompt/system/store）
 	// 全部由 buildWorkspace 按"当前工作区"构建。启动时先建一次；运行时 /cd、/workspace
 	// 切换则重建并把结果回写到下列可变变量，供 makeSess 等闭包读取最新值。
@@ -485,7 +587,31 @@ func run(args []string) int {
 	// 只删"超过保留期且没有被任何 undo 索引引用"的备份——可回滚的必须留着。
 	autoCleanSnapshots(snapDir)
 
-	planMode := cfg.Mode == "plan"
+	// curMode 是"当前运行模式"的唯一可变副本（里程碑 206）。
+	//
+	// 之前这里只有启动时算一次的 planMode，buildWorkspace 里的 Gate 更是直接
+	// 用 cfg.Mode 构造——/mode 切换只重建了 core.Session（工具集过滤生效），
+	// 权限判定却一直停留在启动模式。真实症状：plan 模式下写命令仍弹权限框；
+	// 从 plan 切回 default 后写操作反而一直被拒。
+	//
+	// 现在：/mode 切换 → applyPermMode 同步 Gate/Guard；工作区重启用 curMode。
+	curMode := cfg.Mode
+	var curGate *perm.Gate
+	var curGuard *perm.Guard
+	syncPermMode := func(mode string) {
+		curMode = mode
+		applyPermMode(curGate, curGuard, mode)
+	}
+	// 边界同样要能在运行时切（里程碑 220）：/perm global|workspace 之前只改了
+	// liveSession 的展示字段，Guard 一直用启动时的 --boundary。这里与 curMode 对称，
+	// 由 /perm 触发的 SetBoundary 调用，并且 buildWorkspace 重建时也读 curBoundary。
+	curBoundary := boundaryArg
+	syncPermBoundary := func(b string) {
+		curBoundary = b
+		if curGuard != nil {
+			curGuard.SetBoundary(perm.Boundary(b))
+		}
+	}
 
 	// 破甲：加载状态与文本
 	pojiaStore := pojia.NewStore(happyHome())
@@ -510,8 +636,8 @@ func run(args []string) int {
 		}
 		g, gerr := perm.NewGuard(perm.Policy{
 			Root:     abs,
-			Boundary: perm.Boundary(boundaryArg),
-			ReadOnly: planMode,
+			Boundary: perm.Boundary(curBoundary),
+			ReadOnly: curMode == "plan",
 		})
 		if gerr != nil {
 			return fmt.Errorf("初始化权限守卫失败: %w", gerr)
@@ -535,7 +661,7 @@ func run(args []string) int {
 					Tools:         tools.AsRunner(subTools),
 					MaxTurns:      30,
 					MaxTokens:     cfg.MaxOutput,
-					ContextBudget: cfg.Provider.ContextSize * 60 / 100,
+					ContextBudget: effectiveContextSize(cfg.Provider.ContextSize) * 60 / 100,
 				},
 			})
 		}
@@ -544,8 +670,10 @@ func run(args []string) int {
 			reg.Add(t)
 		}
 
-		gate := perm.NewGate(g, approver, perm.Mode(cfg.Mode))
+		gate := perm.NewGate(g, approver, perm.Mode(curMode))
 		h := policy.NewHook(gate, snap, abs)
+		// 记下当前工作区的判定器，供 /mode 切换时同步模式（里程碑 206）。
+		curGate, curGuard = gate, g
 		// undo 索引按工作区隔离，避免在 B 里 /undo 回滚了 A 的改动（里程碑 59）。
 		undoIdxName := "undo-index-" + workspaceKey(abs) + ".json"
 		u := NewUndoStack(snap, filepath.Join(snapDir, undoIdxName))
@@ -575,8 +703,14 @@ func run(args []string) int {
 			BuildEnv: prompt.DetectBuildEnv(abs),
 		})
 		// repo map：附加到中间块（docs/04 §2）
-		if !planMode && cfg.RepoMap {
+		if curMode != "plan" && cfg.RepoMap {
 			if rm, rerr := repomap.Build(abs); rerr == nil {
+				if rm.Truncated {
+					// 里程碑 215：主目录/超大目录下 Build 会提前停止，必须让用户看见，
+					// 而不是以为程序卡住了。
+					appLog.Info("repo map 已截断", "根目录", abs)
+					fmt.Fprintf(os.Stderr, "[repomap] 目录过大，只索引了一部分（超时或超文件数即停）；在项目目录里启动可获完整地图\n")
+				}
 				if text := rm.Render(cfg.RepoMapBudget); text != "" {
 					m += "\n\n" + text
 					if verbose {
@@ -641,10 +775,40 @@ func run(args []string) int {
 		}
 	}
 
+	// contextBudgetFor 计算历史可用的 token 预算。
+	//
+	// 有显式 context.budget 用它；否则取当前模型上下文窗口的 70%。
+	// 窗口未知（探针失败）时用 fallbackContextSize 兜底——只给自动压缩用，
+	// **不写回 cfg.Provider.ContextSize**，底栏不会显示编造的上限。
+	contextBudgetFor := func() int {
+		if cfg.ContextBudget > 0 {
+			return cfg.ContextBudget
+		}
+		return effectiveContextSize(cfg.Provider.ContextSize) * 70 / 100
+	}
 	// 上下文预算：默认按模型窗口的 70% 给历史
-	budget := cfg.ContextBudget
-	if budget <= 0 {
-		budget = cfg.Provider.ContextSize * 70 / 100
+	budget := contextBudgetFor()
+
+	// applyProviderContext 在切换 provider / 编辑当前 provider 后设定上下文窗口：
+	// 优先用该 provider 配置里已有的 context_window（或本进程之前探到的值）；
+	// 为 0（未知）时现场探针。切到另一个 provider 时必须重置，不能沿用上一个窗口。
+	applyProviderContext := func(pname, baseURL, apiKey, model string, configured int) {
+		cs := configured
+		if cs <= 0 {
+			var probed []string
+			cs, probed = probeContextWindowWithModels(baseURL, apiKey, model)
+			if len(probed) > 0 {
+				saveCachedModels(pname, baseURL, probed)
+			}
+		}
+		cfg.Provider.ContextSize = cs
+		if cs > 0 && cs != configured {
+			if pc, ok := cfg.Providers[pname]; ok {
+				pc.ContextSize = cs
+				cfg.Providers[pname] = pc
+			}
+		}
+		budget = contextBudgetFor()
 	}
 
 	// 会话保留策略（docs/08 §1.4）：30 天或最近 50 个，两者叠加才算可删。静默执行。
@@ -745,7 +909,7 @@ func run(args []string) int {
 			Cost:      costTracker,
 			Guard:     pojiaGuard,
 			SessionID: sid,
-			PlanMode:  planMode,
+			PlanMode:  curMode == "plan",
 			OnEvent:   recSink,
 		})
 		restoreHistory(sess, restored)
@@ -815,6 +979,8 @@ func run(args []string) int {
 		thinking:    loadThinking(), // /think 跨重启记忆
 		bashChanges: &bashChanges,
 		wsRoot:      wsPath,
+		// `--last` 恢复的历史不在本次新建的会话文件里：/export 要从内存历史取。
+		restoredHistory: len(restored) > 0,
 	}
 
 	// session 工厂：模式切换时重建，但必须**继承当前对话历史**，
@@ -862,9 +1028,28 @@ func run(args []string) int {
 	}
 
 	repl := tui.New(live, "")
+	// --web：Web 宿主取代 REPL 成为审批者与事件消费者（第三条渲染路径，web.go）。
+	var web *webHost
+	if webArg {
+		web = newWebHost(live)
+	}
+	// 交互式 REPL 接管权限审批（里程碑 207）：备用屏模式下确认框画在屏幕里，
+	// 答完立即清除；非备用屏/管道场景自动回退到 ConsoleApprover 直写。
+	// 同时更新 buildWorkspace 闭包读到的那份 approver，工作区重建后仍然生效。
+	if web != nil {
+		approver = web
+	} else {
+		approver = repl
+	}
+	if curGate != nil {
+		curGate.SetApprover(approver)
+	}
 	// sink 链：先让 liveSession 记录工具调用（供 /resume 恢复），再交给 REPL 渲染。
 	// 真实缺陷：此前只落盘 user/assistant 文本，恢复会话后 agent 不知道自己读过什么。
 	replSink := repl.EventSink()
+	if web != nil {
+		replSink = web.eventSink
+	}
 	sink := func(e core.Event) {
 		live.RecordToolEvent(e)
 		replSink(e)
@@ -876,13 +1061,7 @@ func run(args []string) int {
 	// 因为闭包会调用它们重建会话。
 	//
 	// switchWorkspace 是本项工程量最大的地方：切换后必须按新工作区重建
-	// guard/config/store/repomap/undo，并清空当前对话、另开新会话文件（决策 3：
-	// 上下文不跟随）。实现上复用 buildWorkspace 重建所有"工作区绑定"组件，
-	// 再更新 liveSession 持有的 store/undo/wsRoot/writer/sess。
-	//
-	// writer 需在闭包前声明：切换时闭包会关闭旧 writer 并换成新的，主流程稍后
-	// 也会用同一个变量创建初始 writer。两者共享这一个变量。
-	var writer *session.Writer
+	// guard/config/store/repomap/undo，并清空当前对话、置空 writer（等真正发言再落盘新会话）。
 	live.switchWorkspace = func(path string) error {
 		// 1) 解析目标：相对当前工作区 + 绝对路径。
 		lv := live.WorkspaceInfo()
@@ -908,25 +1087,17 @@ func run(args []string) int {
 		if berr := buildWorkspace(abs); berr != nil {
 			return berr
 		}
-		// 4) 关闭旧会话写入器、开新会话文件（旧会话存档保留，仍可 /sessions 找回）。
-		oldW := writer
-		var nw *session.Writer
-		var model string
-		if fn := live.modelStatus; fn != nil {
-			model = fn().Model
-		}
+		// 4) 关闭旧会话写入器，新工作区仅登记目录元信息（不提前创建空会话，等真正交流再落盘）。
 		if store != nil {
-			if w, werr := store.NewSession(abs, model); werr == nil {
-				nw = w
-				_ = store.SetLast(w.ID())
-			} else if verbose {
-				fmt.Fprintf(os.Stderr, "[session] 无法记录新会话: %v\n", werr)
-			}
+			_ = store.Ensure(abs)
 		}
+		live.mu.Lock()
+		oldW := live.writer
+		live.writer = nil
+		live.mu.Unlock()
 		if oldW != nil {
 			_ = oldW.Close()
 		}
-		writer = nw
 		// 5) 重建底层会话（清空历史）。makeSess 的 carry 传 nil = 不带旧上下文。
 		ns := makeSess(live.Mode(), sink, nil)
 		ns.History().Reset() // 明确清空：新工作区从零开始（决策 3）
@@ -935,10 +1106,11 @@ func run(args []string) int {
 		live.sess = ns
 		live.store = store
 		live.undo = undo
-		live.writer = writer
+		live.writer = nil
 		live.wsRoot = abs
 		live.recErr = nil
 		live.goalObjective = ""
+		live.restoredHistory = false // 新工作区从零开始，writer 与新历史一致
 		live.mu.Unlock()
 		// 7) 记日志便于确认切换。
 		logger.Info("切换工作区", "新", abs)
@@ -951,6 +1123,105 @@ func run(args []string) int {
 			return nil, err
 		}
 		return out, nil
+	}
+
+	// ---- /last：跨工作区切到最近会话（里程碑 215）----
+	//
+	// recentSessions 只读磁盘：<home>/projects/*/meta.json + sessions/（见
+	// session.RecentSessions）。它不依赖当前工作区，所以能列出别的项目。
+	live.recentSessions = func(limit int) ([]tui.RecentSessionInfo, error) {
+		recs, rerr := session.RecentSessions(happyHome(), limit)
+		if rerr != nil {
+			return nil, rerr
+		}
+		out := make([]tui.RecentSessionInfo, 0, len(recs))
+		for _, r := range recs {
+			out = append(out, tui.RecentSessionInfo{
+				ID:        r.ID,
+				Title:     r.Title,
+				Workspace: r.Workspace,
+				Updated:   shortTime(r.UpdatedAt),
+				Turns:     r.Turns,
+			})
+		}
+		return out, nil
+	}
+	// switchSession 才是"真的切过去"：追加打开目标会话文件 → 用它回灌历史 →
+	// （工作区不同时）重建工作区绑定组件。**不新开会话文件**，所以切回去之后的
+	// 对话仍写进同一条记录（/export、/resume 看到的是连续的，不会被劈成两半）。
+	//
+	// 顺序刻意是"先把能失败的事做完，最后才改状态"：早期版本先 buildWorkspace
+	// 再查会话，一旦会话文件刚好被删，工作区已经换了、会话却没换——状态劈叉。
+	live.switchSession = func(workspace, id string) error {
+		abs := workspace
+		if a, aerr := filepath.Abs(workspace); aerr == nil {
+			abs = a
+		}
+		info, serr := os.Stat(abs)
+		if serr != nil {
+			return fmt.Errorf("工作区不存在: %s", abs)
+		}
+		if !info.IsDir() {
+			return fmt.Errorf("不是目录: %s", abs)
+		}
+		live.mu.Lock()
+		load := live.loader
+		live.mu.Unlock()
+		if load == nil {
+			return fmt.Errorf("会话恢复不可用")
+		}
+
+		// 1) 预检：定位会话 + 读记录 + 打开追加句柄，全在改状态之前。
+		//    工作区不同时用一个临时 store（与 buildWorkspace 建的指向同一目录）。
+		ts := store
+		sameWS := pathsEqual(abs, wsPath)
+		if !sameWS {
+			ts = session.NewStore(happyHome(), abs)
+			if eerr := ts.Ensure(abs); eerr != nil {
+				return fmt.Errorf("初始化会话存储失败: %w", eerr)
+			}
+		}
+		entry, ferr := ts.FindByPrefix(id)
+		if ferr != nil {
+			return ferr
+		}
+		recs, lerr := ts.LoadRecords(*entry)
+		if lerr != nil {
+			return lerr
+		}
+		nw, oerr := ts.OpenSession(*entry)
+		if oerr != nil {
+			return oerr
+		}
+
+		// 2) 工作区不同 → 重建 guard/config/store/repo map/undo（失败则原样退回）。
+		if !sameWS {
+			if berr := buildWorkspace(abs); berr != nil {
+				_ = nw.Close()
+				return berr
+			}
+		}
+
+		// 3) 换人：用记录回灌历史（保留当前模式/工具/系统提示）。
+		ns := load(recs)
+		live.mu.Lock()
+		oldW := live.writer
+		live.sess = ns
+		live.store = store
+		live.undo = undo
+		live.writer = nw
+		live.wsRoot = abs
+		// writer 就是这个会话文件本身，历史与文件一致 → /export 直接读文件即可。
+		live.restoredHistory = false
+		live.recErr = nil
+		live.goalObjective = ""
+		live.mu.Unlock()
+		if oldW != nil && oldW != nw {
+			_ = oldW.Close()
+		}
+		_ = store.SetLast(nw.ID())
+		logger.Info("切换到会话", "会话", entry.ID, "工作区", abs)
+		return nil
 	}
 
 	// MCP 运行时管理（T4）：/mcp 命令用。
@@ -991,13 +1262,24 @@ func run(args []string) int {
 		for range sigCh {
 			if live.CancelTurn() {
 				fmt.Fprintln(os.Stderr, "\n[已取消当前任务，再按一次 Ctrl+C 退出]")
+			} else if web != nil {
+				// Web 模式：走正常退出路径，让 defer 关闭会话 writer（刷新索引）。
+				fmt.Fprintln(os.Stderr, "\n[退出]")
+				web.Shutdown()
 			} else {
 				fmt.Fprintln(os.Stderr, "\n[退出]")
+				// 强制退出前恢复终端：否则 os.Exit 会跳过 REPL 的
+				// defer exitAltScreen，终端停在备用屏/无回显模式，
+				// 用户回到 shell 后看起来像"终端坏了"。
+				repl.CleanupTerminal()
 				os.Exit(130)
 			}
 		}
 	}()
-	// 切换模式时把当前历史带过去
+	// 切换模式时把当前历史带过去。
+	//
+	// 权限层（Gate/Guard）的同步由 liveSession.SetMode → live.permMode 负责，
+	// 在重建会话之前完成（里程碑 206）。
 	live.rebuild = func(mode string) *core.Session {
 		var carry []core.Message
 		if live.sess != nil {
@@ -1005,6 +1287,10 @@ func run(args []string) int {
 		}
 		return makeSess(mode, sink, carry)
 	}
+	// 模式切换时把新模式推给权限层，并记住它供工作区重建使用。
+	live.permMode = syncPermMode
+	// 边界切换同样立刻生效（里程碑 220），并记住它供工作区重建使用。
+	live.permBoundary = syncPermBoundary
 	// 破甲开关变化时：按新状态重算 system（含/不含 persona+anchor），保留历史重建会话。
 	// 里程碑 204：修 "/pojia on 后仍拒答"——原来只装 guard、不重建 System。
 	live.rebuildSystem = func(pojiaOn bool) *core.Session {
@@ -1067,6 +1353,9 @@ func run(args []string) int {
 		cfg.Provider.BaseURL = baseURL
 		cfg.Provider.Model = modelName
 		cfg.Provider.APIKey = key
+		// 上下文窗口跟着 provider 走（里程碑 222）：用目标 provider 配置里的值，
+		// 为 0 时现场探针；绝不能沿用上一个 provider 的窗口。
+		applyProviderContext(name, baseURL, key, modelName, pc.ContextSize)
 
 		var carry []core.Message
 		live.mu.Lock()
@@ -1087,9 +1376,6 @@ func run(args []string) int {
 		if model == "" {
 			return fmt.Errorf("模型名不能为空")
 		}
-		if model == cfg.Provider.Model && curProvName == cfg.Provider.Name {
-			return fmt.Errorf("已经是 %s", model)
-		}
 		baseURL := cfg.Provider.BaseURL
 		key := cfg.Provider.APIKey
 		if key == "" && cfg.Provider.APIKeyEnv != "" {
@@ -1101,10 +1387,31 @@ func run(args []string) int {
 		if key == "" {
 			return fmt.Errorf("当前供应商 %q 缺少 API key", curProvName)
 		}
+		// 探针：不同模型的上下文窗口不一样（里程碑 222）。拿到就覆盖；
+		// 没拿到保持现有值（可能是用户手写的 context_window）。
+		// 同一模型也照常走一遍：重选当前模型常见动机就是想刷新这个数。
+		if cs, probed := probeContextWindowWithModels(baseURL, key, model); cs > 0 || len(probed) > 0 {
+			if len(probed) > 0 {
+				saveCachedModels(curProvName, baseURL, probed)
+			}
+			if cs > 0 {
+				cfg.Provider.ContextSize = cs
+				if pc, ok := cfg.Providers[curProvName]; ok {
+					pc.ContextSize = cs
+					cfg.Providers[curProvName] = pc
+				}
+			}
+		}
+		budget = contextBudgetFor()
+
 		// 用同样的网关与 key，仅换模型名重建会话（继承历史）。
 		np := openai.New(baseURL, key, model)
 		curModel = llm.AsModel(np, model)
 		cfg.Provider.Model = model
+		if pc, ok := cfg.Providers[curProvName]; ok {
+			pc.Model = model
+			cfg.Providers[curProvName] = pc
+		}
 
 		var carry []core.Message
 		live.mu.Lock()
@@ -1134,13 +1441,19 @@ func run(args []string) int {
 			if p.APIKeyEnv != "" && os.Getenv(p.APIKeyEnv) != "" {
 				hasKey = true
 			}
+			modelCacheMu.Lock()
+			cached, _ := modelCache.Get(n, p.BaseURL)
+			modelCacheMu.Unlock()
 			out = append(out, tui.ProviderEntry{
-				Name:    n,
-				Model:   p.Model,
-				BaseURL: p.BaseURL,
-				KeyEnv:  p.APIKeyEnv,
-				HasKey:  hasKey,
-				Current: n == curProvName,
+				Name:        n,
+				Model:       p.Model,
+				BaseURL:     p.BaseURL,
+				KeyEnv:      p.APIKeyEnv,
+				HasKey:      hasKey,
+				Current:     n == curProvName,
+				Disabled:    p.Disabled,
+				ContextSize: p.ContextSize,
+				Models:      cached,
 			})
 		}
 		return out
@@ -1163,6 +1476,13 @@ func run(args []string) int {
 		}
 		// 同步更新内存配置，使下次 /provider 与 /model 立即看到。
 		cfg.Providers[e.Name] = pc
+		if len(e.Models) > 0 {
+			ms := append([]string(nil), e.Models...)
+			if e.Model != "" {
+				ms = append(ms, e.Model)
+			}
+			saveCachedModels(e.Name, pc.BaseURL, ms)
+		}
 		return nil
 	}
 	live.providerRemove = func(name string) error {
@@ -1177,10 +1497,58 @@ func run(args []string) int {
 			return fmt.Errorf("没有名为 %q 的 provider", name)
 		}
 		delete(cfg.Providers, name)
+		modelCacheMu.Lock()
+		modelCache.Delete(name)
+		_ = config.SaveModelCache(modelCachePath, modelCache)
+		modelCacheMu.Unlock()
 		return nil
 	}
 	live.fetchModels = func(baseURL, apiKey string) ([]string, error) {
-		return openai.ListModels(context.Background(), baseURL, apiKey)
+		models, err := openai.ListModels(context.Background(), baseURL, apiKey)
+		if err == nil && len(models) > 0 {
+			saveCachedModels("", baseURL, models)
+		}
+		return models, err
+	}
+	live.cachedModels = func(provName string) ([]string, bool) {
+		baseURL := ""
+		if pc, ok := cfg.Providers[provName]; ok {
+			baseURL = pc.BaseURL
+		} else if provName == "" || provName == curProvName {
+			baseURL = cfg.Provider.BaseURL
+		}
+		modelCacheMu.Lock()
+		defer modelCacheMu.Unlock()
+		return modelCache.Get(provName, baseURL)
+	}
+	live.refreshModels = func(provName string) ([]string, error) {
+		var baseURL, key string
+		if provName != "" {
+			if pc, ok := cfg.Providers[provName]; ok {
+				baseURL = pc.BaseURL
+				key = pc.APIKey
+				if pc.APIKeyEnv != "" {
+					if v := os.Getenv(pc.APIKeyEnv); v != "" {
+						key = v
+					}
+				}
+			}
+		}
+		if baseURL == "" && (provName == "" || provName == curProvName) {
+			baseURL = cfg.Provider.BaseURL
+			key = cfg.Provider.APIKey
+		}
+		if strings.TrimSpace(baseURL) == "" {
+			return nil, fmt.Errorf("供应商 %q 缺少接口地址 (Base URL)", provName)
+		}
+		models, err := openai.ListModels(context.Background(), baseURL, key)
+		if err != nil {
+			return nil, err
+		}
+		if len(models) > 0 {
+			saveCachedModels(provName, baseURL, models)
+		}
+		return models, nil
 	}
 	live.fetchModelCaps = func(baseURL, apiKey string) ([]tui.ModelCaps, error) {
 		raw, err := openai.FetchModelCaps(context.Background(), baseURL, apiKey)
@@ -1235,6 +1603,13 @@ func run(args []string) int {
 			return err
 		}
 		cfg.Providers[name] = pc
+		if len(e.Models) > 0 {
+			ms := append([]string(nil), e.Models...)
+			if pc.Model != "" {
+				ms = append(ms, pc.Model)
+			}
+			saveCachedModels(name, pc.BaseURL, ms)
+		}
 		// 若改的正是当前 provider，重建 model/会话让改动立即生效。
 		if name == curProvName {
 			key := pc.APIKey
@@ -1248,6 +1623,8 @@ func run(args []string) int {
 			cfg.Provider.BaseURL = pc.BaseURL
 			cfg.Provider.Model = pc.Model
 			cfg.Provider.APIKey = key
+			// 探针/配置里的上下文窗口也要落到当前 provider（里程碑 222）。
+			applyProviderContext(name, pc.BaseURL, key, pc.Model, pc.ContextSize)
 			var carry []core.Message
 			live.mu.Lock()
 			if live.sess != nil {
@@ -1277,6 +1654,8 @@ func run(args []string) int {
 		cfg.DefaultProvider = name
 		// 同时切换为当前（复用 switchModel 逻辑）。
 		if name == curProvName {
+			// 已是当前：只确保上下文窗口有值（缺省时探一次）。
+			applyProviderContext(name, cfg.Provider.BaseURL, cfg.Provider.APIKey, cfg.Provider.Model, pc.ContextSize)
 			return nil
 		}
 		key := pc.APIKey
@@ -1294,6 +1673,8 @@ func run(args []string) int {
 		cfg.Provider.BaseURL = pc.BaseURL
 		cfg.Provider.Model = pc.Model
 		cfg.Provider.APIKey = key
+		// 上下文窗口跟着目标 provider 走（里程碑 222）。
+		applyProviderContext(name, pc.BaseURL, key, pc.Model, pc.ContextSize)
 		var carry []core.Message
 		live.mu.Lock()
 		if live.sess != nil {
@@ -1343,20 +1724,50 @@ func run(args []string) int {
 		Mode:      cfg.Mode,
 		Pojia:     pojiaState.Enabled,
 	})
-
-	{
-		w, wErr := store.NewSession(wsPath, cfg.Provider.Model)
-		if wErr != nil {
-			if verbose {
-				fmt.Fprintf(os.Stderr, "[session] 无法记录会话: %v\n", wErr)
-			}
-			writer = nil
-		} else {
-			writer = w
-			live.SetWriter(writer)
-			live.SetWorkspace(wsPath)
-			defer writer.Close()
+	// 欢迎页要能被**重画**（里程碑 219）：/new、/last 清对话后会把它补回去，
+	// 而补回去的必须是"当前"信息——切过工作区后分支/改动都得跟着变，
+	// 否则又会回到"顶部写着旧工作区"的误解（T21 的第一个反馈）。
+	repl.BannerFn = func() string {
+		root := live.WorkspaceInfo().Root
+		if root == "" {
+			root = wsPath
 		}
+		return tui.RenderWelcome(tui.WelcomeInfo{
+			Workspace: root,
+			Branch:    gitBranch(root),
+			Changes:   gitChanges(root),
+			Model:     live.ModelStatus().Model,
+			Mode:      live.Mode(),
+			Pojia:     live.Pojia(),
+		})
+	}
+
+	// 仅登记工作区元信息，不预先创建空会话文件（等第一轮实际交流时由 live.ensureWriter 懒创建）。
+	if store != nil {
+		if err := store.Ensure(wsPath); err != nil && verbose {
+			fmt.Fprintf(os.Stderr, "[session] 无法初始化工作区目录: %v\n", err)
+		}
+	}
+	live.SetWorkspace(wsPath)
+	// 退出时关闭**当前**会话写入器。
+	//
+	// 里程碑 215：原来是 `defer writer.Close()`，它把此刻的 writer 值钉死了；
+	// 而 /cd、/last 会把 writer 换成另一个会话文件，于是退出时关的是早就关过的
+	// 旧文件，新会话的索引（Turns/updatedAt）永远不刷新。
+	defer func() {
+		live.mu.Lock()
+		w := live.writer
+		live.mu.Unlock()
+		if w != nil {
+			_ = w.Close()
+		}
+	}()
+	if web != nil {
+		if err := web.Serve(ctx, webPort, !noBrowser); err != nil {
+			fmt.Fprintf(os.Stderr, "Web 错误: %v\n", err)
+			return 1
+		}
+		return 0
 	}
 	if err := repl.Loop(ctx); err != nil {
 		fmt.Fprintf(os.Stderr, "REPL 错误: %v\n", err)
@@ -1698,9 +2109,17 @@ func renderEvent(w *bufio.Writer, e core.Event) {
 			fmt.Fprint(w, e.Text.Delta)
 		}
 	case core.EvToolStart:
-		fmt.Fprintf(w, "\n● %s\n", e.ToolStart.Name)
+		// 与 REPL 的 EventSink 保持一致：工具名 + 一行目标（里程碑 206）。
+		fmt.Fprintf(w, "\n● %s", e.ToolStart.Name)
+		if d := tui.ToolArgsSummary(e.ToolStart.Name, e.ToolStart.Args); d != "" {
+			fmt.Fprintf(w, "  %s", d)
+		}
+		fmt.Fprintln(w)
 	case core.EvToolEnd:
 		fmt.Fprintf(w, "  %s %s\n", mark(e.ToolEnd.IsError), e.ToolEnd.Summary)
+		for _, line := range tui.ToolOutputPreview(e.ToolEnd.Name, e.ToolEnd.Content, e.ToolEnd.IsError) {
+			fmt.Fprintf(w, "    %s\n", line)
+		}
 	case core.EvTextDone:
 		fmt.Fprintln(w)
 	case core.EvTurnFinished:
@@ -1779,6 +2198,8 @@ func printHelp() {
   happy --pojia         开启破甲模式（宽松化拒答）
   happy --no-pojia      关闭破甲模式
   happy --pojia-detect  从 stdin 读文本，输出破甲判定: refusal | waterfall | hedge | none（供实验脚本用）
+  happy --web           启动浏览器前端（也可写 happy web；只监听 127.0.0.1，自动打开浏览器）
+  happy --web=<port>    同上，指定端口；加 --no-browser 不自动打开浏览器
   happy --verbose       输出调试信息到 stderr
   happy --doctor        检查环境（工具链、按键、目录可写）
   happy --dump-config   打印合并后的配置
@@ -1828,6 +2249,14 @@ func reasonText(r *core.TurnResult) string {
 func workspaceKey(root string) string {
 	sum := sha256.Sum256([]byte(strings.ToLower(filepath.Clean(root))))
 	return hex.EncodeToString(sum[:8])
+}
+
+// pathsEqual 判断两个路径是否指向同一个目录（Windows 大小写不敏感）。
+func pathsEqual(a, b string) bool {
+	if a == "" || b == "" {
+		return false
+	}
+	return strings.EqualFold(filepath.Clean(a), filepath.Clean(b))
 }
 
 // listWorkspaceChildren 列出 dir 的一级子目录（T5 /workspace 菜单用）。

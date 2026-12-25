@@ -39,7 +39,10 @@ var commandRegistry = []commandSpec{
 	{Name: "/undo", HelpKey: "cmd.undo"},
 	{Name: "/sessions", HelpKey: "cmd.sessions"},
 	{Name: "/new", HelpKey: "cmd.new"},
+	{Name: "/clear", HelpKey: "cmd.clear"},
 	{Name: "/resume", HelpKey: "cmd.resume"},
+	{Name: "/last", HelpKey: "cmd.last"},
+	{Name: "/export", HelpKey: "cmd.export"},
 	{Name: "/cd", HelpKey: "cmd.cd"},
 	{Name: "/workspace", HelpKey: "cmd.workspace"},
 	{Name: "/upload", HelpKey: "cmd.upload"},
@@ -47,44 +50,39 @@ var commandRegistry = []commandSpec{
 	{Name: "/quit", Aliases: []string{"/exit", "/q"}, HelpKey: "cmd.quit"},
 }
 
-// commandSuggestions 返回以 prefix 开头的命令（含别名命中）。
+// commandSuggestions 返回以 prefix 开头的命令（**只匹配规范命令名，不匹配别名**）。
 //
 // 返回 (matches, resolved)：
 //   - resolved 非空表示 prefix 恰好唯一命中某个命令名（可用于自动补全），
 //     值为规范命令名；
-//   - matches 是用于"下拉列表"展示的候选项（按名字排序，去重）。
+//   - matches 是用于"下拉列表"展示的候选项（按名字排序）。
 //
-// 判定只按"命令名或别名的前缀"。prefix 必须以 '/' 开头才联想。
+// 里程碑 214：别名不再参与前缀联想。
+//
+// 之前 /quit 的别名 /exit 也参与匹配，用户敲 "/ex" 时同时命中 /export 与 /quit；
+// 两者的公共前缀塌到 "/"，Tab 变成空操作——表现就是"按 Tab 补不出来"，候选里还
+// 冒出一个毫不相关的 /quit。别名现在只剩两种用途：
+//   - 精确命中可直接执行（/q、/exit、/h，见 isExactCommand）；
+//   - 精确等于别名时解析成规范名（/exit → /quit），供 expandCommand 使用。
+//
+// prefix 必须以 '/' 开头才联想。
 func commandSuggestions(prefix string) (matches []string, resolved string) {
 	if !strings.HasPrefix(prefix, "/") {
 		return nil, ""
 	}
-	seen := map[string]bool{}
+	var names []string
 	for _, c := range commandRegistry {
-		names := append([]string{c.Name}, c.Aliases...)
-		hit := false
-		for _, n := range names {
-			if strings.HasPrefix(n, prefix) {
-				hit = true
-			}
-		}
-		if hit && !seen[c.Name] {
-			seen[c.Name] = true
+		if strings.HasPrefix(c.Name, prefix) {
+			names = append(names, c.Name)
 			matches = append(matches, c.Name+"  "+c.help())
 		}
 	}
 	sort.Strings(matches)
 	// 唯一精确前缀（按规范名判断）：只有一个命令的规范名以 prefix 开头。
-	var names []string
-	for _, c := range commandRegistry {
-		if strings.HasPrefix(c.Name, prefix) {
-			names = append(names, c.Name)
-		}
-	}
 	if len(names) == 1 {
 		resolved = names[0]
 	} else if len(names) == 0 {
-		// 前缀只命中别名？例如 "/q" 精确等于别名。别名精确匹配直接返回规范名。
+		// 前缀没命中任何规范名：只有"精确等于某个别名"才解析到规范名。
 		for _, c := range commandRegistry {
 			for _, a := range c.Aliases {
 				if a == prefix {

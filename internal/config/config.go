@@ -170,11 +170,15 @@ func (c *Config) ResolveProvider() error {
 func defaults() *Config {
 	return &Config{
 		Provider: ProviderConfig{
-			Kind:        "openai",
-			BaseURL:     "https://api.deepseek.com/v1",
-			Model:       "deepseek-chat",
-			APIKeyEnv:   "DEEPSEEK_API_KEY",
-			ContextSize: 64000,
+			Kind:      "openai",
+			BaseURL:   "https://api.deepseek.com/v1",
+			Model:     "deepseek-chat",
+			APIKeyEnv: "DEEPSEEK_API_KEY",
+			// 0 = 未知：不要写死一个"看起来像真的"上下文上限（旧值是 64000）。
+			// 启动与切换模型/供应商时用网关 /models 元数据探针取真实值
+			// （probeContextWindow，里程碑 222）；探不到就保持未知，
+			// 底栏只显示已用量，自动压缩用保守兜底预算。
+			ContextSize: 0,
 			MaxOutput:   8192,
 		},
 		Providers: map[string]ProviderConfig{},
@@ -183,7 +187,13 @@ func defaults() *Config {
 		MaxOutput: 8192,
 		Profile:   "coding",
 
-		RepoMap:        true,
+		// 默认关闭（里程碑 215）：repomap 只认 .go/.py/.ts/.js/.rs/.java 六种扩展名，
+		// 排序只是"符号数降序"，且一次生成、会话内不过期；对工具循环式 agent，
+		// 它省下的探索轮次换不回每轮的 ~4K token 和"启动必须先扫全盘"的风险。
+		// 本仓库实测 455 文件 → 渲染 12,049 字符（≈4,000 token，已超 3,000 预算）；
+		// 在主目录启动曾扫 169,788 文件、耗时 3m49s（见 docs/design/04-context.md §2.6）。
+		// 需要时用 context.repo_map = true 显式开启。
+		RepoMap:        false,
 		RepoMapBudget:  3000,
 		ContextBudget:  0,
 		Subagent:       true,

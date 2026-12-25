@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"happy-agent/internal/homedir"
 )
@@ -179,6 +180,11 @@ func renderProviderBlock(p ProviderConfig) []string {
 }
 
 // writeFileAtomic 写到临时文件再 rename，保证不出现半截配置。
+// writeFileAtomic 先写 <path>.tmp 再 rename，避免写一半崩溃留下坏配置。
+//
+// Windows 上 rename 偶尔会因为杀毒/索引服务正占用目标文件而失败
+// （门禁里见过一次：TestUpsertProviderReplaces 偶发红、单独跑必绿）。
+// rename 是幂等操作，这里退避重试几次把它压下去；仍失败才把错误往上抛。
 func writeFileAtomic(path, content string) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err
@@ -187,5 +193,12 @@ func writeFileAtomic(path, content string) error {
 	if err := os.WriteFile(tmp, []byte(content+"\n"), 0o600); err != nil {
 		return err
 	}
-	return os.Rename(tmp, path)
+	var err error
+	for attempt := 0; attempt < 5; attempt++ {
+		if err = os.Rename(tmp, path); err == nil {
+			return nil
+		}
+		time.Sleep(time.Duration(10*(attempt+1)) * time.Millisecond)
+	}
+	return err
 }

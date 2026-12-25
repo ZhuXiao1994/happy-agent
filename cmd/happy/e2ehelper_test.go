@@ -10,6 +10,7 @@ package main
 
 import (
 	"context"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -17,6 +18,15 @@ import (
 	"testing"
 	"time"
 )
+
+// isModelsProbe 判断 mock 收到的请求是不是 /models 能力探测。
+//
+// 里程碑 222 起 happy 在启动 / 切模型 / 切 provider 时会探针网关的 /models
+// 取上下文窗口。e2e 的 mock server 原本把所有请求都当模型调用；不排除这个探测，
+// "模型只被调用 N 次"、请求体顺序与条数等断言会全部错位。
+func isModelsProbe(r *http.Request) bool {
+	return strings.HasSuffix(strings.TrimRight(r.URL.Path, "/"), "/models")
+}
 
 // e2eTimeout 是单个 e2e 子进程的默认超时。
 const e2eTimeout = 90 * time.Second

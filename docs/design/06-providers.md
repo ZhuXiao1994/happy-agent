@@ -298,18 +298,30 @@ explore  = "deepseek"
 # 想省钱：compact 和 explore 可以指向便宜的模型
 ```
 
-### context_window 自动探测（/provider 设置时）
+### context_window 自动探测（里程碑 222）
 
-`/provider` 新增或编辑 provider 时，会调用网关的 `/v1/models` 探测所选模型的上下文窗口，
-并自动写入 `context_window`，无需手填。
+上下文窗口（底栏 `上下文 已用/上限` 的上限、自动压缩预算基数）**不再写死 64000**：
+配置里没写 `context_window` 时，happy 会探针网关 `/models` 响应里该模型的上下文长度。
 
-- **数据来源**：部分网关（如 amr-link/vela）在模型对象里带私有字段
-  `metadata.context_limit`；探针同时兼容 `context_window` / `context_length` /
-  `max_context_length`（metadata 内或顶层均可）。
-- **标准 OpenAI 不提供**：官方 `/v1/models` 只有 id/object/created/owned_by，
-  不含窗口大小。探测不到时**保持原配置不动**，绝不报错中断。
-- **作用**：底栏 `ctx 已用/上限` 的占比用的就是这个真实上限，而不是默认 64000。
-- 手写 `context_window` 仍有效；探测成功时会覆盖它。
+**触发时机**：
+- **启动**：当前 provider 的 `ContextSize == 0`（未知）时探一次（4s 超时）；
+- **`/model` 切换模型**：新模型上限可能不同，每次都探；重选当前模型也探
+  （提示"模型已是 X（已重新探测上下文窗口）"，不再报"已经是 X"）；
+- **`/provider` 新增/编辑 provider**：选完模型后探测并写入 `context_window`；
+- **`/provider` 切换 / 设为默认 / 编辑当前 provider**：优先用目标 provider 配置里的值，
+  为 0 时现场探针（不会沿用上一个 provider 的窗口）。
+
+**数据来源**：部分网关（openkodo / OpenRouter / amr-link 等）在模型对象里带上下文长度：
+顶层 `context_length` / `context_window` / `context_limit` / `max_context_length`，
+或 `metadata.*` / `top_provider.*` 下的同名字段。
+
+- **标准 OpenAI 不提供**：官方 `/v1/models` 只有 id/object/created/owned_by。
+- **探不到怎么办**：`ContextSize` 保持 0（未知）。底栏**不再显示**编造的 64k——
+  只显示已用量（没有 `/上限` 与百分比）；自动压缩预算用保守兜底 64000×70%
+  （仅供内部预算，不写回配置、不显示）。配置里手写 `context_window` 仍然有效。
+- **探测失败不覆盖**：`/model` 切换时若探针失败，保留现有 `ContextSize`
+  （可能来自手写配置）；切换 provider 时会显式切到目标 provider 的值。
+- 手写 `context_window` 仍有效；`/provider` 编辑探测成功时会覆盖它。
 
 
 **`api_key_env` 而不是 `api_key`**：密钥永不进配置文件。若环境变量缺失，给出明确的设置指引（Windows 用 `setx`，Unix 用 `export`）。

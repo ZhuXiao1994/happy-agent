@@ -20,6 +20,10 @@ import (
 func TestModeSwitchKeepsHistory(t *testing.T) {
 	var msgCounts []int
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if isModelsProbe(r) {
+			http.NotFound(w, r)
+			return
+		}
 		buf := make([]byte, 1<<20)
 		n, _ := r.Body.Read(buf)
 		body := string(buf[:n])

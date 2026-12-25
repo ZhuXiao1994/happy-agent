@@ -38,7 +38,9 @@ func TestBashChangesAreDetected(t *testing.T) {
 	os.WriteFile(keep, []byte("x"), 0o644)
 	os.WriteFile(mod, []byte("x"), 0o644)
 
-	args, _ := json.Marshal(map[string]string{"command": "echo hi"})
+	// 用写命令：只读命令（Get-Content/echo）现在会直接跳过指纹扫描，
+	// 不进入"Bash 改了什么"的检测。这里验证的是写命令的 diff 路径。
+	args, _ := json.Marshal(map[string]string{"command": "Set-Content out.txt hi"})
 
 	// Before：记录指纹
 	if err := h.Before(context.Background(), "Bash", args); err != nil {
@@ -63,4 +65,28 @@ func TestBashChangesAreDetected(t *testing.T) {
 	if len(gotAdded) == 0 {
 		t.Error("应检测到新建的 new.txt")
 	}
+}
+
+// 只读命令不应触发全工作区指纹扫描：既不产生误报，也不该在主目录
+// 启动时让一条 Get-Content 卡几分钟。
+func TestBashReadOnlySkipsFingerprint(t *testing.T) {
+	root := t.TempDir()
+	g, err := perm.NewGuard(perm.Policy{Root: root, Boundary: perm.BoundaryWorkspace})
+	if err != nil {
+		t.Fatal(err)
+	}
+	gate := perm.NewGate(g, &allowAll{}, perm.ModeYolo)
+	h := NewHook(gate, nil, root)
+	h.SetBashChangeObserver(func(a, r, m []string, omitted int) {
+		t.Fatal("只读命令不应触发 Bash 改动通知")
+	})
+
+	args, _ := json.Marshal(map[string]string{"command": "Get-Content a.txt"})
+	if err := h.Before(context.Background(), "Bash", args); err != nil {
+		t.Fatalf("Before: %v", err)
+	}
+	if h.bashBefore != nil {
+		t.Fatal("只读命令不应记录工作区指纹")
+	}
+	h.After(context.Background(), "Bash", args, tools.Result{})
 }

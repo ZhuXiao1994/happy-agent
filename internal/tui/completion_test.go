@@ -81,6 +81,38 @@ func TestCommonPrefix(t *testing.T) {
 	}
 }
 
+// Tab 一键补全的判定（里程碑 214）。
+//
+// 之前只看"候选数 + 公共前缀"，而 /quit 的别名 /exit 让 "/ex" 的候选变成
+// [/export, /quit]，公共前缀塌到 "/" → Tab 空操作。现在先看唯一命中（Resolved），
+// 再看公共前缀是否真的变长。
+func TestTabComplete(t *testing.T) {
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{"/ex", "/export"},     // 用户实测场景：不再被别名 /exit 搅局
+		{"/exp", "/export"},    // 唯一命中的中间态
+		{"/e", "/export"},      // 别名 /exit 不参与前缀，只剩 /export
+		{"/pro", "/provider"},  // 唯一命中
+		{"/q", "/quit"},        // /q 既是 /quit 的别名又是它的前缀，结果一致
+		{"/mo", "/mode"},       // 多候选，补到公共前缀 /mode（/mode 是 /model 的前缀）
+		{"/mod", "/mode"},      // 同上
+		{"/mode", ""},          // 公共前缀就是输入本身（精确命令由 isExactCommand 直通）
+		{"/export", "/export"}, // 已完整：补全结果等于自己（幂等）
+		{"/", ""},              // 全部命令，公共前缀就是 "/"
+		{"/zzz", ""},           // 无候选
+		{"/mode ", ""},         // 已开始敲参数
+		{"hello", ""},          // 不是命令
+		{"", ""},
+	}
+	for _, c := range cases {
+		if got := tabComplete(computeCompletion(c.in)); got != c.want {
+			t.Errorf("tabComplete(%q)=%q，期望 %q", c.in, got, c.want)
+		}
+	}
+}
+
 // 里程碑 189：/mode 是 /model 前缀，候选仍有两项，但它本身是完整命令，
 // 回车应直接提交而非进候选选择。这里锁住"完整命令 + 候选>1"这一前提组合，
 // 保证逐键层的精确命令短路判断成立。

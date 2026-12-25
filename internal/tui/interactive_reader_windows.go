@@ -33,6 +33,14 @@ const (
 )
 
 var procReadConsoleInput = kernel32.NewProc("ReadConsoleInputW")
+var procWaitForSingleObject = kernel32.NewProc("WaitForSingleObject")
+
+const (
+	waitObject0 = 0
+	waitTimeout = 0x102
+	waitFailed  = 0xFFFFFFFF
+	waitPollMS  = 100
+)
 
 // getConsoleModeW/setConsoleModeW 是本文件内部的薄封装（避免与 term 层混淆）。
 func getConsoleModeW(h uintptr) (uint32, bool) {
@@ -94,6 +102,33 @@ func readConsoleOneKey(h uintptr) (keyEvent, bool) {
 	const leftCtrl, rightCtrl = 0x0008, 0x0004
 	ctrl := ctrlState&(leftCtrl|rightCtrl) != 0
 	return keyEvent{down: down, vk: vk, char: ch, ctrl: ctrl}, true
+}
+
+// readConsoleOneKeyWait 等待按键，同时允许 context 取消。
+//
+// 权限确认框原来直接阻塞在 ReadConsoleInputW 上：Ctrl+C 被控制台
+// 处理成 SIGINT（enableProcessedInput），确认框收不到按键，于是
+// "第一次 Ctrl+C 取消 turn" 之后确认框仍挂着，REPL 永远回不到输入。
+// 控制台输入句柄是 waitable 的，所以每 100ms 检查一次 ctx。
+func readConsoleOneKeyWait(ctx context.Context, h uintptr) (keyEvent, bool) {
+	for {
+		if ctx.Err() != nil {
+			return keyEvent{}, false
+		}
+		r, _, _ := procWaitForSingleObject.Call(h, waitPollMS)
+		switch r {
+		case waitObject0:
+			return readConsoleOneKey(h)
+		case waitTimeout:
+			continue
+		case waitFailed:
+			// 某些被重定向/非控制台句柄不可等待：退回阻塞读，
+			// 至少保持原有行为，不在这里伪装成已取消。
+			return readConsoleOneKey(h)
+		default:
+			return readConsoleOneKey(h)
+		}
+	}
 }
 
 // readLineInteractive 以逐键方式读取一行，边输入边在下方显示命令候选。
@@ -228,15 +263,14 @@ func (r *REPL) readLineInteractive() (string, bool) {
 			sel = 0
 			r.renderFrameSel(buf, sel, selecting)
 		case vkTab:
-			if len(cs.Candidates) == 1 {
-				buf = []rune(cmdName(cs.Candidates[0]))
-				selecting = false
-				sel = 0
-			} else if pre := commonPrefix(cs.Candidates); pre != "" {
-				buf = []rune(pre)
-				selecting = false
-				sel = 0
+			// 里程碑 214：Tab 只做"能唯一确定"的补全；补不动就保持原样，
+			// 候选列表照旧展示，用户继续 ↑↓ 选（不再把公共前缀当成唯一手段，
+			// 否则 "/ex" 这种旧逻辑下候选里混进别名 /quit 的场景会变成空操作）。
+			if name := tabComplete(cs); name != "" {
+				buf = []rune(name)
 			}
+			selecting = false
+			sel = 0
 			r.renderFrameSel(buf, sel, selecting)
 		default:
 			if ke.char == '\t' {
@@ -283,6 +317,12 @@ func (r *REPL) readLineRaw() (string, bool) {
 // 参数 w 是回显目标（REPL 传自己的 bufio.Writer，审批器传 os.Stdout）。
 // 返回 (line, ok)：ok=false 表示 Esc/Ctrl+C/读取失败/EOF，调用方视为取消。
 func readLineKeys(w io.Writer) (string, bool) {
+	return readLineKeysCtx(context.Background(), w)
+}
+
+// readLineKeysCtx 是 readLineKeys 的 ctx 版本：确认框在等待用户输入时
+// 也能被 Ctrl+C 取消（ConsoleApprover 走这条路径）。
+func readLineKeysCtx(ctx context.Context, w io.Writer) (string, bool) {
 	hIn, _, _ := procGetStdHandle.Call(stdInputHandle)
 	hOut, _, _ := procGetStdHandle.Call(stdOutputOut)
 	oldIn, okIn := getConsoleModeW(hIn)
@@ -307,10 +347,13 @@ func readLineKeys(w io.Writer) (string, bool) {
 	// 不擦整行（提示行是调用方在同一行打印的），只做"追加字符 / 退格消字"。
 	// 逐字符追加回显：新字符直接打；退格用 "\b \b" 擦掉上一个字符。
 	for {
-		ke, ok := readConsoleOneKey(hIn)
+		ke, ok := readConsoleOneKeyWait(ctx, hIn)
 		if !ok {
 			fmt.Fprint(w, "\r\n")
 			flushWriter(w)
+			if ctx.Err() != nil {
+				return "", false // 取消优先于"已经输入了半行"
+			}
 			return string(buf), len(buf) > 0
 		}
 		if !ke.down {
@@ -432,17 +475,6 @@ func KeystrokeDiagnostic() string {
 	return fmt.Sprintf("交互终端，console 模式 0x%x → 逐键联想可用", mode)
 }
 
-// cmdName 从 "命令  说明" 里取出命令名。
-func cmdName(cand string) string {
-	if idx := strings.Index(cand, "  "); idx >= 0 {
-		return cand[:idx]
-	}
-	if idx := strings.Index(cand, " "); idx >= 0 {
-		return cand[:idx]
-	}
-	return cand
-}
-
 // 备用屏读行额外的虚拟键码（PgUp/PgDn）。
 const (
 	vkPageUp   = 0x21
@@ -470,6 +502,15 @@ func (r *REPL) readLineAlt(ctx context.Context) (string, bool) {
 	}
 	defer setConsoleModeW(hIn, oldIn)
 
+	return r.lineAltLoop(ctx, func() (keyEvent, bool) { return readConsoleOneKey(hIn) })
+}
+
+// lineAltLoop 是 readLineAlt 的"按键 → 屏幕"循环；按键来源由参数注入。
+//
+// 里程碑 214：把循环抽出来，才能在沙箱里用假按键序列复现用户报的场景
+// （"/ex 按 Tab 补不出来"），断言补全后输入行真的变成 /export——
+// 纯函数单测只能证明 tabComplete 算对了，证明不了逐键路径里"接上了"。
+func (r *REPL) lineAltLoop(ctx context.Context, next func() (keyEvent, bool)) (string, bool) {
 	var buf []rune
 	sel := 0
 	selecting := false
@@ -492,7 +533,7 @@ func (r *REPL) readLineAlt(ctx context.Context) (string, bool) {
 	r.scr.Render()
 
 	for {
-		ke, ok := readConsoleOneKey(hIn)
+		ke, ok := next()
 		if !ok {
 			return "", false
 		}
@@ -570,10 +611,9 @@ func (r *REPL) readLineAlt(ctx context.Context) (string, bool) {
 			syncInput()
 			r.scr.Render()
 		case vkTab:
-			if len(cs.Candidates) == 1 {
-				buf = []rune(cmdName(cs.Candidates[0]))
-			} else if pre := commonPrefix(cs.Candidates); pre != "" {
-				buf = []rune(pre)
+			// 同旧读行器：只做能唯一确定的补全（见 tabComplete 注释）。
+			if name := tabComplete(cs); name != "" {
+				buf = []rune(name)
 			}
 			selecting = false
 			sel = 0
@@ -597,12 +637,20 @@ func (r *REPL) readLineAlt(ctx context.Context) (string, bool) {
 }
 
 // readPrompt 是备用屏模式下的"输入弹窗"逐键读取。
+func (r *REPL) readPrompt(title, label, def string, mask bool) (string, bool) {
+	return r.readPromptBox(context.Background(), &promptBox{title: title, label: label, input: []rune(def), mask: mask})
+}
+
+// readPromptBox 是弹窗读取的通用实现（里程碑 200/207）。
 //
-// 里程碑 200：把字段提示(label)和输入装进一个屏幕中间的弹窗（scr.prompt），
+// 里程碑 200：把字段提示(label)和输入装进屏幕里的弹窗（scr.prompt），
 // 逐键输入只更新弹窗内 input，主输入行不动——解决"提示与输入挤在同一输入行、
 // 逻辑串味"的问题。Enter 返回输入内容；Esc/Ctrl+C 返回 ok=false（取消）。
-// mask=true 时输入显示为 *（api key 等敏感字段）。
-func (r *REPL) readPrompt(title, label, def string, mask bool) (string, bool) {
+//
+// 里程碑 207：accept 也用同一套弹窗（detail 行放原因/预览/选项）。返回前
+// **立即把弹窗从屏幕清掉并重绘**——之前权限确认框直写终端，答完（尤其是选
+// "拒绝并停止"）后框还留在屏幕上，和状态栏糊在一起。
+func (r *REPL) readPromptBox(ctx context.Context, box *promptBox) (string, bool) {
 	hIn, _, _ := procGetStdHandle.Call(stdInputHandle)
 	oldIn, okIn := getConsoleModeW(hIn)
 	if !okIn {
@@ -615,13 +663,24 @@ func (r *REPL) readPrompt(title, label, def string, mask bool) (string, bool) {
 	}
 	defer setConsoleModeW(hIn, oldIn)
 
-	box := &promptBox{title: title, label: label, input: []rune(def), mask: mask}
+	return r.promptLoop(ctx, box, func() (keyEvent, bool) { return readConsoleOneKeyWait(ctx, hIn) })
+}
+
+// promptLoop 是弹窗的"渲染 + 按键"循环。按键来源用参数注入，
+// 便于测试验证"答完立即擦掉弹窗"（里程碑 207），不必依赖真终端。
+func (r *REPL) promptLoop(ctx context.Context, box *promptBox, next func() (keyEvent, bool)) (string, bool) {
 	r.scr.prompt = box
-	defer func() { r.scr.prompt = nil }()
+	defer func() {
+		r.scr.prompt = nil
+		r.scr.Render() // 立即擦掉弹窗，不等下一个事件
+	}()
 	r.scr.Render()
 
 	for {
-		ke, ok := readConsoleOneKey(hIn)
+		if ctx.Err() != nil {
+			return "", false
+		}
+		ke, ok := next()
 		if !ok {
 			return "", false
 		}

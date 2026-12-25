@@ -123,3 +123,22 @@ func ConsoleSizeDiag() (int, int, bool) {
 	right := int16(*(*uint16)(unsafe.Pointer(&info[14])))
 	return int(bottom-top) + 1, int(right-left) + 1, true
 }
+
+// restoreConsoleForExit 把 stdin 恢复成普通行输入模式。
+//
+// 强制退出（第二次 Ctrl+C）走 os.Exit，逐键读取函数里的
+// defer SetConsoleMode(old) 不会执行；如果不还原，回到 shell 后
+// 行缓冲/回显仍是关的，用户会以为终端坏了。
+func restoreConsoleForExit() {
+	h, _, _ := procGetStdHandle.Call(stdInputHandle)
+	if h == 0 || h == uintptr(syscall.InvalidHandle) {
+		return
+	}
+	var mode uint32
+	r, _, _ := procGetConsoleMode.Call(h, uintptr(unsafe.Pointer(&mode)))
+	if r == 0 {
+		return // stdin 不是控制台（管道/重定向）
+	}
+	mode |= enableLineInput | enableEchoInput | enableProcessedInput
+	_, _, _ = procSetConsoleMode.Call(h, uintptr(mode))
+}

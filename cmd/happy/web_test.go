@@ -1,0 +1,720 @@
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+	"unicode/utf8"
+
+	"happy-agent/internal/core"
+	"happy-agent/internal/homedir"
+	"happy-agent/internal/i18n"
+	"happy-agent/internal/perm"
+	"happy-agent/internal/session"
+	"happy-agent/internal/tui"
+)
+
+func newWebTestHost(t *testing.T) *webHost {
+	t.Helper()
+	ws := t.TempDir()
+	store := session.NewStore(t.TempDir(), ws)
+	sess := core.NewSession(core.LoopConfig{
+		Model: &noopModel{}, Tools: &noopRunner{}, MaxTurns: 3,
+	})
+	live := &liveSession{
+		sess:      sess,
+		mode:      "default",
+		boundary:  "workspace",
+		thinking:  "medium",
+		store:     store,
+		wsRoot:    ws,
+		sessionID: "web-test",
+		providerList: func() []tui.ProviderEntry {
+			return []tui.ProviderEntry{{
+				Name: "demo", Model: "gpt-test", BaseURL: "https://api.example.com",
+				APIKey: "sk-SECRET-DO-NOT-LEAK", HasKey: true, Current: true,
+			}}
+		},
+		modelStatus: func() tui.ModelStatusInfo {
+			return tui.ModelStatusInfo{
+				Current: "demo", Model: "gpt-test", ContextSize: 128000,
+			}
+		},
+	}
+	return newWebHost(live)
+}
+
+// TestWebEventFromCoreCoversAll11Kinds 断言全部 11 种 core.EventKind 在 Web 渲染路径都有非空输出，
+// 且破甲注入事件不会把文本推给前端（docs/design/20 §0.6 & §7）。
+func TestWebEventFromCoreCoversAll11Kinds(t *testing.T) {
+	samples := []struct {
+		kind core.EventKind
+		ev   core.Event
+		want string
+	}{
+		{core.EvTurnStarted, core.Event{Kind: core.EvTurnStarted, Turn: 1}, "turn_started"},
+		{core.EvTextDelta, core.Event{Kind: core.EvTextDelta, Turn: 1, Text: &core.TextDelta{Delta: "hi"}}, "text_delta"},
+		{core.EvTextDone, core.Event{Kind: core.EvTextDone, Turn: 1, Text: &core.TextDelta{Delta: "hi"}}, "text_done"},
+		{core.EvToolStart, core.Event{Kind: core.EvToolStart, Turn: 1, ToolStart: &core.ToolStartInfo{CallID: "c1", Name: "Read", Args: "a.go"}}, "tool_start"},
+		{core.EvToolEnd, core.Event{Kind: core.EvToolEnd, Turn: 1, ToolEnd: &core.ToolEndInfo{CallID: "c1", Name: "Read", Summary: "ok"}}, "tool_end"},
+		{core.EvUsage, core.Event{Kind: core.EvUsage, Turn: 1, Usage: &core.UsageInfo{InputTokens: 10, OutputTokens: 5}}, "usage"},
+		{core.EvTurnFinished, core.Event{Kind: core.EvTurnFinished, Finished: &core.TurnResult{Reason: "completed", TurnsRun: 1}}, "turn_finished"},
+		{core.EvError, core.Event{Kind: core.EvError, Err: errString("boom")}, "error"},
+		{core.EvPojiaInjected, core.Event{Kind: core.EvPojiaInjected, Turn: 1, Text: &core.TextDelta{Delta: "SENSITIVE-GUARD-TEXT"}}, "pojia"},
+		{core.EvCompacted, core.Event{Kind: core.EvCompacted, Turn: 1, Text: &core.TextDelta{Delta: "摘要"}}, "compacted"},
+		{core.EvGoalProgress, core.Event{Kind: core.EvGoalProgress, Turn: 2, Text: &core.TextDelta{Delta: "进行中"}}, "goal"},
+	}
+	if len(samples) != 11 {
+		t.Fatalf("期望覆盖全部 11 种事件，当前样本数 %d", len(samples))
+	}
+	for _, s := range samples {
+		got, ok := webEventFromCore(s.ev)
+		if !ok || got.Type != s.want {
+			t.Errorf("kind=%d: 期望 (%q, true)，实得 (%q, %v)", s.kind, s.want, got.Type, ok)
+		}
+		if s.kind == core.EvPojiaInjected {
+			b, _ := json.Marshal(got)
+			if strings.Contains(string(b), "SENSITIVE-GUARD-TEXT") {
+				t.Errorf("EvPojiaInjected 不应向前端泄露注入文本: %s", b)
+			}
+		}
+	}
+}
+
+func TestClipWebContentUTF8Safe(t *testing.T) {
+	src := strings.Repeat("中文测试字符", webToolContentMax/6+100)
+	out := clipWebContent(src)
+	if !utf8.ValidString(out) {
+		t.Fatal("截断后破坏了 UTF-8 编码")
+	}
+	if !strings.Contains(out, "已截断") {
+		t.Fatalf("期望带截断提示，实得末尾: %q", out[len(out)-40:])
+	}
+}
+
+func TestParseWebPortAndLiteral(t *testing.T) {
+	if p, err := parseWebPort(""); err != nil || p != 0 {
+		t.Fatalf("空端口应为 0: %d %v", p, err)
+	}
+	if p, err := parseWebPort("7788"); err != nil || p != 7788 {
+		t.Fatalf("7788 解析错误: %d %v", p, err)
+	}
+	if _, err := parseWebPort("0.0.0.0:8080"); err == nil {
+		t.Fatal("不允许传入绑定地址（防止暴露非回环网卡）")
+	}
+	if _, err := parseWebPort("70000"); err == nil {
+		t.Fatal("超范围端口应报错")
+	}
+	if !isPortLiteral("8080") || isPortLiteral("abc") || isPortLiteral("99999") {
+		t.Fatal("isPortLiteral 判定异常")
+	}
+}
+
+func TestWebHostDirectAccessCSRFAndHostGuard(t *testing.T) {
+	h := newWebTestHost(t)
+	handler := h.handler()
+
+	// 1) DNS rebinding 防护：非回环 Host 必须 403
+	r := httptest.NewRequest(http.MethodGet, "http://evil.example.com/", nil)
+	r.Host = "evil.example.com:7788"
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, r)
+	if w.Code != http.StatusForbidden {
+		t.Fatalf("非回环 Host 期望 403，实得 %d", w.Code)
+	}
+
+	// 2) 本地回环免授权直连：首页、API、全部静态资源无需 token/cookie 直接 200
+	for _, p := range []string{"/", "/api/state", "/assets/style.css", "/assets/i18n.js", "/assets/md.js", "/assets/app.js"} {
+		req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:7788"+p, nil)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK || rec.Body.Len() == 0 {
+			t.Fatalf("直连 %s 返回异常: code=%d len=%d", p, rec.Code, rec.Body.Len())
+		}
+	}
+
+	// 3) 跨站 Origin POST 必须 403
+	postReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:7788/api/think", strings.NewReader(`{"level":"high"}`))
+	postReq.Header.Set("Origin", "http://evil.com")
+	postRec := httptest.NewRecorder()
+	handler.ServeHTTP(postRec, postReq)
+	if postRec.Code != http.StatusForbidden {
+		t.Fatalf("跨站 Origin POST 期望 403，实得 %d", postRec.Code)
+	}
+
+	// 4) /api/providers 绝不泄露 APIKey 明文
+	pReq := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:7788/api/providers", nil)
+	pRec := httptest.NewRecorder()
+	handler.ServeHTTP(pRec, pReq)
+	if pRec.Code != http.StatusOK {
+		t.Fatalf("/api/providers 状态码 %d", pRec.Code)
+	}
+	if strings.Contains(pRec.Body.String(), "sk-SECRET-DO-NOT-LEAK") {
+		t.Fatalf("/api/providers 泄露了 APIKey: %s", pRec.Body.String())
+	}
+}
+
+func TestWebHostApproveRoundTripAndCancel(t *testing.T) {
+	h := newWebTestHost(t)
+	handler := h.handler()
+
+	// 异步批准：返回 ChoiceAlwaysDir
+	done := make(chan perm.Choice, 1)
+	go func() {
+		done <- h.Approve(context.Background(), perm.ApprovalRequest{
+			Tool: "Bash", Target: "git reset --hard", Risk: "high",
+		})
+	}()
+
+	var id string
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		h.mu.Lock()
+		if len(h.order) > 0 {
+			id = h.order[0]
+		}
+		h.mu.Unlock()
+		if id != "" {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if id == "" {
+		t.Fatal("未观察到待确认请求入队")
+	}
+
+	body := bytes.NewBufferString(`{"id":"` + id + `","choice":"always"}`)
+	req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:7788/api/approve", body)
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("approve 返回 %d: %s", rec.Code, rec.Body.String())
+	}
+	if got := <-done; got != perm.ChoiceAlwaysDir {
+		t.Fatalf("期望 ChoiceAlwaysDir，实得 %v", got)
+	}
+
+	// ctx 取消时自动拒绝，不挂死
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if got := h.Approve(ctx, perm.ApprovalRequest{Tool: "Write"}); got != perm.ChoiceNo {
+		t.Fatalf("取消 ctx 期望 ChoiceNo，实得 %v", got)
+	}
+}
+
+func TestWebHostSSEAndStateCommands(t *testing.T) {
+	h := newWebTestHost(t)
+	srv := httptest.NewServer(h.handler())
+	defer srv.Close()
+	defer h.Shutdown()
+
+	client := srv.Client()
+	req, err := http.NewRequest(http.MethodGet, srv.URL+"/api/events", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("SSE 连接状态码 %d", resp.StatusCode)
+	}
+
+	reader := bufio.NewReader(resp.Body)
+	firstLine, err := reader.ReadString('\n')
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(firstLine, `"type":"hello"`) {
+		t.Fatalf("SSE 首帧应为 hello，实得 %q", firstLine)
+	}
+
+	// 修改思考深度应推送 state 事件并更新后端状态
+	pReq, _ := http.NewRequest(http.MethodPost, srv.URL+"/api/think", strings.NewReader(`{"level":"high"}`))
+	pResp, err := client.Do(pReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pResp.Body.Close()
+	if pResp.StatusCode != http.StatusOK || h.live.Thinking() != "high" {
+		t.Fatalf("/api/think 未生效: code=%d thinking=%s", pResp.StatusCode, h.live.Thinking())
+	}
+}
+
+func TestWebHostProjectsTree(t *testing.T) {
+	home := t.TempDir()
+	wsA := t.TempDir()
+	wsB := t.TempDir()
+
+	stA := session.NewStore(home, wsA)
+	_ = stA.Ensure(wsA)
+	wA, err := stA.NewSession(wsA, "gpt-test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wA.NoteTurn("项目 A 的对话")
+
+	stB := session.NewStore(home, wsB)
+	_ = stB.Ensure(wsB)
+	wB, err := stB.NewSession(wsB, "gpt-test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wB.NoteTurn("项目 B 的历史对话")
+	_ = wB.Close()
+
+	sess := core.NewSession(core.LoopConfig{
+		Model: &noopModel{}, Tools: &noopRunner{}, MaxTurns: 3,
+	})
+	live := &liveSession{
+		sess: sess, mode: "default", boundary: "workspace",
+		store: stA, writer: wA, wsRoot: wsA, sessionID: "tree-test",
+	}
+	defer func() { _ = wA.Close() }()
+
+	h := newWebHost(live)
+	req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:7788/api/projects", nil)
+	rec := httptest.NewRecorder()
+	h.handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("/api/projects 返回 %d: %s", rec.Code, rec.Body.String())
+	}
+	var resp struct {
+		Projects []webProjectItem `json:"projects"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if len(resp.Projects) < 2 {
+		t.Fatalf("期望至少列出 2 个项目，实得 %d: %+v", len(resp.Projects), resp.Projects)
+	}
+	var sawA, sawB bool
+	for _, p := range resp.Projects {
+		if pathsEqual(p.Path, wsA) && p.Current && len(p.Sessions) >= 1 {
+			sawA = true
+		}
+		if pathsEqual(p.Path, wsB) && !p.Current && len(p.Sessions) == 1 && p.Sessions[0].Title == "项目 B 的历史对话" {
+			sawB = true
+		}
+	}
+	if !sawA || !sawB {
+		t.Fatalf("项目树数据不完整: sawA=%v sawB=%v projects=%+v", sawA, sawB, resp.Projects)
+	}
+}
+
+func TestWebHostTokPerSecTracking(t *testing.T) {
+	h := newWebTestHost(t)
+	h.eventSink(core.Event{Kind: core.EvTurnStarted, Turn: 1})
+	time.Sleep(25 * time.Millisecond)
+	h.eventSink(core.Event{Kind: core.EvUsage, Turn: 1, Usage: &core.UsageInfo{InputTokens: 200, OutputTokens: 120}})
+	if got := h.state().TokPerSec; got <= 0 {
+		t.Fatalf("期望 TokPerSec > 0，实得 %v", got)
+	}
+}
+
+type recordingWebModel struct {
+	seenMsgCounts []int
+}
+
+func (m *recordingWebModel) Name() string { return "rec" }
+func (m *recordingWebModel) Stream(ctx context.Context, req core.ModelRequest) (<-chan core.ModelDelta, error) {
+	m.seenMsgCounts = append(m.seenMsgCounts, len(req.Messages))
+	ch := make(chan core.ModelDelta, 3)
+	ch <- core.ModelDelta{Text: "ok-reply"}
+	ch <- core.ModelDelta{UsageIn: 20, UsageOut: 10, HasUsage: true}
+	ch <- core.ModelDelta{Stop: "stop"}
+	close(ch)
+	return ch, nil
+}
+
+func TestWebHostQuestionAndReplyContextToggle(t *testing.T) {
+	ws := t.TempDir()
+	store := session.NewStore(t.TempDir(), ws)
+	rm := &recordingWebModel{}
+	var h *webHost
+	sess := core.NewSession(core.LoopConfig{
+		Model: rm, Tools: &noopRunner{}, MaxTurns: 3,
+		OnEvent: func(e core.Event) {
+			if h != nil {
+				h.eventSink(e)
+			}
+		},
+	})
+	live := &liveSession{
+		sess: sess, mode: "default", boundary: "workspace",
+		store: store, wsRoot: ws, sessionID: "ctx-test",
+	}
+	t.Cleanup(func() {
+		live.mu.Lock()
+		w := live.writer
+		live.mu.Unlock()
+		if w != nil {
+			_ = w.Close()
+		}
+	})
+	h = newWebHost(live)
+	handler := h.handler()
+
+	waitIdle := func() {
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			if !h.isRunning() {
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		t.Fatal("等待回合结束超时")
+	}
+
+	// 第 1 轮与第 2 轮：默认提问和回复都参与上下文
+	for _, msg := range []string{"第一条提问", "第二条提问"} {
+		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:7788/api/send", strings.NewReader(`{"text":"`+msg+`"}`))
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("send 失败: %d %s", rec.Code, rec.Body.String())
+		}
+		waitIdle()
+	}
+	if got := sess.History().Len(); got != 4 {
+		t.Fatalf("两轮正常对话后 History 期望 4 条消息，实得 %d", got)
+	}
+
+	// 只取消勾选 r1 的回复（assistant），保留 r1 的提问（user）→ 剩余 3 条
+	r1 := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:7788/api/context", strings.NewReader(`{"id":"r1","target":"assistant","inContext":false}`))
+	w1 := httptest.NewRecorder()
+	handler.ServeHTTP(w1, r1)
+	if w1.Code != http.StatusOK || sess.History().Len() != 3 {
+		t.Fatalf("移出 r1 回复后期望 3 条，code=%d len=%d", w1.Code, sess.History().Len())
+	}
+
+	// 再取消勾选 r1 的提问（user）→ 剩余 r2 的 2 条
+	r2 := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:7788/api/context", strings.NewReader(`{"id":"r1","target":"user","inContext":false}`))
+	w2 := httptest.NewRecorder()
+	handler.ServeHTTP(w2, r2)
+	if w2.Code != http.StatusOK || sess.History().Len() != 2 {
+		t.Fatalf("移出 r1 提问后期望 2 条，code=%d len=%d", w2.Code, sess.History().Len())
+	}
+
+	// 取消勾选 r2 的提问但保留 r2 的回复 → 自动补合成 user 桥接，首条消息仍合法（RoleUser）
+	r3 := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:7788/api/context", strings.NewReader(`{"id":"r2","target":"user","inContext":false}`))
+	w3 := httptest.NewRecorder()
+	handler.ServeHTTP(w3, r3)
+	snap := sess.History().Snapshot()
+	if w3.Code != http.StatusOK || len(snap) != 2 || snap[0].Role != core.RoleUser || snap[1].Role != core.RoleAssistant {
+		t.Fatalf("保留首条回复时应有合成 user 桥接，实际: %+v", snap)
+	}
+
+	// 重新勾选 r1 的提问和回复，并恢复 r2 的提问 → 回到 4 条
+	for _, body := range []string{
+		`{"id":"r1","target":"both","inContext":true}`,
+		`{"id":"r2","target":"user","inContext":true}`,
+	} {
+		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:7788/api/context", strings.NewReader(body))
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("恢复勾选失败: %d %s", rec.Code, rec.Body.String())
+		}
+	}
+	if got := sess.History().Len(); got != 4 {
+		t.Fatalf("恢复全部勾选后 History 期望 4 条，实得 %d", got)
+	}
+}
+
+func TestLazySessionCreatedOnlyOnActualTurn(t *testing.T) {
+	home := t.TempDir()
+	ws := t.TempDir()
+	store := session.NewStore(home, ws)
+	if err := store.Ensure(ws); err != nil {
+		t.Fatal(err)
+	}
+	rm := &recordingWebModel{}
+	sess := core.NewSession(core.LoopConfig{
+		Model: rm, Tools: &noopRunner{}, MaxTurns: 3,
+	})
+	live := &liveSession{
+		sess: sess, mode: "default", boundary: "workspace",
+		store: store, wsRoot: ws, sessionID: "lazy-test",
+	}
+	t.Cleanup(func() {
+		live.mu.Lock()
+		w := live.writer
+		live.mu.Unlock()
+		if w != nil {
+			_ = w.Close()
+		}
+	})
+
+	// 1) 多次点击 /new 但不发任何消息 → 不得创建任何会话文件或索引记录
+	for i := 0; i < 3; i++ {
+		if err := live.NewSession(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if entries, _ := store.List(); len(entries) != 0 {
+		t.Fatalf("未发言前不应生成空会话，实得 %d 条: %+v", len(entries), entries)
+	}
+
+	// 2) 真正发生一轮交流 → 此时才落盘 1 个有效会话并记录 last
+	_ = live.Run(context.Background(), "第一条真实问题")
+	entries, err := store.List()
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("发言后应有 1 条会话，实得 err=%v len=%d", err, len(entries))
+	}
+	if entries[0].Turns != 1 || entries[0].Title != "第一条真实问题" {
+		t.Fatalf("会话元数据异常: %+v", entries[0])
+	}
+	firstID := entries[0].ID
+
+	// 3) 再开新对话但不发言 → 仍只有 1 条会话，且 last 仍指向第一条真实会话
+	if err := live.NewSession(); err != nil {
+		t.Fatal(err)
+	}
+	if entries2, _ := store.List(); len(entries2) != 1 {
+		t.Fatalf("再次 /new 不发言不应新增空会话，实得 %d 条", len(entries2))
+	}
+	if last, _ := store.LastEntry(); last == nil || last.ID != firstID {
+		t.Fatalf("空新对话不应覆盖 last 指针，期望 %s，实得 %+v", firstID, last)
+	}
+}
+
+func TestWebHostProviderSettingsAPI(t *testing.T) {
+	ws := t.TempDir()
+	store := session.NewStore(t.TempDir(), ws)
+	sess := core.NewSession(core.LoopConfig{
+		Model: &noopModel{}, Tools: &noopRunner{}, MaxTurns: 3,
+	})
+	providers := map[string]tui.ProviderEntry{
+		"demo": {
+			Name: "demo", Model: "gpt-test", BaseURL: "https://api.example.com/v1",
+			APIKey: "sk-SECRET-DEMO", KeyEnv: "DEMO_KEY", HasKey: true, Current: true, ContextSize: 128000,
+		},
+	}
+	var defaultProv string
+	var fetchedURL, fetchedKey string
+	live := &liveSession{
+		sess: sess, mode: "default", boundary: "workspace",
+		store: store, wsRoot: ws, sessionID: "prov-test",
+		providerList: func() []tui.ProviderEntry {
+			out := make([]tui.ProviderEntry, 0, len(providers))
+			for _, p := range providers {
+				out = append(out, p)
+			}
+			return out
+		},
+		providerAdd: func(e tui.ProviderEntry) error {
+			e.HasKey = e.APIKey != "" || e.KeyEnv != ""
+			providers[e.Name] = e
+			return nil
+		},
+		providerUpdate: func(name string, e tui.ProviderEntry) error {
+			cur, ok := providers[name]
+			if !ok {
+				return errString("not found")
+			}
+			if e.BaseURL != "" {
+				cur.BaseURL = e.BaseURL
+			}
+			if e.Model != "" {
+				cur.Model = e.Model
+			}
+			if e.KeyEnv != "" {
+				cur.KeyEnv = e.KeyEnv
+				cur.HasKey = true
+			}
+			if e.ContextSize > 0 {
+				cur.ContextSize = e.ContextSize
+			}
+			providers[name] = cur
+			return nil
+		},
+		providerDisable: func(name string, disabled bool) error {
+			cur, ok := providers[name]
+			if !ok {
+				return errString("not found")
+			}
+			cur.Disabled = disabled
+			providers[name] = cur
+			return nil
+		},
+		providerDefault: func(name string) error {
+			defaultProv = name
+			return nil
+		},
+		providerRemove: func(name string) error {
+			delete(providers, name)
+			return nil
+		},
+		fetchModels: func(baseURL, apiKey string) ([]string, error) {
+			fetchedURL, fetchedKey = baseURL, apiKey
+			return []string{"m-alpha", "m-beta"}, nil
+		},
+	}
+	h := newWebHost(live)
+	handler := h.handler()
+
+	post := func(path, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:7788"+path, strings.NewReader(body))
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// 1) 缺必填字段返回 400
+	if rec := post("/api/providers/add", `{"name":"bad"}`); rec.Code != http.StatusBadRequest {
+		t.Fatalf("缺字段应返回 400，实得 %d", rec.Code)
+	}
+
+	// 2) 新增供应商
+	if rec := post("/api/providers/add", `{"name":"backup","baseURL":"https://b.example/v1","model":"b-1","apiKey":"sk-BACKUP-SECRET","keyEnv":"BACKUP_KEY","contextSize":64000}`); rec.Code != http.StatusOK {
+		t.Fatalf("新增供应商失败: %d %s", rec.Code, rec.Body.String())
+	}
+
+	// 3) GET /api/providers 包含 keyEnv 但绝不返回 APIKey
+	gRec := httptest.NewRecorder()
+	handler.ServeHTTP(gRec, httptest.NewRequest(http.MethodGet, "http://127.0.0.1:7788/api/providers", nil))
+	if gRec.Code != http.StatusOK {
+		t.Fatalf("GET /api/providers 失败: %d", gRec.Code)
+	}
+	body := gRec.Body.String()
+	if strings.Contains(body, "sk-SECRET-DEMO") || strings.Contains(body, "sk-BACKUP-SECRET") {
+		t.Fatalf("泄露了 APIKey 明文: %s", body)
+	}
+	if !strings.Contains(body, `"keyEnv":"BACKUP_KEY"`) {
+		t.Fatalf("期望包含 keyEnv 字段，实得: %s", body)
+	}
+
+	// 4) 编辑、禁用、设为默认、探测模型、删除
+	if rec := post("/api/providers/update", `{"name":"backup","model":"b-2","contextSize":200000}`); rec.Code != http.StatusOK || providers["backup"].Model != "b-2" || providers["backup"].ContextSize != 200000 {
+		t.Fatalf("更新供应商失败: code=%d entry=%+v", rec.Code, providers["backup"])
+	}
+	if rec := post("/api/providers/disable", `{"name":"backup","disabled":true}`); rec.Code != http.StatusOK || !providers["backup"].Disabled {
+		t.Fatalf("禁用供应商失败: code=%d entry=%+v", rec.Code, providers["backup"])
+	}
+	if rec := post("/api/providers/default", `{"name":"backup"}`); rec.Code != http.StatusOK || defaultProv != "backup" {
+		t.Fatalf("设为默认失败: code=%d default=%q", rec.Code, defaultProv)
+	}
+	mRec := post("/api/providers/models", `{"baseURL":"https://b.example/v1","apiKey":"sk-probe"}`)
+	if mRec.Code != http.StatusOK || fetchedURL != "https://b.example/v1" || fetchedKey != "sk-probe" || !strings.Contains(mRec.Body.String(), "m-alpha") {
+		t.Fatalf("探测模型失败: code=%d url=%q body=%s", mRec.Code, fetchedURL, mRec.Body.String())
+	}
+	if rec := post("/api/providers/delete", `{"name":"backup"}`); rec.Code != http.StatusOK {
+		t.Fatalf("删除供应商失败: %d %s", rec.Code, rec.Body.String())
+	}
+	if _, ok := providers["backup"]; ok {
+		t.Fatal("backup 未从列表移除")
+	}
+}
+
+func TestWebHostCachedModelsAndCrossProviderModelSwitch(t *testing.T) {
+	ws := t.TempDir()
+	store := session.NewStore(t.TempDir(), ws)
+	sess := core.NewSession(core.LoopConfig{
+		Model: &noopModel{}, Tools: &noopRunner{}, MaxTurns: 3,
+	})
+	curProv := "provA"
+	curModel := "a-1"
+	var refreshCalls int
+	cache := map[string][]string{
+		"provA": {"a-1", "a-2"},
+		"provB": {"b-1", "b-2"},
+	}
+	live := &liveSession{
+		sess: sess, mode: "default", boundary: "workspace",
+		store: store, wsRoot: ws, sessionID: "cache-test",
+		modelStatus: func() tui.ModelStatusInfo {
+			return tui.ModelStatusInfo{Current: curProv, Model: curModel}
+		},
+		providerList: func() []tui.ProviderEntry {
+			return []tui.ProviderEntry{
+				{Name: "provA", Model: "a-1", BaseURL: "https://a/v1", HasKey: true, Current: curProv == "provA", Models: cache["provA"]},
+				{Name: "provB", Model: "b-1", BaseURL: "https://b/v1", HasKey: true, Current: curProv == "provB", Models: cache["provB"]},
+			}
+		},
+		cachedModels: func(prov string) ([]string, bool) {
+			ms := cache[prov]
+			return ms, len(ms) > 0
+		},
+		refreshModels: func(prov string) ([]string, error) {
+			refreshCalls++
+			cache[prov] = []string{"b-1", "b-2", "b-3-new"}
+			return cache[prov], nil
+		},
+		switchModel: func(name string) error {
+			curProv = name
+			if name == "provB" {
+				curModel = "b-1"
+			}
+			return nil
+		},
+		setModel: func(model string) error {
+			curModel = model
+			return nil
+		},
+	}
+	h := newWebHost(live)
+	handler := h.handler()
+
+	// 1) GET /api/providers 直接带回缓存模型列表，不触发网络刷新
+	pRec := httptest.NewRecorder()
+	handler.ServeHTTP(pRec, httptest.NewRequest(http.MethodGet, "http://127.0.0.1:7788/api/providers", nil))
+	if pRec.Code != http.StatusOK || !strings.Contains(pRec.Body.String(), `"b-2"`) || !strings.Contains(pRec.Body.String(), `"modelsCached":true`) {
+		t.Fatalf("/api/providers 应直接返回缓存模型: code=%d body=%s", pRec.Code, pRec.Body.String())
+	}
+
+	// 2) GET /api/models?provider=provB 默认只读缓存，不触发 refresh
+	mRec := httptest.NewRecorder()
+	handler.ServeHTTP(mRec, httptest.NewRequest(http.MethodGet, "http://127.0.0.1:7788/api/models?provider=provB", nil))
+	if mRec.Code != http.StatusOK || refreshCalls != 0 || !strings.Contains(mRec.Body.String(), `"b-2"`) {
+		t.Fatalf("默认 /api/models 不应触发网络刷新: code=%d calls=%d body=%s", mRec.Code, refreshCalls, mRec.Body.String())
+	}
+
+	// 3) GET /api/models?provider=provB&refresh=1 显式刷新才拉网关
+	rRec := httptest.NewRecorder()
+	handler.ServeHTTP(rRec, httptest.NewRequest(http.MethodGet, "http://127.0.0.1:7788/api/models?provider=provB&refresh=1", nil))
+	if rRec.Code != http.StatusOK || refreshCalls != 1 || !strings.Contains(rRec.Body.String(), `"b-3-new"`) {
+		t.Fatalf("refresh=1 应刷新缓存: code=%d calls=%d body=%s", rRec.Code, refreshCalls, rRec.Body.String())
+	}
+
+	// 4) POST /api/model 带 provider + model 一步跨供应商切换指定模型
+	swReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:7788/api/model", strings.NewReader(`{"provider":"provB","model":"b-2"}`))
+	swRec := httptest.NewRecorder()
+	handler.ServeHTTP(swRec, swReq)
+	if swRec.Code != http.StatusOK || curProv != "provB" || curModel != "b-2" {
+		t.Fatalf("跨供应商切换模型失败: code=%d prov=%s model=%s body=%s", swRec.Code, curProv, curModel, swRec.Body.String())
+	}
+}
+
+func TestWebHostLangSync(t *testing.T) {
+	t.Cleanup(func() { i18n.SetLang("zh") })
+	prevHome := homedir.Get()
+	homedir.Set(t.TempDir())
+	t.Cleanup(func() { homedir.Set(prevHome) })
+	i18n.SetLang("zh")
+
+	h := newWebTestHost(t)
+	handler := h.handler()
+
+	req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:7788/api/lang", strings.NewReader(`{"lang":"en"}`))
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || h.live.Lang() != "en" || h.state().Lang != "en" {
+		t.Fatalf("/api/lang en 失败: code=%d lang=%q stateLang=%q body=%s", rec.Code, h.live.Lang(), h.state().Lang, rec.Body.String())
+	}
+
+	req2 := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:7788/api/lang", strings.NewReader(`{"lang":"zh"}`))
+	rec2 := httptest.NewRecorder()
+	handler.ServeHTTP(rec2, req2)
+	if rec2.Code != http.StatusOK || h.live.Lang() != "zh" || h.state().Lang != "zh" {
+		t.Fatalf("/api/lang zh 失败: code=%d lang=%q stateLang=%q", rec2.Code, h.live.Lang(), h.state().Lang)
+	}
+}

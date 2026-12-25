@@ -30,6 +30,10 @@ func TestResumeRestoresToolContext(t *testing.T) {
 
 	var n int32
 	mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if isModelsProbe(r) {
+			http.NotFound(w, r)
+			return
+		}
 		call := atomic.AddInt32(&n, 1)
 		w.Header().Set("Content-Type", "text/event-stream")
 		fl, _ := w.(http.Flusher)

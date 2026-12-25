@@ -5,6 +5,8 @@
 
 ## 先读这几份
 
+当前状态和冻结规则请先读 [`status.md`](status.md)。
+
 按这个顺序读，30 分钟能建立完整心智模型：
 
 1. **[00-vision.md](design/00-vision.md)** — 做什么、不做什么、怎么算成功
@@ -44,9 +46,11 @@ docs/
 | [07-tui.md](design/07-tui.md) | TUI 线程模型、事件流、渲染（早期写 Bubble Tea；实现为自写 REPL，以 16 为准） |
 | [08-session.md](design/08-session.md) | JSONL 会话、快照回滚、三级配置合并、日志 |
 | [09-mcp.md](design/09-mcp.md) | MCP 客户端、工具命名、描述长度控制、逆向扩展点 |
-| [10-roadmap.md](design/10-roadmap.md) | 六周排期、范围守门、基准任务、风险登记 |
+| [10-roadmap.md](design/10-roadmap.md) | 历史排期，当前不作为有效计划 |
 | [14-modes.md](design/14-modes.md) | plan / default / yolo / goal 四模式（`/mode` 切换）、模式×权限交叉 |
 | [18-attachments.md](design/18-attachments.md) | 外部文件上传（`/upload`）：类型判定、落盘、文本注入、越界读设计 |
+| [20-gui-options.md](design/20-gui-options.md) | **Web 前端与 GUI 架构手册（阶段 1 `--web` 已实现）**：文件地图、HTTP/SSE 契约、项目树、`tok/s`、提问/回复独立上下文勾选、Wails 路线 |
+| [21-continuation-plan.md](design/21-continuation-plan.md) | 冻结期之后的候选路线 |
 
 ### pojia/ — 破甲
 
@@ -74,6 +78,7 @@ docs/
 ```
 语言        Go 1.26（单二进制，Windows 优先）
 TUI         自写 REPL + 备用屏(alt-screen)整屏渲染 + Windows 逐键读行（internal/tui）
+Web         内嵌浏览器前端（cmd/happy/web.go + webui/，go:embed + SSE + REST，零依赖）
 LLM         自写 HTTP + SSE 客户端（OpenAI 兼容协议，internal/llm/openai）
 MCP         自写 JSON-RPC over stdio 客户端（internal/mcp）
 代码感知    internal/repomap（tree-sitter 不可用即降级，非硬依赖）
@@ -116,3 +121,4 @@ MCP         自写 JSON-RPC over stdio 客户端（internal/mcp）
 > 它的 `原理.md` 记录了 DSH 宿主环境下的机制细节。本文档 `11-*.md` 是移植后的重写，
 > **两者不是同一套东西**：pojia 是宿主插件，happy-agent 是宿主本身。
 > 主要差异：删除了 pojia 的第四原则（域名/机构清单）、取消内容分类、新增交付契约与无进展探测。
+

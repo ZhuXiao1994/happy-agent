@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"unicode/utf8"
 
 	"happy-agent/internal/tui/style"
 )
@@ -52,8 +53,11 @@ type screen struct {
 	height int // 终端总行数 H
 	width  int // 终端列数 W
 
-	// lines 是输出区的完整行缓冲（含历史）。渲染时只取当前视窗那段。
+	// lines 是输出区的完整可视行缓冲（含历史）。每行都不超过终端宽度：
+	// 超宽的逻辑行在写入时就被折成多行（里程碑 206）。
 	lines []string
+	// raw 是与 lines 对应的"逻辑行"（未折行）。resize 时用它按新宽度重新折行。
+	raw []string
 	// curLine 是"当前正在流式输出、尚未换行"的那一行（EvTextDelta 逐字追加）。
 	curLine string
 	// scroll 是视窗顶部相对缓冲顶部的行偏移：0=看最新；越大=往回翻越多。
@@ -84,10 +88,17 @@ type screen struct {
 	promptCol int
 }
 
-// promptHeight 是输入弹窗占用的行数：顶边框(含标题) + label 行 + input 行 + 底边框 = 4。
+// promptHeight 是输入弹窗占用的行数：顶边框(含标题) + label 行 + detail 行
+// + input 行 + 底边框 = 4 + detail 行数。
 // 必须与 renderPrompt 实际画的行数**严格一致**，否则输出区留白错位，
 // 光标定位会整体偏移（里程碑 200 用户实测"光标停在灰色 label 行"就是这么来的）。
-const promptHeight = 4
+func (s *screen) promptHeight() int {
+	n := 4
+	if s.prompt != nil {
+		n += len(s.prompt.detail)
+	}
+	return n
+}
 
 // modalMenu 是一个模态选择菜单（标题 + 选项 + 当前选中）。
 type modalMenu struct {
@@ -96,12 +107,13 @@ type modalMenu struct {
 	sel   int
 }
 
-// promptBox 是一个输入弹窗（标题 + 字段提示 + 当前输入 + 是否密码）。
+// promptBox 是一个输入弹窗（标题 + 字段提示 + 多行说明 + 当前输入 + 是否密码）。
 type promptBox struct {
-	title string
-	label string // 字段提示，如 "base_url [https://...]"
-	input []rune
-	mask  bool // true 时输入显示为 *（api key 等）
+	title  string
+	label  string   // 字段提示，如 "base_url [https://...]"
+	detail []string // label 与输入行之间的只读说明（权限确认的原因/预览/选项）
+	input  []rune
+	mask   bool // true 时输入显示为 *（api key 等）
 }
 
 // newScreen 创建渲染引擎。height/width<=0 时会在首次 Render 时按 0 处理（降级）。
@@ -110,12 +122,47 @@ func newScreen(w io.Writer, height, width int) *screen {
 }
 
 // setSize 更新终端尺寸（初始探测或 resize 时调用）。
-func (s *screen) setSize(h, w int) { s.height = h; s.width = w }
+//
+// 宽度变化时必须按新宽度重新折行，否则旧行要么被截断、要么留白
+// （里程碑 206：之前 setSize 只改字段，从未真正重排过）。
+func (s *screen) setSize(h, w int) {
+	if w != s.width {
+		s.width = w
+		s.rewrap()
+	}
+	s.height = h
+}
+
+// rewrap 按当前宽度把 raw 里的逻辑行全部重新折行。
+func (s *screen) rewrap() {
+	if len(s.raw) == 0 {
+		s.lines = nil
+		return
+	}
+	lines := make([]string, 0, len(s.raw))
+	for _, l := range s.raw {
+		lines = append(lines, wrapDisplay(l, s.width)...)
+	}
+	s.lines = lines
+}
 
 // appendLine 往输出区追加一行（模型输出、命令回显等）。追加后自动滚到底。
 func (s *screen) appendLine(line string) {
-	s.lines = append(s.lines, line)
+	s.raw = append(s.raw, line)
+	s.lines = append(s.lines, wrapDisplay(line, s.width)...)
 	s.scroll = 0 // 有新输出就回到最新
+}
+
+// clearOutput 清空输出区（连同未完成行与滚动位置），用于 /new、/last 这类"重开一屏"。
+//
+// 只动输出区：输入行、候选、弹窗、状态栏由各自的渲染路径维护，不受影响。
+// 里程碑 218：/new 清的是模型上下文，但屏幕上还留着上一段对话，
+// 用户看到的仍是旧文字，会以为没清干净；切到别的会话同理。
+func (s *screen) clearOutput() {
+	s.lines = nil
+	s.raw = nil
+	s.curLine = ""
+	s.scroll = 0
 }
 
 // write 追加一段"流式文本"：遇到 \n 就断行入库，否则累加到 curLine。
@@ -124,7 +171,8 @@ func (s *screen) write(text string) {
 	text = strings.ReplaceAll(text, "\r\n", "\n")
 	for _, r := range text {
 		if r == '\n' {
-			s.lines = append(s.lines, s.curLine)
+			s.raw = append(s.raw, s.curLine)
+			s.lines = append(s.lines, wrapDisplay(s.curLine, s.width)...)
 			s.curLine = ""
 			s.scroll = 0
 		} else {
@@ -138,19 +186,20 @@ func (s *screen) write(text string) {
 // flushCurLine 把未完成行也当作独立一行入库（一段输出结束时调用，避免悬挂）。
 func (s *screen) flushCurLine() {
 	if s.curLine != "" {
-		s.lines = append(s.lines, s.curLine)
+		line := s.curLine
 		s.curLine = ""
+		s.appendLine(line)
 	}
 }
 
-// visibleLines 返回渲染时应显示的行（lines + 未完成 curLine）。
+// visibleLines 返回渲染时应显示的行（lines + 未完成 curLine 的折行）。
 func (s *screen) visibleLines() []string {
 	if s.curLine == "" {
 		return s.lines
 	}
-	out := make([]string, len(s.lines)+1)
-	copy(out, s.lines)
-	out[len(s.lines)] = s.curLine
+	out := make([]string, 0, len(s.lines)+1)
+	out = append(out, s.lines...)
+	out = append(out, wrapDisplay(s.curLine, s.width)...)
 	return out
 }
 
@@ -217,9 +266,9 @@ func (s *screen) outputRows() int {
 	if s.modal != nil {
 		inputH = 1 + len(s.modal.opts) + 1
 	}
-	// 输入弹窗占：上下边框各 1 + 提示 1 + 输入 1 + 间距 1 = 5 行（覆盖在下方）。
+	// 输入弹窗占：上下边框各 1 + label 1 + 输入 1 + detail 行（权限确认用）。
 	if s.prompt != nil {
-		inputH = promptHeight
+		inputH = s.promptHeight()
 	}
 	barH := s.barHeight()
 	rows := h - inputH - barH
@@ -231,8 +280,14 @@ func (s *screen) outputRows() int {
 
 // windowStart 返回当前视窗顶部在可见行里的下标。
 func (s *screen) windowStart() int {
+	return s.windowStartFor(len(s.visibleLines()))
+}
+
+// windowStartFor 是 windowStart 的纯计算版本：total 是可见行总数
+// （Render 已算出折行后的行数，避免重复折行）。
+func (s *screen) windowStartFor(total int) int {
 	rows := s.outputRows()
-	start := len(s.visibleLines()) - rows - s.scroll
+	start := total - rows - s.scroll
 	if start < 0 {
 		start = 0
 	}
@@ -258,8 +313,8 @@ func (s *screen) Render() {
 	b.WriteString("\x1b[H")    // 归位
 
 	rows := s.outputRows()
-	start := s.windowStart()
 	vis := s.visibleLines()
+	start := s.windowStartFor(len(vis))
 	// 输出区：从 start 起取 rows 行；不足补空行。
 	for i := 0; i < rows; i++ {
 		idx := start + i
@@ -277,31 +332,35 @@ func (s *screen) Render() {
 		s.renderPrompt(&b)
 	} else if s.modal != nil {
 		// 模态态：标题行 + 选项列表。
-		b.WriteString(style.FG(style.Muted, s.modal.title))
+		b.WriteString(truncateANSI(style.FG(style.Muted, s.modal.title), s.width))
 		b.WriteString("\x1b[K\r\n")
 		for i, o := range s.modal.opts {
 			if i == s.modal.sel {
-				b.WriteString(style.FG(style.Accent, "▶ "+o))
+				b.WriteString(truncateANSI(style.FG(style.Accent, "▶ "+o), s.width))
 			} else {
-				b.WriteString("  " + o)
+				b.WriteString(truncateANSI("  "+o, s.width))
 			}
 			b.WriteString("\x1b[K\r\n")
 		}
 		// 提示行（↑↓ 选择 · Enter 确认 · Esc 返回）。
-		b.WriteString(style.FG(style.Muted, "  ↑↓ 选择 · Enter 确认 · Esc 返回"))
+		b.WriteString(truncateANSI(style.FG(style.Muted, "  ↑↓ 选择 · Enter 确认 · Esc 返回"), s.width))
 		b.WriteString("\x1b[K")
 	} else {
 		// 普通态：提示符 + 输入内容。
-		b.WriteString(style.FG(style.User, "> ") + string(s.input))
+		//
+		// 输入超过一行时**横向滚动**（只显示尾部、光标固定在行尾），
+		// 不做折行——折行会把状态栏挤走、光标定位也会算错（里程碑 206）。
+		shown, _ := fitInput(s.input, s.width-2)
+		b.WriteString(style.FG(style.User, "> ") + shown)
 		b.WriteString("\x1b[K")
 		// 候选列表（若有）。
 		if s.showCands && len(s.candidates) > 0 {
 			for i, c := range s.candidates {
 				b.WriteString("\r\n")
 				if i == s.candSel {
-					b.WriteString(style.FG(style.Accent, "▶ "+c))
+					b.WriteString(truncateANSI(style.FG(style.Accent, "▶ "+c), s.width))
 				} else {
-					b.WriteString("  " + c)
+					b.WriteString(truncateANSI("  "+c, s.width))
 				}
 				b.WriteString("\x1b[K")
 			}
@@ -309,10 +368,11 @@ func (s *screen) Render() {
 	}
 
 	// 状态栏：占最底部若干行（1~2 行），逐行绘制。
+	// 即使 renderBarLines 已按宽度拆行，单个长段仍可能超宽，这里兜底截断。
 	barLines := s.statusLines()
 	for _, sl := range barLines {
 		b.WriteString("\r\n")
-		b.WriteString(sl)
+		b.WriteString(truncateANSI(sl, s.width))
 		b.WriteString("\x1b[K")
 	}
 
@@ -334,7 +394,8 @@ func (s *screen) Render() {
 		if up > 0 {
 			fmt.Fprintf(&b, "\x1b[%dA", up)
 		}
-		col := 2 + displayWidth(string(s.input))
+		shown, _ := fitInput(s.input, s.width-2)
+		col := 2 + displayWidth(shown)
 		fmt.Fprintf(&b, "\x1b[%dG", col+1)
 		b.WriteString("\x1b[?25h") // 显示光标
 	}
@@ -373,25 +434,41 @@ func (s *screen) renderPrompt(b *strings.Builder) {
 	top := s.outputRows() + 1 // 弹窗顶边所在行
 
 	titleLine := "─ " + s.prompt.title + " "
+	// 标题过长时截断：否则右边框会被挤到下一行，整个弹窗的行号全部错位。
+	if max := inner - 2; max > 0 && displayWidth(titleLine) > max {
+		titleLine = truncateANSI(titleLine, max)
+	}
 	b.WriteString(style.FG(style.Accent, "┌"+titleLine))
-	// 补齐到筐宽。
-	fill := inner + 2 - displayWidth(titleLine) - 1
+	// 补齐到筐宽：1(┌) + 标题 + 填充 + 1(┐) = W。
+	fill := inner - displayWidth(titleLine)
 	if fill > 0 {
 		b.WriteString(style.FG(style.Accent, strings.Repeat("─", fill)))
 	}
 	b.WriteString(style.FG(style.Accent, "┐"))
 	b.WriteString("\x1b[K\r\n")
 
-	// 标签行。
+	// 标签行（超宽截断，保证右边框不出框）。
+	label := fitDisplay(s.prompt.label, inner-2)
 	b.WriteString(style.FG(style.Accent, "│ "))
-	b.WriteString(style.FG(style.Muted, padRight(s.prompt.label, inner-2)))
+	b.WriteString(style.FG(style.Muted, padRight(label, inner-2)))
 	b.WriteString(style.FG(style.Accent, " │"))
 	b.WriteString("\x1b[K\r\n")
 
-	// 输入行："> " + 输入（密码掩码）。
+	// 说明行（权限确认的原因/预览/选项）。每行占一行，超宽截断。
+	for _, d := range s.prompt.detail {
+		b.WriteString(style.FG(style.Accent, "│ "))
+		b.WriteString(style.FG(style.Muted, padRight(fitDisplay(d, inner-2), inner-2)))
+		b.WriteString(style.FG(style.Accent, " │"))
+		b.WriteString("\x1b[K\r\n")
+	}
+
+	// 输入行："> " + 输入（密码掩码）。超宽时横向滚动，显示尾部。
 	shown := string(s.prompt.input)
 	if s.prompt.mask {
 		shown = strings.Repeat("*", len(s.prompt.input))
+	}
+	if max := inner - 4; max > 0 && displayWidth(shown) > max {
+		shown, _ = fitInput([]rune(shown), max)
 	}
 	inLine := "> " + shown
 	b.WriteString(style.FG(style.Accent, "│ "))
@@ -403,8 +480,9 @@ func (s *screen) renderPrompt(b *strings.Builder) {
 	b.WriteString(style.FG(style.Accent, "└"+strings.Repeat("─", inner)+"┘"))
 	b.WriteString("\x1b[K")
 
-	// 记录输入行（第 3 行）的绝对位置：top+2。列 = 边框1 +空格1 +"> "2 + 输入宽。
-	s.promptRow = top + 2
+	// 记录输入行的绝对位置：顶边 = outputRows+1，label 紧随其后，
+	// detail 行之后才是输入行 → top + 2 + len(detail)。
+	s.promptRow = top + 2 + len(s.prompt.detail)
 	s.promptCol = 3 + 2 + displayWidth(shown) // 左"│ "+"> "
 	if s.promptCol < 1 {
 		s.promptCol = 1
@@ -421,4 +499,100 @@ type screenWriter struct{ s *screen }
 func (sw screenWriter) Write(p []byte) (int, error) {
 	sw.s.write(string(p))
 	return len(p), nil
+}
+
+// runeWidth 返回单个字符的终端显示宽度（CJK/全角为 2，其余为 1）。
+func runeWidth(r rune) int {
+	if isWide(r) {
+		return 2
+	}
+	return 1
+}
+
+// fitInput 把输入内容裁剪到最多 width 列。
+//
+// 输入框只有一行：超宽时保留尾部（光标就在末尾，最需要看到刚敲的字），
+// 前面加 "…" 提示还有内容没显示。返回显示串与是否发生了裁剪。
+func fitInput(input []rune, width int) (string, bool) {
+	if width <= 0 || len(input) == 0 {
+		return string(input), false
+	}
+	if displayWidth(string(input)) <= width {
+		return string(input), false
+	}
+	w := 1 // "…" 自己占 1 列
+	i := len(input)
+	for i > 0 {
+		rw := runeWidth(input[i-1])
+		if w+rw > width {
+			break
+		}
+		w += rw
+		i--
+	}
+	return "…" + string(input[i:]), true
+}
+
+// fitDisplay 把一段文本截到最多 max 列，超出补 …（弹窗内部只占一行）。
+func fitDisplay(s string, max int) string {
+	if max <= 0 {
+		return ""
+	}
+	if displayWidthANSI(s) <= max {
+		return s
+	}
+	if max == 1 {
+		return "…"
+	}
+	return truncateANSI(s, max-1) + "…"
+}
+
+// wrapDisplay 按显示宽度把一行拆成多行。
+//
+// 规则（里程碑 206）：
+//   - 空白行返回 [""]，保证"一行"的语义不丢（appendText 的空行测试依赖它）；
+//   - ANSI CSI 序列按 0 宽处理、整段保留，折行不切断转义；
+//   - CJK/emoji 按 2 列计，不在字符中间切；
+//   - width<=0（终端尺寸未知）不折行，交给渲染层兜底截断。
+//
+// 输出行都是原串的子串（不复制字符，只切分），内存开销可控。
+func wrapDisplay(line string, width int) []string {
+	if line == "" {
+		return []string{""}
+	}
+	if width <= 0 {
+		return []string{line}
+	}
+	var out []string
+	start, w := 0, 0
+	for i := 0; i < len(line); {
+		// ANSI CSI：整段跳过，不计宽。
+		if line[i] == 0x1b && i+1 < len(line) && line[i+1] == '[' {
+			j := i + 2
+			for j < len(line) && !(line[j] >= 0x40 && line[j] <= 0x7e) {
+				j++
+			}
+			if j < len(line) {
+				j++ // 含终止字符
+			}
+			i = j
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(line[i:])
+		rw := runeWidth(r)
+		if w > 0 && w+rw > width {
+			out = append(out, line[start:i])
+			start = i
+			w = 0
+		}
+		w += rw
+		i += size
+	}
+	tail := line[start:]
+	// 行尾可能只剩颜色复位这类 0 宽序列：并到上一行，避免多出一个空白行。
+	if len(out) > 0 && displayWidthANSI(tail) == 0 {
+		out[len(out)-1] += tail
+		return out
+	}
+	return append(out, tail)
 }

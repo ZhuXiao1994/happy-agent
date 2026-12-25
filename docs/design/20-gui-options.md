@@ -1,0 +1,215 @@
+# 20 · Web 前端与 GUI 架构手册（阶段 1 已实现 · 以代码为准）
+
+> **状态（2026-12-25）**：
+> - **阶段 1 · Web 宿主（`happy --web` / `happy web`）**：✅ **已实现**（零外部依赖，纯 stdlib + `go:embed`）。
+> - **阶段 3 · Wails 独立窗口**：⏳ 预留（前端已通过 `bridge` 对象与宿主解耦，切换只需替换宿主桥）。
+> - **TUI**：保留不变，与 Web 共用同一份 `internal/core`、`liveSession`、语言配置（`~/.happy/lang`）与模型缓存（`~/.happy/models-cache.json`）。
+
+---
+
+## 1. AI 速查卡片（改 Web 先看这里）
+
+| 维度 | 事实（以当前源码为准） |
+|---|---|
+| 启动入口 | `happy --web`、`happy web`、`happy --web=<port>`、`happy web <port>`、`happy --gui=web`，可选 `--no-browser` |
+| 监听与安全 | 强制 `127.0.0.1`、**免授权直连** `http://127.0.0.1:<port>/`；保留回环 `Host` 与非 GET `Origin` 校验防跨站误触；Windows 下经 `explorer.exe` 脱离进程组打开新标签页，绝不关闭或影响用户现有浏览器 |
+| 内核边界 | `internal/core` **零改动**；Web 只是 `core.Event` 的第三条渲染路径（`webHost.eventSink`）+ `liveSession` 的 HTTP 调用者 |
+| 外部依赖 | **0**（`net/http` + SSE + `encoding/json` + `go:embed`；前端零框架、零构建步骤、完全离线可用） |
+| 构建产物 | `go build -o build/happy.exe ./cmd/happy`（前端静态资源自动打进单二进制） |
+| 定向测试 | `$env:GOCACHE="$PWD\.gocache"; $env:GOTMPDIR="$PWD\.gotmp"; go test -v ./cmd/happy -run "TestWeb\|TestClipWeb\|TestParseWeb\|TestLazySession"` |
+
+### 文件地图
+
+| 文件 | 职责 | 关键符号 / 区域 |
+|---|---|---|
+| `cmd/happy/main.go` | CLI 参数解析 + 模型缓存接线 + 阶段 6 分流（单次 / TUI / Web） | `--web`/`web`/`--no-browser`、`modelCache`、`newWebHost(live)`、`web.Serve` |
+| `cmd/happy/web.go` | Web 宿主：HTTP 路由、同源保护、SSE 事件流与重放、异步 `perm.Approver`、`tok/s` 计量、项目树、提问/回复级上下文管理、供应商管理与语言同步 | `webHost`、`webRound`、`webEventFromCore`、`startTurn`、`Approve`、`handler` |
+| `cmd/happy/openbrowser_*.go` | 跨平台打开浏览器（Windows 用 `explorer.exe` + 脱离进程组，避免关闭/影响现有浏览器） | `openBrowser` |
+| `internal/config/modelcache.go` | Web + TUI 共用模型列表本地缓存（`~/.happy/models-cache.json`，按供应商 + `base_url` 校验与原子写盘） | `LoadModelCache`、`SaveModelCache`、`Get`/`Set`/`Delete` |
+| `cmd/happy/web_test.go` | 13 项单元/集成测试（11 种事件覆盖、免鉴权直连/CSRF/Host、审批往返、SSE、项目树、`tok/s`、提问/回复独立上下文、懒建会话、供应商设置、缓存模型切换、语言同步） | `TestWeb*`、`TestLazySession*` |
+| `cmd/happy/webui/index.html` | 单页骨架：左侧项目树 + 右侧内嵌圆角画布（顶栏、欢迎页/消息流、双层工作台输入框） | `#sidebar`、`#stage`、`#topbar`、`#project-tree`、`#composer` |
+| `cmd/happy/webui/assets/style.css` | 三套现代主题 CSS 变量（`light` 暖白 / `dark` 曜石 / `slate` 星夜）+ 响应式样式 | `[data-theme="light\|dark\|slate"]` |
+| `cmd/happy/webui/assets/app.js` | `bridge` 宿主桥、SSE 消费、16ms rAF 流式批量渲染、120 节点 DOM 上限、项目树/斜杠命令/弹窗交互 | `bridge`、`handleEvent`、`toggleMsgContext`、`refreshProjects` |
+| `cmd/happy/webui/assets/i18n.js` | 中/英双语词典与 DOM 国际化切换（与 TUI 共用 `~/.happy/lang` 持久化） | `window.I18N = { getLang, setLang, t, applyDOM }` |
+| `cmd/happy/webui/assets/md.js` | 离线 Markdown 渲染器 + 多语言代码与 Diff 语法高亮（先转义后拼 HTML，防 XSS） | `window.MD = { render, highlight, esc }` |
+
+---
+
+## 2. 架构与数据流
+
+```mermaid
+flowchart TB
+    CORE["internal/core (零改动)\nSession / History / Event"] --> SINK
+    LIVE["cmd/happy/live.go\nliveSession (~50 导出方法)"] --> WEB
+    SINK["webHost.eventSink\n11 种 core.Event → webEvent"] --> SSE["GET /api/events (SSE)\n断线重连 + 当轮 turnBuf 重放"]
+    WEB["cmd/happy/web.go\nwebHost (HTTP + perm.Approver)"] --> REST["REST JSON APIs\n/api/*"]
+    SSE --> BRIDGE["webui/assets/app.js\nbridge 宿主桥"]
+    REST --> BRIDGE
+    BRIDGE --> UI["webui/ (HTML/CSS/JS)\n暖白 / 曜石 / 星夜"]
+```
+
+> **三条独立渲染路径（改事件展示时须同步检查）**：
+> ① 单次任务 `cmd/happy/main.go:renderEvent`；
+> ② TUI REPL `internal/tui/repl.go:EventSink`；
+> ③ Web 宿主 `cmd/happy/web.go:webEventFromCore`（由 `TestWebEventFromCoreCoversAll11Kinds` 锁定覆盖全部 11 种 `core.EventKind`）。
+
+---
+
+## 3. HTTP API 与 SSE 契约
+
+所有 `/api/*` 均经 `guardHost`（仅放行 `127.0.0.1`/`localhost`/`::1`）与同源 `Origin` 检查（非 GET 请求），**免 token / 免登录直接访问**。标注 `idle` 的接口在 `running == true` 时返回 `409 Conflict`，防止与执行中的回合竞争。
+
+### 3.1 核心对话与事件流
+
+| 方法与路径 | 约束 | 请求体 / 参数 | 响应 / 作用 |
+|---|---|---|---|
+| `GET /` | 回环 Host | — | 直接返回 `webui/index.html`（无需授权参数） |
+| `GET /assets/*` | 回环 Host | — | 嵌入式静态文件（`style.css` / `app.js` / `md.js`） |
+| `GET /api/events` | `auth` | — | SSE 流：首帧 `hello{running, approvals}` → 重放本轮 `turnBuf` → 实时推送事件 + 20s 心跳 |
+| `GET /api/state` | `auth` | — | 返回 `webState`（工作区、分支、模型、模式、边界、思考深度、破甲、token、`tokPerSec`、统计等） |
+| `GET /api/history` | `auth` | — | 返回 `rounds: [{id, user, assistant, userInContext, assistantInContext}]` + 兼容 `lines` |
+| `POST /api/send` | `auth` | `{"text": "..."}` | 启动一轮 `liveSession.Run`（默认提问与回复均参与上下文） |
+| `POST /api/context` | `auth` + `idle` | `{"id":"r1","target":"user\|assistant\|both","inContext":false}` | 独立开关某条提问或回复的上下文参与状态，立即重建 `core.History` 并返回最新 `contextTokens` |
+| `POST /api/cancel` | `auth` | — | 调用 `live.CancelTurn()` 中止当前回合 |
+| `POST /api/approve` | `auth` | `{"id":"a1","choice":"yes\|no\|always\|stop"}` | 回复 `webHost.Approve` 阻塞中的权限确认请求 |
+
+### 3.2 设置与控制
+
+| 方法与路径 | 约束 | 请求体 | 对应 `liveSession` 能力 |
+|---|---|---|---|
+| `POST /api/mode` | `auth` + `idle` | `{"mode":"plan\|default\|yolo\|goal"}` | `SetMode`（同步 Gate/Guard 并重建会话） |
+| `POST /api/boundary` | `auth` + `idle` | `{"boundary":"workspace\|global"}` | `SetBoundary`（权限范围：当前目录 / 所有目录） |
+| `POST /api/think` | `auth` | `{"level":"off\|low\|medium\|high\|max"}` | `SetThinking`（下轮生效，持久化） |
+| `POST /api/lang` | `auth` | `{"lang":"zh\|en"}` | `SetLang`（与 TUI 共用 `~/.happy/lang` 持久化，实时切换中/英文） |
+| `POST /api/pojia` | `auth` + `idle` | `{"on":true\|false}` | `SetPojia` |
+| `GET /api/providers` | `auth` | — | `ProviderList`（含 `keyEnv`/`hasKey` 及本地缓存 `models`/`modelsCached`，**严格脱敏，绝不下发 `APIKey`**） |
+| `POST /api/provider` | `auth` + `idle` | `{"name":"..."}` | `SwitchModel` |
+| `POST /api/providers/add` | `auth` + `idle` | `{"name","baseURL","model","apiKey?","keyEnv?","contextSize?","models?"}` | `AddProvider`（写入 `~/.happy/config.toml` 与 `~/.happy/models-cache.json`） |
+| `POST /api/providers/update` | `auth` + `idle` | `{"name","baseURL?","model?","apiKey?","keyEnv?","contextSize?","models?"}` | `UpdateProvider`（非空字段生效，同步更新模型缓存） |
+| `POST /api/providers/delete` | `auth` + `idle` | `{"name":"..."}` | `RemoveProvider`（拒绝删除当前活跃供应商，清理对应模型缓存） |
+| `POST /api/providers/disable` | `auth` + `idle` | `{"name":"...","disabled":true\|false}` | `SetProviderDisabled` |
+| `POST /api/providers/default` | `auth` + `idle` | `{"name":"..."}` | `SetDefaultProvider` |
+| `POST /api/providers/models` | `auth` | `{"baseURL","apiKey?","keyEnv?"}` | `FetchModels`（设置表单内探测可用模型列表并落盘缓存） |
+| `GET /api/models` | `auth` | `?provider=<name>&refresh=0\|1` | 默认只读 `~/.happy/models-cache.json`（零网络延迟）；传 `refresh=1` 才向网关刷新并更新缓存 |
+| `POST /api/model` | `auth` + `idle` | `{"provider?":"...","model":"..."}` | `SwitchModel`（若跨供应商）+ `SetModel`（支持在模型弹窗内点供应商预览缓存、点模型一步切换） |
+
+### 3.3 项目树、会话与工具
+
+| 方法与路径 | 约束 | 请求体 | 作用 |
+|---|---|---|---|
+| `GET /api/projects` | `auth` | — | 扫描 `~/.happy/projects` + 当前工作区，返回项目树与会话列表（过滤历史遗留的 0 轮无标题空会话；新对话均在首轮实际交流时由 `liveSession.ensureWriter` 懒落盘） |
+| `POST /api/project/new` | `auth` + `idle` | `{"workspace":"..."}` | 在指定项目下新建对话（跨项目走 `SwitchWorkspace`，同项目走 `NewSession`） |
+| `POST /api/session/switch` | `auth` + `idle` | `{"workspace":"...","id":"..."}` | 跨项目/同项目切换并恢复指定对话（`live.SwitchSession`，追加打开原 JSONL） |
+| `GET /api/sessions` | `auth` | — | 当前工作区会话列表 |
+| `POST /api/new` / `/api/resume` | `auth` + `idle` | `{}` / `{"id":"..."}` | 新建 / 恢复当前工作区会话 |
+| `POST /api/sessions/delete` | `auth` + `idle` | `{"workspace":"...","id":"..."}` | 删除指定项目下的非当前会话 |
+| `GET /api/workspaces` / `POST /api/workspace` | `auth` (+ `idle`) | `{"path":"..."}` | 列举子目录与最近项目 / 打开新项目目录 |
+| `GET /api/changes` / `POST /api/undo` | `auth` (+ `idle`) | `{"n":1}` | 查看快照栈 / 回滚最近 N 轮改动 |
+| `POST /api/compact` | `auth` + `idle` | `{}` | 先按已勾选轮次同步历史，再执行上下文压缩 |
+| `GET /api/mcp` / `POST /api/mcp` | `auth` (+ `idle`) | `{"server":"...","enabled":true}` | 查询 / 运行时启停 MCP server |
+| `POST /api/upload` | `auth` + `idle` | `multipart/form-data` (`files`) | 落临时目录 → `live.UploadAttachments` → 暂存进 `pendingAttachMsgs` |
+| `GET /api/export` | `auth` | — | `tui.RenderExportMarkdown` 下载当前会话 `.md` |
+
+### 3.4 SSE 事件类型清单
+
+| `type` | 来源 | 关键字段 | 说明 |
+|---|---|---|---|
+| `hello` | `handleEvents` | `running`, `approvals` | 连接建立首帧 |
+| `state` | `pushState` | `webState` 全字段 | 状态变更广播 |
+| `busy` | `startTurn` | `running` | 回合启停 |
+| `user` | `startTurn` | `text`, `roundId`, `userInContext` | 用户提问回显 |
+| `turn_started` | `EvTurnStarted` | `turn` | 步次开始 |
+| `text_delta` | `EvTextDelta` | `turn`, `delta` | 流式增量（`turnBuf` 自动合并相邻增量） |
+| `text_done` | `EvTextDone` | `turn`, `text` | 段落定稿 |
+| `tool_start` | `EvToolStart` | `turn`, `id`, `name`, `args` | 工具卡片创建并计时 |
+| `tool_end` | `EvToolEnd` | `turn`, `id`, `summary`, `isError`, `exitCode`, `content` | `content` 经 `clipWebContent` UTF-8 安全截断至 64 KiB |
+| `usage` | `EvUsage` | `in`, `out`, `cacheHit`, `tokPerSec` | 单步用量与吞吐 |
+| `turn_finished` | `EvTurnFinished` | `reason`, `turns`, `in`, `out` | `core` 主循环结束 |
+| `done` | `startTurn` 收尾 | `roundId`, `assistantInContext`, `turns`, `in`, `out`, `ms`, `tokPerSec`, `bashChanges`, `reasonText` | 完整回合结束 |
+| `pojia` | `EvPojiaInjected` | `turn` | **只报事件，绝不向前端传破甲注入文本** |
+| `compacted` | `EvCompacted` | `summary` | 压缩通知 |
+| `goal` | `EvGoalProgress` | `turn`, `text` | goal 进度 |
+| `error` | `EvError` | `message` | 错误提示 |
+| `approval` / `approval_done` | `Approve` | `id`, `tool`, `target`, `reason`, `preview`, `risk` | 异步权限审批弹窗（支持 `Y/A/N/S` 快捷键） |
+| `reset` / `toast` | 会话切换 / 提示 | — / `level`, `text` | 重新加载历史与项目树 / 轻提示 |
+
+---
+
+## 4. 关键机制说明（供后续改动对照）
+
+1. **提问与回复独立「参与上下文」（仅 Web，TUI 保持默认全参与）**：
+   - `webHost.rounds` 按轮保存 `UserMsgs`（含随本轮上传的附件）与 `AssistantMsgs`（含完整 `tool_call`/`tool_result` 链与回复正文），各自带 `UserInContext`、`AssistantInContext`（默认均 `true`）。
+   - 切换任意一条提问或回复的勾选时，`applyRoundsToSession()` 按顺序重组并经 `core.Sanitize` 校验合法性（不会破坏 `tool_call`/`tool_result` 配对）；若首条有效消息变为 `RoleAssistant`，自动前置一条合成 `RoleUser`（`（前文背景）`）防止严格网关报 400。
+   - `/upload` 的附件先记入 `pendingAttachMsgs`，随下一轮提问归入该轮 `UserMsgs`；`/undo` 追加的合成回滚说明挂到最近一条参与上下文的轮次上。
+2. **生成速度计量（`tok/s`）**：
+   - 后端在 `eventSink` 中累加工具执行区间 `turnToolDur`，计算 `genDur = wall - turnToolDur`，输出 `OutputTokens / genDur.Seconds()`；前端流式阶段按 `estimateTokens` 显示实时 `~tok/s`，回合结束锁定精确值。
+3. **内存与稳定性约束（已落地部分）**：
+   - 前端流式 Markdown 渲染经 `requestAnimationFrame`（~16ms）合批；
+   - 工具卡片默认折叠、大输出仅展开时挂载 DOM，后端强制截断至 `64 KiB`（UTF-8 字符边界安全）；
+   - 消息流 DOM 上限 `MAX_DOM_MSGS = 120`，超出自动收起早期节点为可点击展开的提示条；
+   - `turnBuf` 上限 `4000` 条且相邻 `text_delta` 合并；慢 SSE 客户端缓冲满自动断开重连。
+4. **中文输入法兼容与 Web 斜杠命令边界**：
+   - 输入框走浏览器原生 `<textarea>`，`keydown` 首行判断 `e.isComposing || e.keyCode === 229`，彻底规避 conhost IMM 不可用问题。
+   - Web 斜杠命令仅保留 3 个高频对话动作（`/compact`、`/undo`、`/export`）；供应商增删改、MCP 管理与界面外观收口到「设置」弹窗（`Ctrl+,`），文件权限、思考深度、破甲护栏、模式、新建对话与项目切换均在对话界面直接操作。
+
+---
+
+## 5. Web UI 开发规范、产品约定与防踩坑清单（后续 AI 优化必读）
+
+> 下面这些都是用户已拍板的产品约定和实测踩过的坑，**后续 AI 改动 Web UI 时禁止违背或回退**。
+
+### 5.1 已拍板的交互与信息架构约定
+1. **视觉与主题**：
+   - 保持中性克制的工作台风格（默认 `light` 暖白，另配 `dark` 曜石、`slate` 星夜），右侧主画布采用内嵌圆角卡片（`#stage`）。**不要**改成高饱和/荧光/深绿等花哨主题。
+   - 所有颜色必须走 `[data-theme="light|dark|slate"]` 的 CSS 变量，禁止在组件里写死浅/暗单色值。
+2. **斜杠命令边界**：
+   - Web 端 `/` 仅保留 **3 个**对话内动作：`/compact`、`/undo`、`/export`。
+   - **不要**把 CLI 命令（`/provider`、`/cd`、`/workspace`、`/model`、`/mode`、`/new`、`/help`、`/perm`、`/think`、`/pojia`、`/mcp`、`/theme`）重新塞回 Web `/` 列表。
+3. **「设置」与「对话工具栏」分工**：
+   - 「设置」弹窗（左下角 `设置` / `Ctrl+,`）只放 **3 个标签页**：`供应商与模型`、`MCP 服务`、`界面外观（主题 + 语言）`。
+   - **文件权限范围、推理思考深度、破甲护栏**只在对话界面操作，**不要**再放进设置弹窗。
+4. **运行模式按钮（Mode）**：
+   - 底部 4 个模式按钮文案**固定使用英文**：`Plan` / `Default` / `YOLO` / `Goal`，鼠标悬浮提示（`title`）随当前语言切换（`data-i18n-title="mode.*.tip"`）。
+5. **模型选择弹窗（`openModelModal`）**：
+   - 点击供应商只切换下方展示的**缓存模型列表**，**不关闭弹窗、不发实时网络请求**；点击模型后经 `POST /api/model`（带 `{provider, model}`）一步切换并关闭弹窗。
+   - 底部保持干净，**不要**加"去设置管理供应商"之类的大按钮。
+   - 模型列表缓存存于 `~/.happy/models-cache.json`（Web 与 TUI 共用）；仅在设置探测、点「同步模型」/「刷新缓存」、或启动/切模型上下文探针时更新。
+6. **上下文参与勾选**：
+   - 勾选控件挂在**对话流中的每条提问与每条回复**上，默认勾选；**不要**放回输入框工具栏。
+7. **会话懒落盘**：
+   - 启动、点「新对话」、切项目时 `liveSession.writer` 置 `nil` 不写盘，直到发生首轮真实交流（`Run`）才由 `ensureWriter()` 创建会话文件，避免产生大量 0 轮空会话。
+
+### 5.2 国际化（i18n）开发规范
+- 所有新增静态文案在 `index.html` 上使用 `data-i18n`（正文）、`data-i18n-title`（悬浮提示）、`data-i18n-ph`（placeholder）、`data-i18n-aria`（aria-label）；JS 动态生成的文案一律走 `t('key', vars)`。
+- 每次新增文案必须同时在 `cmd/happy/webui/assets/i18n.js` 补齐 `zh` 与 `en` 两条，禁止只写硬编码中文。
+- 切换语言调用 `POST /api/lang`（后端写入 `~/.happy/lang`，与 TUI 共用）并走 `applyLangUI()` 无刷新更新，不 reload 页面。
+
+### 5.3 安全、布局与 Windows 构建踩坑清单
+1. **安全红线**：
+   - `GET /api/providers` 严禁返回明文 `APIKey`（仅返回 `hasKey` 与 `keyEnv`）。
+   - `EvPojiaInjected` 严禁把破甲文本发往前端。
+   - 保持本地免授权直连（不加登录/token），但必须保留 `127.0.0.1` 绑定、`guardHost` 与非 GET `Origin` 校验。
+   - Windows 打开浏览器用 `openbrowser_windows.go`（脱离进程组 `explorer.exe`），绝不影响用户已打开的浏览器窗口。
+2. **已知 CSS/DOM 坑**：
+   - `.composer-bar .cb-left` 在**中/英文双语**下都必须保持**单行不折行**（`#composer-wrap` 宽 `860px`，`.model-pill` 限制 `max-width` + `flex-shrink: 1`），改工具栏按钮宽度后务必中英文双测。
+   - `#cmd-pop` 使用 `bottom: calc(100% + 8px)`，避免遮挡输入框上边框。
+   - `autoGrowInput()` 在输入框为空时必须直接重置 `height = ''`，避免宽度未就绪时被锁成超高多行。
+3. **构建与门禁坑（Windows）**：
+   - 前端静态资源通过 `go:embed` 打进二进制，**改完 `cmd/happy/webui/` 必须重新 `go build -o build/happy.exe ./cmd/happy`** 才会生效。
+   - Windows 下若旧的 `build/happy.exe` 正在运行，会锁定可执行文件导致 `go build` 失败；重编前先停掉旧进程。
+   - 修改 Go 代码后须跑完：`go vet`、`go test ./internal/config ./internal/tui ./cmd/happy` 与 `pwsh -File tools/check-discarded.ps1`（注意丢弃返回值检查，显式 `_ =`）。
+
+---
+
+## 6. 阶段 3 · Wails 桌面宿主（待定路线）
+
+仅在 Web 版充分验证后按需推进，架构约束不变：
+- **依赖边界**：仅 UI 层引入 `wailsapp/wails/v2`，`internal/core` 永不 import UI/第三方包。
+- **前端零重写**：替换 `app.js` 顶部的 `bridge` 对象（`runtime.EventsOn` + Wails `Bind` 方法）即可跑进 WebView2 独立窗口。
+- **桌面壳内存硬约束（防长会话拖垮系统）**：
+  1. 消息流 DOM 封顶 / 虚拟滚动；
+  2. WebView2 JS 堆硬上限（`--max-old-space-size=512`）；
+  3. 单窗口单实例 + 关闭即退；
+  4. 大输出截断 + 折叠 + 分页加载；
+  5. 后端定时内存看门狗（超阈值软回收 / Reload 渲染进程）；
+  6. 进程隔离（界面崩溃自动重建，Go 内核与磁盘会话不受影响）。

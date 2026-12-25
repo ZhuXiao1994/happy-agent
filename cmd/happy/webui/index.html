@@ -1,0 +1,267 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>happy</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%2318181b'/%3E%3Cpath d='M9 9v14M9 16c0-2.5 2-4 4.5-4S18 13.5 18 16v7' fill='none' stroke='%23fafafa' stroke-width='2.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3Ccircle cx='23.5' cy='21.5' r='2' fill='%23d97757'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="/assets/style.css">
+</head>
+<body>
+<div id="app">
+  <!-- 左侧边栏：项目树 → 项目下挂载对话 -->
+  <aside id="sidebar">
+    <div class="sb-top">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24"><path d="M7 6v12M7 12.5c0-2.2 1.7-3.5 3.8-3.5s3.7 1.3 3.7 3.5V18"/><circle cx="18.5" cy="17" r="1.6" fill="currentColor" stroke="none"/></svg>
+        </div>
+        <span class="brand-name">happy</span>
+        <span class="brand-ver" id="ver"></span>
+      </div>
+      <button class="icon-btn" id="btn-collapse" data-i18n-title="sb.collapseTip" title="收起侧栏 (Ctrl+B)">
+        <svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2.5"/><path d="M9 4v16"/></svg>
+      </button>
+    </div>
+
+    <div class="sb-bar">
+      <button class="open-proj-btn" id="btn-open-proj" data-i18n-title="sb.openProjTip" title="打开或切换本地项目目录">
+        <svg viewBox="0 0 24 24"><path d="M3 7.5A2.5 2.5 0 0 1 5.5 5H9l2 2.2h7.5A2.5 2.5 0 0 1 21 9.7v7.8a2.5 2.5 0 0 1-2.5 2.5h-13A2.5 2.5 0 0 1 3 17.5z"/><path d="M12 11v5M9.5 13.5h5"/></svg>
+        <span data-i18n="sb.openProj">打开项目</span>
+      </button>
+      <button class="new-quick-btn" id="btn-new" data-i18n-title="sb.newChatTip" title="在当前项目新建对话 (Ctrl+Shift+O)">
+        <svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>
+        <span data-i18n="sb.newChat">新对话</span>
+      </button>
+    </div>
+
+    <div class="sb-section">
+      <div class="sb-heading">
+        <span data-i18n="sb.projects">项目与对话</span>
+        <button class="icon-btn xs" id="btn-refresh-projects" data-i18n-title="sb.refreshTip" title="刷新项目与会话树">
+          <svg viewBox="0 0 24 24"><path d="M20 11a8 8 0 1 0-2.3 5.7M20 5v6h-6"/></svg>
+        </button>
+      </div>
+      <div class="project-tree" id="project-tree"></div>
+    </div>
+
+    <div class="sb-foot">
+      <button class="sb-foot-btn" id="btn-settings" data-i18n-title="sb.settingsTip" title="设置：供应商、MCP 与语言外观 (Ctrl+,)">
+        <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.6 1.6 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.6 1.6 0 0 0-1.8-.3 1.6 1.6 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.6 1.6 0 0 0-1-1.5 1.6 1.6 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.6 1.6 0 0 0 .3-1.8 1.6 1.6 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.6 1.6 0 0 0 1.5-1 1.6 1.6 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.6 1.6 0 0 0 1.8.3h.1a1.6 1.6 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.6 1.6 0 0 0 1 1.5 1.6 1.6 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.6 1.6 0 0 0-.3 1.8v.1a1.6 1.6 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.6 1.6 0 0 0-1.5 1z"/></svg>
+        <span data-i18n="sb.settings">设置</span>
+      </button>
+      <button class="sb-foot-btn" id="btn-mcp" data-i18n-title="sb.mcpTip" title="MCP 外部工具服务">
+        <span class="status-dot" id="mcp-dot"></span>
+        <span data-i18n="sb.mcp">MCP</span>
+      </button>
+      <button class="sb-foot-btn" id="btn-changes" data-i18n-title="sb.undoTip" title="查看快照与回滚 (/undo)">
+        <svg viewBox="0 0 24 24"><path d="M9 14 4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11"/></svg>
+        <span data-i18n="sb.undo">回滚</span>
+      </button>
+      <div class="spacer"></div>
+      <button class="icon-btn" id="btn-help" data-i18n-title="sb.helpTip" title="命令与快捷键 (?)">
+        <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M9.6 9.4a2.4 2.4 0 1 1 3.4 2.2c-.7.3-1 .8-1 1.6v.5M12 16.8h.01"/></svg>
+      </button>
+    </div>
+  </aside>
+
+  <!-- 右侧主画布：内嵌圆角工作台 -->
+  <main id="stage">
+    <header id="topbar">
+      <div class="tb-left">
+        <button class="icon-btn" id="btn-sidebar" data-i18n-title="sb.expandTip" title="展开侧栏 (Ctrl+B)">
+          <svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2.5"/><path d="M9 4v16"/></svg>
+        </button>
+        <div class="crumb">
+          <span class="live-dot" id="live-dot"></span>
+          <button class="crumb-ws" id="crumb-ws" data-i18n-title="tb.wsTip" title="点击打开项目目录切换器">happy</button>
+          <span class="crumb-branch" id="crumb-branch"></span>
+          <span class="crumb-sep">·</span>
+          <button class="boundary-pill" id="boundary-btn" data-i18n-title="tb.permTip" title="点击切换文件权限边界">
+            <svg viewBox="0 0 24 24"><rect x="4" y="11" width="16" height="9" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>
+            <span id="boundary-label">权限：当前目录</span>
+          </button>
+        </div>
+      </div>
+
+      <div class="tb-right">
+        <div class="speed-pill" id="speed-pill" data-i18n-title="tb.speedTip" title="模型生成速度 (tokens/秒)">
+          <svg viewBox="0 0 24 24"><path d="M13 2 4 14h7l-1 8 9-12h-7z"/></svg>
+          <span id="speed-text">— tok/s</span>
+        </div>
+
+        <button class="ctx-pill" id="ctx-ring" data-i18n-title="tb.ctxTip" title="当前参与上下文的 Token 用量 · 点击立即压缩 (/compact)">
+          <span class="ctx-bar"><i id="ctx-fill"></i></span>
+          <span id="ctx-text">0 tok</span>
+        </button>
+
+        <button class="ghost-btn" id="btn-export" data-i18n-title="tb.exportTip" title="导出当前会话为 Markdown (/export)">
+          <svg viewBox="0 0 24 24"><path d="M12 3v12M8 11l4 4 4-4M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></svg>
+          <span data-i18n="tb.export">导出</span>
+        </button>
+
+        <div class="theme-switch" id="theme-switch" role="group" data-i18n-aria="tb.themeAria" aria-label="界面主题">
+          <button data-theme-opt="light" data-i18n="tb.theme.light" data-i18n-title="tb.theme.lightTip" title="暖白 · 纸感浅色">暖白</button>
+          <button data-theme-opt="dark" data-i18n="tb.theme.dark" data-i18n-title="tb.theme.darkTip" title="曜石 · 纯净暗色">曜石</button>
+          <button data-theme-opt="slate" data-i18n="tb.theme.slate" data-i18n-title="tb.theme.slateTip" title="星夜 · 柔和深灰蓝">星夜</button>
+        </div>
+      </div>
+    </header>
+
+    <div id="conn-banner" class="conn-banner hidden" data-i18n="tb.disconnected">与本地服务的连接已断开，正在重连…</div>
+
+    <section id="scroller">
+      <div id="stream"></div>
+
+      <div id="welcome" class="welcome">
+        <div class="welcome-inner">
+          <div class="welcome-eyebrow">
+            <span class="eyebrow-tag">LOCAL AGENT</span>
+            <span class="eyebrow-sep">·</span>
+            <span class="eyebrow-ws" id="welcome-ws" data-i18n="welcome.ws">当前工作区</span>
+          </div>
+          <h1 class="welcome-title" data-i18n="welcome.title">需要处理什么任务？</h1>
+          <p class="welcome-sub" data-i18n="welcome.sub">直接描述需求、排查问题，或将代码文件与截图拖入下方工作台。</p>
+
+          <div class="suggests" id="suggests">
+            <button class="sug-card" data-i18n-prompt="welcome.sug1.p" data-s="梳理一下这个仓库的整体架构、目录职责和核心数据流">
+              <span class="sug-ico"><svg viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/><path d="M6.5 10v5.5a2 2 0 0 0 2 2H14"/></svg></span>
+              <span class="sug-text">
+                <strong data-i18n="welcome.sug1.t">梳理仓库架构</strong>
+                <small data-i18n="welcome.sug1.d">分析核心模块职责与启动链路</small>
+              </span>
+              <svg class="sug-arr" viewBox="0 0 24 24"><path d="M7 17 17 7M9 7h8v8"/></svg>
+            </button>
+
+            <button class="sug-card" data-i18n-prompt="welcome.sug2.p" data-s="运行项目的测试套件，定位所有失败用例并修复到全绿">
+              <span class="sug-ico"><svg viewBox="0 0 24 24"><path d="m9 12 2 2 4-4"/><circle cx="12" cy="12" r="9"/></svg></span>
+              <span class="sug-text">
+                <strong data-i18n="welcome.sug2.t">运行并修复测试</strong>
+                <small data-i18n="welcome.sug2.d">自动执行单测、定位根因并验证</small>
+              </span>
+              <svg class="sug-arr" viewBox="0 0 24 24"><path d="M7 17 17 7M9 7h8v8"/></svg>
+            </button>
+
+            <button class="sug-card" data-i18n-prompt="welcome.sug3.p" data-s="检查最近一次提交或当前未提交的改动，指出潜在 bug、并发隐患或边界遗漏">
+              <span class="sug-ico"><svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg></span>
+              <span class="sug-text">
+                <strong data-i18n="welcome.sug3.t">审查近期改动</strong>
+                <small data-i18n="welcome.sug3.d">排查边界条件、并发与安全风险</small>
+              </span>
+              <svg class="sug-arr" viewBox="0 0 24 24"><path d="M7 17 17 7M9 7h8v8"/></svg>
+            </button>
+
+            <button class="sug-card" data-i18n-prompt="welcome.sug4.p" data-s="找出当前代码库里复杂度最高、最值得重构的三处，并给出具体拆分方案">
+              <span class="sug-ico"><svg viewBox="0 0 24 24"><path d="m16 18 6-6-6-6M8 6l-6 6 6 6"/></svg></span>
+              <span class="sug-text">
+                <strong data-i18n="welcome.sug4.t">发现重构机会</strong>
+                <small data-i18n="welcome.sug4.d">识别高耦合文件并给出最小改动方案</small>
+              </span>
+              <svg class="sug-arr" viewBox="0 0 24 24"><path d="M7 17 17 7M9 7h8v8"/></svg>
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <button id="jump-bottom" class="jump-bottom hidden" data-i18n-title="stream.jumpBottomTip" title="滚回最新内容">
+        <svg viewBox="0 0 24 24"><path d="M12 5v14M6 13l6 6 6-6"/></svg>
+        <span data-i18n="stream.jumpBottom">回到底部</span>
+      </button>
+    </section>
+
+    <!-- 底部双层工作台输入框 -->
+    <footer id="composer-wrap">
+      <div id="cmd-pop" class="cmd-pop hidden" role="listbox"></div>
+
+      <div class="composer" id="composer">
+        <div id="attach-bar" class="attach-bar"></div>
+
+        <textarea id="input" rows="1" data-i18n-ph="input.placeholder" placeholder="描述任务、提问，或输入 / 查看命令…" spellcheck="false"></textarea>
+
+        <div class="composer-bar">
+          <div class="cb-left">
+            <button class="tool-pill icon-only" id="btn-attach" data-i18n-title="input.attachTip" title="上传文件或图片（支持拖拽与 Ctrl+V 粘贴）">
+              <svg viewBox="0 0 24 24"><path d="m21 11-8.6 8.6a5 5 0 0 1-7-7l8.5-8.6a3.3 3.3 0 0 1 4.7 4.7l-8.6 8.6a1.7 1.7 0 0 1-2.4-2.4l7.9-7.9"/></svg>
+            </button>
+
+            <button class="tool-pill model-pill" id="model-chip" data-i18n-title="input.modelTip" title="切换模型或供应商 (Ctrl+K)">
+              <svg viewBox="0 0 24 24"><path d="M12 3 4 7l8 4 8-4-8-4zM4 12l8 4 8-4M4 17l8 4 8-4"/></svg>
+              <span class="model-provider" id="model-provider"></span>
+              <span class="model-name" id="model-name">—</span>
+              <svg class="chev" viewBox="0 0 24 24"><path d="m8 10 4 4 4-4"/></svg>
+            </button>
+
+            <div class="mode-seg" id="mode-seg" role="tablist" data-i18n-aria="mode.aria" aria-label="运行模式">
+              <button data-mode="plan" data-i18n-title="mode.plan.tip" title="只读规划：只分析不改文件">Plan</button>
+              <button data-mode="default" data-i18n-title="mode.default.tip" title="默认模式：写入与高风险命令需确认">Default</button>
+              <button data-mode="yolo" data-i18n-title="mode.yolo.tip" title="自动执行：跳过常规确认（越界与危险命令仍拦截）">YOLO</button>
+              <button data-mode="goal" data-i18n-title="mode.goal.tip" title="目标模式：循环推进直到判据满足">Goal</button>
+            </div>
+
+            <!-- 权限范围选择器 -->
+            <div class="pop-anchor">
+              <button class="tool-pill" id="perm-btn" data-i18n-title="perm.tip" title="文件权限范围">
+                <svg viewBox="0 0 24 24"><path d="M12 3 4 7v5c0 5 3.5 8.5 8 9 4.5-.5 8-4 8-9V7z"/></svg>
+                <span id="perm-label">权限: 当前目录</span>
+              </button>
+              <div class="pop-menu wide hidden" id="perm-menu">
+                <button data-perm="workspace">
+                  <div class="pm-col"><span data-i18n="perm.wsOpt">当前目录 (workspace)</span><small data-i18n="perm.wsDesc">读写严格限制在当前项目内</small></div>
+                </button>
+                <button data-perm="global">
+                  <div class="pm-col"><span data-i18n="perm.glOpt">所有目录 (global)</span><small data-i18n="perm.glDesc">跨目录可读，越界写入需确认</small></div>
+                </button>
+              </div>
+            </div>
+
+            <!-- 思考深度选择器 -->
+            <div class="pop-anchor">
+              <button class="tool-pill" id="think-btn" data-i18n-title="think.tip" title="切换推理思考深度">
+                <svg viewBox="0 0 24 24"><path d="M9 18h6M10 21h4M12 3a6 6 0 0 0-4 10.5c.8.8 1 1.5 1 2.5h6c0-1 .2-1.7 1-2.5A6 6 0 0 0 12 3z"/></svg>
+                <span id="think-label">思考: 关</span>
+              </button>
+              <div class="pop-menu hidden" id="think-menu">
+                <button data-think="off"><span data-i18n="think.offOpt">关闭</span><small data-i18n="think.offDesc">最快响应</small></button>
+                <button data-think="low"><span data-i18n="think.lowOpt">低 · Low</span><small data-i18n="think.lowDesc">轻量推理</small></button>
+                <button data-think="medium"><span data-i18n="think.medOpt">中 · Medium</span><small data-i18n="think.medDesc">均衡深度</small></button>
+                <button data-think="high"><span data-i18n="think.highOpt">高 · High</span><small data-i18n="think.highDesc">复杂问题</small></button>
+                <button data-think="max"><span data-i18n="think.maxOpt">极高 · Max</span><small data-i18n="think.maxDesc">深度推演</small></button>
+              </div>
+            </div>
+
+            <button class="tool-pill pojia-pill" id="pojia-btn" data-i18n-title="pojia.tip" title="切换破甲模式">
+              <span class="pojia-dot"></span>
+              <span data-i18n="pojia.label">破甲</span>
+            </button>
+          </div>
+
+          <div class="cb-right">
+            <button class="send-btn" id="btn-send" data-i18n-title="input.sendTip" title="发送 (Enter)" disabled>
+              <svg class="i-send" viewBox="0 0 24 24"><path d="M12 19V5M6 11l6-6 6 6"/></svg>
+              <svg class="i-stop" viewBox="0 0 24 24"><rect x="7" y="7" width="10" height="10" rx="2"/></svg>
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <input type="file" id="file-input" multiple hidden>
+    </footer>
+  </main>
+</div>
+
+<div id="drop-overlay" class="drop-overlay hidden">
+  <div class="drop-box">
+    <svg viewBox="0 0 24 24"><path d="M12 16V4M7 9l5-5 5 5M4 16v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></svg>
+    <div data-i18n="drop.title">释放以添加至当前会话</div>
+    <small data-i18n="drop.sub">文本文件自动注入上下文 · 图片启用视觉多模态 · 单文件 ≤ 20 MiB</small>
+  </div>
+</div>
+<div id="modal-root"></div>
+<div id="toasts" class="toasts"></div>
+
+<script src="/assets/i18n.js"></script>
+<script src="/assets/md.js"></script>
+<script src="/assets/app.js"></script>
+</body>
+</html>

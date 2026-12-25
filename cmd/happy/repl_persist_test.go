@@ -25,6 +25,10 @@ func TestREPLPersists(t *testing.T) {
 	// mock provider：总是返回纯文本
 	var calls int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if isModelsProbe(r) {
+			http.NotFound(w, r)
+			return
+		}
 		atomic.AddInt32(&calls, 1)
 		w.Header().Set("Content-Type", "text/event-stream")
 		fl, _ := w.(http.Flusher)

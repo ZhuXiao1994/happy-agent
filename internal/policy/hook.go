@@ -47,9 +47,16 @@ func NewHook(gate *perm.Gate, snap *session.Snapshot, root string) *Hook {
 func (h *Hook) Before(ctx context.Context, name string, args json.RawMessage) error {
 	// Bash 没有 path 参数，必须先单独处理，否则会被下面的 extractPath 短路
 	if name == "Bash" {
+		h.bashBefore = nil // 每次调用先清掉上一次的指纹
 		cmd, _ := extractCommand(args)
 		if err := h.Gate.CheckCommand(ctx, cmd); err != nil {
 			return err
+		}
+		// 只读命令不可能改文件，不必为它扫描工作区。
+		// 在用户主目录启动时，这次扫描会遍历整个 home 并持续数分钟，
+		// 还会把后台缓存写入误报成"Bash 改的"。
+		if perm.IsReadOnlyCommand(cmd) {
+			return nil
 		}
 		// 记录执行前的工作区指纹（里程碑 165），供 After 比对。
 		//

@@ -11,6 +11,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"time"
 )
 
 // Symbol 是一个代码符号。
@@ -31,6 +32,9 @@ type FileSyms struct {
 // Map 是项目符号地图。
 type Map struct {
 	Files []FileSyms
+	// Truncated 表示扫描因超过上限而提前停止，地图只覆盖了一部分文件。
+	// 调用方必须能区分"仓库就这些符号"和"没扫完"——否则会把截断地图当成完整地图用。
+	Truncated bool
 }
 
 // 语言规则
@@ -72,7 +76,27 @@ var skipDirs = map[string]bool{
 	".git": true, "node_modules": true, "vendor": true, "dist": true, "build": true,
 	".gocache": true, ".gotmp": true, "target": true, "__pycache__": true, ".venv": true,
 	".idea": true, ".vscode": true, "bin": true, "obj": true,
+	// 用户主目录里的缓存/依赖树（里程碑 215）：
+	// 在 ~ 下启动时这些目录会把"仓库扫描"变成"扫全盘"，实测 169,788 文件 / 3.4M 符号。
+	"AppData": true, "Application Data": true, "site-packages": true,
+	".cargo": true, ".rustup": true, ".nuget": true, ".dotnet": true, ".gradle": true,
+	".m2": true, ".cache": true, ".npm": true, ".pnpm-store": true, ".yarn": true,
+	".conda": true, ".next": true, ".nuxt": true, ".terraform": true,
 }
+
+// 扫描上限。超限即停并置 Map.Truncated。
+//
+// 缺陷来源（里程碑 215）：Build 原来没有任何上限，只有一份固定 skipDirs。
+// 用户在 C:\Users\94438（主目录）敲 happy，程序把整个用户目录当仓库扫，
+// 实测 3 分 49 秒、169,788 文件、3,411,009 符号，且**全程零输出**——
+// 表现为"输入 happy 直接卡住，没有下文"。
+//
+// 两类上限都要有：文件数防内存爆炸（3.4M 符号是 GB 级），
+// 时间防"全是小文件但没有符号"的目录（那种连文件数上限都触不到）。
+var (
+	maxFiles     = 20000
+	maxBuildTime = 4 * time.Second
+)
 
 // Build 扫描 root 构建符号地图。
 //
@@ -88,6 +112,7 @@ var skipDirs = map[string]bool{
 // 但根目录本身不可用必须上报。
 func Build(root string) (*Map, error) {
 	m := &Map{}
+	start := time.Now()
 	absRoot, err := filepath.Abs(root)
 	if err != nil {
 		return nil, err
@@ -106,6 +131,11 @@ func Build(root string) (*Map, error) {
 				return filepath.SkipDir
 			}
 			return nil
+		}
+		// 上限检查放在每一条目最前：宁可地图不全，也不能让启动看起来卡死。
+		if len(m.Files) >= maxFiles || time.Since(start) > maxBuildTime {
+			m.Truncated = true
+			return filepath.SkipAll
 		}
 		rule, ok := ruleFor(path)
 		if !ok {
@@ -217,6 +247,10 @@ func (m *Map) Render(budgetTokens int) string {
 			}
 			b.WriteString(line)
 		}
+	}
+	if m.Truncated {
+		// 有截断必须让模型知道：否则它会把"没有这个符号"当成"这个符号不存在"。
+		b.WriteString("\n... (repo map 已截断：目录过大，只索引了一部分，其余用 Grep/Glob 定位)\n")
 	}
 	return b.String()
 }

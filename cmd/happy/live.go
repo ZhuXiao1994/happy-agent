@@ -33,6 +33,21 @@ type liveSession struct {
 	// rebuild 在配置变化时重建底层会话配置。
 	rebuild func(mode string) *core.Session
 
+	// permMode 把新的运行模式同步给权限判定器/守卫（里程碑 206）。
+	//
+	// 为什么必须在 SetMode 里同步：core.Session 的 PlanMode 只决定模型**看得见**
+	// 哪些工具，真正拦截写操作的是 perm.Gate / perm.Guard。两者不同步时，
+	// plan 模式下写命令会走 default 的询问路径（用户实测弹权限框），
+	// 反向切换则会一直按 plan 拒绝写。
+	permMode func(mode string)
+
+	// permBoundary 把新的边界档位同步给权限守卫（里程碑 220）。
+	//
+	// 与 permMode 同理：/perm global 原来只改了 liveSession.boundary
+	// （底栏显示"所有目录"），perm.Guard 仍拿着启动时的 workspace，
+	// 于是 Read / Bash 继续按 workspace 拒绝。这里必须立刻改判定侧。
+	permBoundary func(boundary string)
+
 	// rebuildSystem 在破甲开关变化时重建会话（用重新拼好的含/不含破甲 persona 的
 	// system prompt）。里程碑 204：原来 /pojia on 只装 guard（事后补救），从不把
 	// 破甲 persona/anchor 注入 System——模型压根不知道要破甲，一上来就正常拒答。
@@ -40,13 +55,26 @@ type liveSession struct {
 	rebuildSystem func(pojiaOn bool) *core.Session
 
 	// undo / store / loader 支撑 /undo 与 /sessions
-	undo        *undoStack
-	store       *session.Store
-	wsRoot      string // 工作区路径（/new 开新会话记录用）
-	loader      func(recs []session.Record) *core.Session
-	writer      *session.Writer         // 会话记录（REPL 路径必须落盘）
-	cancelTurn  context.CancelCauseFunc // 当前 turn 的取消函数（Ctrl+C）
-	onTurnReady func()                  // 测试钩子：turn 可取消时回调
+	undo       *undoStack
+	store      *session.Store
+	wsRoot     string // 工作区路径（/new 开新会话记录用）
+	loader     func(recs []session.Record) *core.Session
+	writer     *session.Writer         // 会话记录（REPL 路径必须落盘）
+	cancelTurn context.CancelCauseFunc // 当前 turn 的取消函数（Ctrl+C）
+	// cancelRequested 记录本轮是否已经按过一次 Ctrl+C。
+	//
+	// 真实缺陷（用户实测）：第一次 Ctrl+C 取消后，如果 turn 还卡在权限确认
+	// 或工具收尾里没有返回，cancelTurn 仍非 nil；第二次 Ctrl+C 又走
+	// "取消成功"分支，永远到不了强制退出。结果屏幕上不断打印
+	// "再按一次 Ctrl+C 退出"，但怎么按都退不出去。
+	cancelRequested bool
+	onTurnReady     func() // 测试钩子：turn 可取消时回调
+
+	// restoredHistory 表示当前内存历史来自"文件恢复"（`--last` 或 `/resume`）。
+	// 此时 writer 指向的是**另一个**会话文件（或本次启动新建的空文件），
+	// 它的 JSONL 不包含这段历史。/export 必须改从内存历史导出，否则会导出一份
+	// 空的或残缺的稿子（里程碑 208）。
+	restoredHistory bool
 
 	// bashChanges 是 Bash 改动的文件（里程碑 165）。
 	// Bash 没有快照能力，这些改动 /undo 救不回来——
@@ -81,6 +109,12 @@ type liveSession struct {
 	switchWorkspace   func(path string) error
 	workspaceChildren func() ([]tui.WorkspaceEntry, error)
 
+	// 跨工作区会话切换（/last，里程碑 215）。由 main 注入：
+	//   recentSessions 扫描全部项目的最近会话；
+	//   switchSession  切到指定工作区的指定会话（按需重建工作区，接着写同一个会话文件）。
+	recentSessions func(limit int) ([]tui.RecentSessionInfo, error)
+	switchSession  func(workspace, id string) error
+
 	// MCP 运行时管理（T4）：/mcp 命令用。
 	// 由 main 注入，内部委托 mcpManager：
 	//   mcpStatuses  列全部 server 状态；
@@ -100,6 +134,8 @@ type liveSession struct {
 	providerDefault func(name string) error
 	fetchModels     func(baseURL, apiKey string) ([]string, error)
 	fetchModelCaps  func(baseURL, apiKey string) ([]tui.ModelCaps, error)
+	cachedModels    func(providerName string) ([]string, bool)
+	refreshModels   func(providerName string) ([]string, error)
 
 	// 会话统计（底栏展示）：累计轮次/步数/模型用时/工具用时/TTFT。
 	// 由 Run 与 RecordToolEvent 在事件流里增量累计。
@@ -117,18 +153,59 @@ type liveSession struct {
 	pendingSteps  int // 本轮 TurnsRun，finishTurnStats 时累加进 statSteps
 }
 
+// ensureWriter 懒创建当前会话的持久化写入器：
+// 启动、/new、切工作区时只把 writer 置 nil（不落盘空会话），
+// 直到真正发生第一轮交流（Run）时才创建 JSONL 文件并落盘。
+func (l *liveSession) ensureWriter() *session.Writer {
+	l.mu.Lock()
+	if l.writer != nil {
+		w := l.writer
+		l.mu.Unlock()
+		return w
+	}
+	st := l.store
+	root := l.wsRoot
+	var model string
+	if fn := l.modelStatus; fn != nil {
+		model = fn().Model
+	}
+	l.mu.Unlock()
+	if st == nil || root == "" {
+		return nil
+	}
+	nw, err := st.NewSession(root, model)
+	if err != nil {
+		l.mu.Lock()
+		l.recErr = fmt.Errorf("无法创建会话记录: %w", err)
+		l.mu.Unlock()
+		return nil
+	}
+	l.mu.Lock()
+	if l.writer == nil {
+		l.writer = nw
+		l.mu.Unlock()
+		return nw
+	}
+	existing := l.writer
+	l.mu.Unlock()
+	_ = nw.Close()
+	return existing
+}
+
 // Run 执行一轮。goal 模式走判据循环（docs/14 §4.2）。
 func (l *liveSession) Run(ctx context.Context, text string) core.TurnResult {
+	// 有实际交流时才创建持久化会话文件，避免启动/点新对话/切目录产生大量 0 轮空会话。
+	w := l.ensureWriter()
 	l.mu.Lock()
 	s := l.sess
 	mode := l.mode
 	goalObj := l.goalObjective
-	w := l.writer
 	// 会话统计：本轮开始计时、重置单轮内状态。
 	l.turnWallStart = time.Now()
 	l.turnToolStart = time.Time{}
 	l.firstDelta = time.Time{}
 	l.sawFirstDelta = false
+	l.cancelRequested = false
 	l.mu.Unlock()
 	defer l.finishTurnStats()
 
@@ -154,6 +231,7 @@ func (l *liveSession) Run(ctx context.Context, text string) core.TurnResult {
 	defer func() {
 		l.mu.Lock()
 		l.cancelTurn = nil
+		l.cancelRequested = false
 		l.mu.Unlock()
 		cancel(nil)
 	}()
@@ -281,6 +359,15 @@ func (l *liveSession) SessionStats() tui.SessionStatsInfo {
 func (l *liveSession) CancelTurn() bool {
 	l.mu.Lock()
 	c := l.cancelTurn
+	// 本轮已经请求过取消：返回 false，让调用方走"第二次 Ctrl+C = 强制退出"。
+	// 不能只看 c != nil——那正是卡死时反复打印提示的原因。
+	if c != nil && l.cancelRequested {
+		l.mu.Unlock()
+		return false
+	}
+	if c != nil {
+		l.cancelRequested = true
+	}
 	l.mu.Unlock()
 	if c == nil {
 		return false
@@ -348,6 +435,98 @@ func (l *liveSession) SwitchWorkspace(path string) error {
 	return nil
 }
 
+// RecentWorkspaces 返回"最近用过的项目"（里程碑 216，tui.Session 接口）。
+//
+// 只读 HAPPY_HOME/projects 下的项目记录，不依赖当前工作区，也不碰会话内容——
+// 恢复某次对话是 /last 的事，这里只负责"换个目录干活"。
+func (l *liveSession) RecentWorkspaces(limit int) ([]tui.WorkspaceEntry, error) {
+	list, err := session.RecentWorkspaces(happyHome(), limit)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]tui.WorkspaceEntry, 0, len(list))
+	for _, w := range list {
+		out = append(out, tui.WorkspaceEntry{
+			Name:     w.Name,
+			Path:     w.Path,
+			Updated:  shortTime(w.UpdatedAt),
+			Sessions: w.Sessions,
+		})
+	}
+	return out, nil
+}
+
+// RecentSessions 返回跨工作区、最近有内容更新的会话（/last，里程碑 215）。
+func (l *liveSession) RecentSessions(limit int) ([]tui.RecentSessionInfo, error) {
+	l.mu.Lock()
+	fn := l.recentSessions
+	l.mu.Unlock()
+	if fn == nil {
+		return nil, fmt.Errorf("此会话不支持列出最近会话")
+	}
+	return fn(limit)
+}
+
+// SwitchSession 切到指定工作区的指定会话（/last 选中后调用，里程碑 215）。
+//
+// 与 SwitchWorkspace 的区别：不清空对话、不新开会话文件——它按需重建工作区，
+// 以追加方式重新打开那个会话并回灌历史，之后接着聊在同一条记录里。
+func (l *liveSession) SwitchSession(workspace, id string) error {
+	l.mu.Lock()
+	fn := l.switchSession
+	l.mu.Unlock()
+	if fn == nil {
+		return fmt.Errorf("此会话不支持跨工作区切换")
+	}
+	return fn(workspace, id)
+}
+
+// RecentDialog 返回当前会话最近 limit 条"有文本"的对话（/last 切回后回放，里程碑 217）。
+//
+// 只取 user/assistant 且跳过 harness 合成的注入消息：回放是给人看"这条会话聊了啥"，
+// 系统注入和工具结果塞进去只会淹掉正文。
+func (l *liveSession) RecentDialog(limit int) []tui.ConversationLine {
+	l.mu.Lock()
+	s := l.sess
+	l.mu.Unlock()
+	if s == nil || limit <= 0 {
+		return nil
+	}
+	msgs := s.History().Snapshot()
+	out := make([]tui.ConversationLine, 0, limit)
+	for i := len(msgs) - 1; i >= 0 && len(out) < limit; i-- {
+		m := msgs[i]
+		if m.Meta.Synthetic || strings.TrimSpace(m.Text) == "" {
+			continue
+		}
+		switch m.Role {
+		case core.RoleUser:
+			out = append(out, tui.ConversationLine{Role: "user", Text: m.Text})
+		case core.RoleAssistant:
+			out = append(out, tui.ConversationLine{Role: "assistant", Text: m.Text})
+		}
+	}
+	// 倒遍历收集的，翻回时间顺序。
+	for i, j := 0, len(out)-1; i < j; i, j = i+1, j-1 {
+		out[i], out[j] = out[j], out[i]
+	}
+	return out
+}
+
+// ContextTokens 返回当前会话历史的大致 token 数（底栏"上下文"用，里程碑 216）。
+//
+// /last 切换会话后底栏要显示**新会话**的用量；之前一律清 0，
+// 看起来像"什么都没恢复"。
+func (l *liveSession) ContextTokens() int {
+	l.mu.Lock()
+	s := l.sess
+	l.mu.Unlock()
+	if s == nil {
+		return 0
+	}
+	return s.History().Tokens()
+}
+
 // MCPStatuses 返回全部 MCP server 状态（T4，tui.Session 接口）。
 func (l *liveSession) MCPStatuses() []tui.MCPStatus {
 	l.mu.Lock()
@@ -395,41 +574,76 @@ func (l *liveSession) DeleteSessions(prefixes []string) ([]string, error) {
 // NewSession 清空当前对话，就地开一段全新对话（/new 命令）。
 //
 // 语义：模型忘记之前所有内容，从零开始；但模式/边界/破甲/思考深度等设置保留。
-// 同时另开一个会话记录文件，旧对话仍留在 /sessions 历史里可 /resume 回来。
+// 关闭旧会话写入器后只把 writer 置 nil（懒创建），等真正发出第一条消息时才落盘新文件，
+// 避免点「新对话」不说话就堆积大量 0 轮空会话，也不会覆盖 last 指针。
 func (l *liveSession) NewSession() error {
 	l.mu.Lock()
 	s := l.sess
-	store := l.store
-	root := l.wsRoot
 	oldWriter := l.writer
-	var model string
-	if fn := l.modelStatus; fn != nil {
-		model = fn().Model
-	}
+	l.writer = nil
+	l.goalObjective = ""
+	l.restoredHistory = false
+	l.recErr = nil
+	l.statTurns = 0
+	l.statSteps = 0
+	l.statModelDur = 0
+	l.statToolDur = 0
+	l.statTTFTTotal = 0
+	l.statTTFTCount = 0
+	l.pendingSteps = 0
 	l.mu.Unlock()
 
-	// 1) 清空底层会话历史（不重建，凭据/工具/guard 都保留）。
+	if oldWriter != nil {
+		_ = oldWriter.Close()
+	}
+	if s != nil {
+		s.History().Reset()
+	}
+	return nil
+}
+
+// ClearSession 原地清空当前会话的对话内容（/clear，里程碑 221）。
+//
+// 与 NewSession（/new）的区别：
+//   - /new 另开一个新会话文件，旧的仍在 /sessions 里可恢复；
+//   - /clear 清的是**当前这条**会话：内存历史、当前 JSONL 里已落盘的内容、
+//     会话统计全部归零；会话 id/文件、工作区、模式、权限、模型、破甲等设置都不动。
+//
+// 先清记录再清内存：记录清失败就整体报错、不动内存，避免"界面显示已清空、
+// 磁盘上还留着"的半清状态。没有 writer（未落盘）时只清内存。
+func (l *liveSession) ClearSession() error {
+	l.mu.Lock()
+	s := l.sess
+	w := l.writer
+	l.mu.Unlock()
+
+	if w != nil {
+		if err := w.Clear(); err != nil {
+			return err
+		}
+	}
 	if s != nil {
 		s.History().Reset()
 	}
 
-	// 2) 关旧记录，开新记录，并把 last 指向新会话。
-	if store != nil && root != "" {
-		if oldWriter != nil {
-			_ = oldWriter.Close()
-		}
-		if nw, err := store.NewSession(root, model); err == nil {
-			l.mu.Lock()
-			l.writer = nw
-			l.mu.Unlock()
-			_ = store.SetLast(nw.ID())
-		}
-	}
-
-	// 3) 重置 goal 相关状态。
 	l.mu.Lock()
+	// 历史现在为空，且 writer 就是这份空历史对应的文件 → /export 直接读文件即可。
+	l.restoredHistory = false
+	l.recErr = nil
 	l.goalObjective = ""
+	// 会话统计归零（底栏的 轮/步/模型用时/工具用时/TTFT 都是"当前会话的内容"）。
+	l.statTurns = 0
+	l.statSteps = 0
+	l.statModelDur = 0
+	l.statToolDur = 0
+	l.statTTFTTotal = 0
+	l.statTTFTCount = 0
+	l.pendingSteps = 0
 	l.mu.Unlock()
+
+	l.toolRecMu.Lock()
+	l.toolRecs = nil
+	l.toolRecMu.Unlock()
 	return nil
 }
 
@@ -592,6 +806,10 @@ func (l *liveSession) GoalObjective() string {
 func (l *liveSession) SetMode(mode string) {
 	l.mu.Lock()
 	l.mode = mode
+	// 先同步权限层，再重建会话：任何一步失败都不该让权限判定停留在旧模式。
+	if l.permMode != nil {
+		l.permMode(mode)
+	}
 	if l.rebuild != nil {
 		l.sess = l.rebuild(mode)
 	}
@@ -627,11 +845,19 @@ func (l *liveSession) Thinking() string {
 	return l.thinking
 }
 
-// SetBoundary 设置边界（由权限守卫在下次判定时读取）。
+// SetBoundary 设置边界并立刻同步给权限守卫（里程碑 220）。
+//
+// 原实现只改 l.boundary 这个**展示字段**，perm.Guard / Hook 判定时仍用启动时的
+// 旧边界：底栏显示"权限：所有目录"，Read/Bash 却继续按 workspace 拒绝
+// （用户实测：/perm global 后读 C:\Users\94438\Documents\小说 仍报在工作区外）。
 func (l *liveSession) SetBoundary(b string) {
 	l.mu.Lock()
 	l.boundary = b
+	fn := l.permBoundary
 	l.mu.Unlock()
+	if fn != nil {
+		fn(b)
+	}
 }
 
 // Lang 返回当前界面语言。
@@ -741,6 +967,39 @@ func (l *liveSession) Undo(n int) (int, error) {
 	return cnt, nil
 }
 
+// SessionID 返回当前会话 id（/export 头部展示用）。
+// 优先返回会话记录 id（/resume 认的那个），没有记录时退回运行时 sessionID。
+func (l *liveSession) SessionID() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.writer != nil {
+		return l.writer.ID()
+	}
+	return l.sessionID
+}
+
+// ExportRecords 返回当前会话的完整记录（/export）。
+//
+// 优先读会话 JSONL：它包含 /compact 之前的完整对话，和 /resume 能恢复的内容一致。
+// 例外：`--last` / `/resume` 恢复进来的历史不在当前 writer 的文件里，此时必须
+// 从内存历史导出，否则导出的是空文件/残缺文件（里程碑 208）。
+// 记录不可用（未启用落盘/写盘失败/文件读不出）时也回退内存历史。
+func (l *liveSession) ExportRecords() ([]tui.ExportRecord, error) {
+	l.mu.Lock()
+	w, s, restored := l.writer, l.sess, l.restoredHistory
+	l.mu.Unlock()
+
+	if w != nil && !restored {
+		if recs, err := w.Records(); err == nil && len(recs) > 0 {
+			return recordsToExport(recs), nil
+		}
+	}
+	if s == nil {
+		return nil, nil
+	}
+	return messagesToExport(s.History().Snapshot()), nil
+}
+
 // Sessions 列出历史会话（docs/08 §1.5）。
 func (l *liveSession) Sessions() []tui.SessionInfo {
 	l.mu.Lock()
@@ -789,6 +1048,9 @@ func (l *liveSession) Resume(prefix string) error {
 	s := load(recs)
 	l.mu.Lock()
 	l.sess = s
+	// 恢复进来的历史不在当前 writer 的文件里（那是另一个会话的 JSONL），
+	// /export 必须走内存历史（里程碑 208）。
+	l.restoredHistory = true
 	l.mu.Unlock()
 	return nil
 }
@@ -1008,6 +1270,28 @@ func (l *liveSession) FetchModelCaps(baseURL, apiKey string) ([]tui.ModelCaps, e
 		return nil, fmt.Errorf("此会话不支持拉取模型容量")
 	}
 	return fn(baseURL, apiKey)
+}
+
+// CachedModels 返回指定供应商已缓存的模型列表（不触发网络请求）。
+func (l *liveSession) CachedModels(providerName string) ([]string, bool) {
+	l.mu.Lock()
+	fn := l.cachedModels
+	l.mu.Unlock()
+	if fn == nil {
+		return nil, false
+	}
+	return fn(providerName)
+}
+
+// RefreshProviderModels 向指定供应商网关拉取最新模型列表并写入本地缓存。
+func (l *liveSession) RefreshProviderModels(providerName string) ([]string, error) {
+	l.mu.Lock()
+	fn := l.refreshModels
+	l.mu.Unlock()
+	if fn == nil {
+		return nil, fmt.Errorf("此会话不支持刷新供应商模型列表")
+	}
+	return fn(providerName)
 }
 
 // PendingChanges 返回本会话尚未回滚的改动（/diff 用）。

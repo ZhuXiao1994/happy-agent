@@ -62,6 +62,8 @@ type fakeSession struct {
 	// /cd、/workspace 测试用（T5）。
 	wsRoot      string
 	wsChildren  []WorkspaceEntry
+	recentWS    []WorkspaceEntry
+	recentWSErr error
 	wsListErr   error
 	wsSwitchErr error
 	lastSwitch  string
@@ -71,6 +73,21 @@ type fakeSession struct {
 	mcpSetErr      error
 	lastMCPEnable  string
 	lastMCPEnabled bool
+	// /export 测试用（里程碑 208）。
+	exportRecords []ExportRecord
+	exportErr     error
+	sessionID     string
+	// /last 测试用（里程碑 215）。
+	recent        []RecentSessionInfo
+	recentErr     error
+	switchSessErr error
+	lastSessWS    string
+	lastSessID    string
+	contextTokens int
+	recentDialog  []ConversationLine
+	// /clear 测试用（里程碑 221）。
+	cleared  bool
+	clearErr error
 }
 
 func (f *fakeSession) Run(ctx context.Context, text string) core.TurnResult {
@@ -108,11 +125,61 @@ func (f *fakeSession) NewSession() error {
 	f.commands = append(f.commands, "NewSession")
 	return nil
 }
+
+// ClearSession（/clear，里程碑 221）。
+func (f *fakeSession) ClearSession() error {
+	f.commands = append(f.commands, "ClearSession")
+	if f.clearErr != nil {
+		return f.clearErr
+	}
+	f.cleared = true
+	f.contextTokens = 0
+	f.recentDialog = nil
+	return nil
+}
 func (f *fakeSession) DeleteSessions(prefixes []string) ([]string, error) {
 	f.commands = append(f.commands, "DeleteSessions:"+strings.Join(prefixes, ","))
 	return prefixes, nil
 }
-func (f *fakeSession) Resume(prefix string) error  { return f.resumeErr }
+func (f *fakeSession) Resume(prefix string) error { return f.resumeErr }
+func (f *fakeSession) SessionID() string          { return f.sessionID }
+
+// RecentSessions / SwitchSession（/last，里程碑 215）。
+func (f *fakeSession) RecentSessions(limit int) ([]RecentSessionInfo, error) {
+	if f.recentErr != nil {
+		return nil, f.recentErr
+	}
+	out := f.recent
+	if limit > 0 && len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
+}
+
+func (f *fakeSession) SwitchSession(workspace, id string) error {
+	f.commands = append(f.commands, "SwitchSession:"+workspace+"#"+id)
+	f.lastSessWS, f.lastSessID = workspace, id
+	if f.switchSessErr != nil {
+		return f.switchSessErr
+	}
+	f.wsRoot = workspace
+	f.sessionID = id
+	return nil
+}
+
+func (f *fakeSession) ContextTokens() int { return f.contextTokens }
+
+func (f *fakeSession) RecentDialog(limit int) []ConversationLine {
+	out := f.recentDialog
+	if limit > 0 && len(out) > limit {
+		out = out[len(out)-limit:]
+	}
+	return out
+}
+
+func (f *fakeSession) ExportRecords() ([]ExportRecord, error) {
+	return f.exportRecords, f.exportErr
+}
 func (f *fakeSession) SetGoalObjective(obj string) { f.commands = append(f.commands, "SetGoal:"+obj) }
 func (f *fakeSession) PojiaStats() PojiaStatsInfo  { return PojiaStatsInfo{} }
 
@@ -207,6 +274,15 @@ func (f *fakeSession) WorkspaceChildren() ([]WorkspaceEntry, error) {
 		return nil, f.wsListErr
 	}
 	return f.wsChildren, nil
+}
+func (f *fakeSession) RecentWorkspaces(limit int) ([]WorkspaceEntry, error) {
+	if f.recentWSErr != nil {
+		return nil, f.recentWSErr
+	}
+	if limit > 0 && len(f.recentWS) > limit {
+		return f.recentWS[:limit], nil
+	}
+	return f.recentWS, nil
 }
 func (f *fakeSession) SwitchWorkspace(path string) error {
 	f.commands = append(f.commands, "SwitchWorkspace:"+path)
@@ -503,7 +579,7 @@ func TestREPLShowsBashChangeNotice(t *testing.T) {
 	r.Loop(context.Background())
 
 	got := stripANSI(out.String())
-	if !strings.Contains(got, "Bash 命令改的") {
+	if !strings.Contains(got, core.BashChangeHeader) {
 		t.Errorf("应显示 Bash 改动提示，实际输出:\n%s", got)
 	}
 	if !strings.Contains(got, "删除 a.txt") {
@@ -523,7 +599,7 @@ func TestREPLNoNoticeWhenAbsent(t *testing.T) {
 	r, out := newTestREPL(fs, "做点事\n/quit\n")
 	r.Loop(context.Background())
 
-	if strings.Contains(stripANSI(out.String()), "Bash 命令改的") {
+	if strings.Contains(stripANSI(out.String()), core.BashChangeHeader) {
 		t.Error("没有改动时不该显示提示")
 	}
 }
@@ -1549,5 +1625,69 @@ func TestModeThinkDescI18n(t *testing.T) {
 	}
 	if strings.ContainsAny(thinkDesc("off"), "不思考") {
 		t.Errorf("en thinkDesc(off) 应为英文，实得 %q", thinkDesc("off"))
+	}
+}
+
+type cachedFakeSession struct {
+	*fakeSession
+	cached     map[string][]string
+	fetchCalls int
+}
+
+func (c *cachedFakeSession) CachedModels(provider string) ([]string, bool) {
+	ms := c.cached[provider]
+	return ms, len(ms) > 0
+}
+
+func (c *cachedFakeSession) FetchModels(baseURL, apiKey string) ([]string, error) {
+	c.fetchCalls++
+	return c.fakeSession.FetchModels(baseURL, apiKey)
+}
+
+// /model 命中本地缓存时，不应再实时请求网关；/model refresh 才触发网络刷新。
+func TestREPLModelUsesCacheAndRefreshesOnDemand(t *testing.T) {
+	cs := &cachedFakeSession{
+		fakeSession: &fakeSession{
+			mode: "default", boundary: "workspace",
+			modelProv: "openkodo", modelName: "m1", modelBaseURL: "https://api.openkodo.ai/v1",
+			fetchModelsResult: []string{"m1", "m2", "m3-fresh"},
+		},
+		cached: map[string][]string{
+			"openkodo": {"m1", "m2-cached"},
+		},
+	}
+
+	r, _ := newTestREPL(cs, "/model\n/quit\n")
+	var seenOpts []string
+	r.menuFn = func(title string, options []string, def int) (int, bool) {
+		seenOpts = append([]string(nil), options...)
+		return 1, true // 选 m2-cached
+	}
+	r.Loop(context.Background())
+
+	if cs.fetchCalls != 0 {
+		t.Fatalf("命中缓存时 /model 不应请求网关，实得 fetchCalls=%d", cs.fetchCalls)
+	}
+	if len(seenOpts) < 3 || !strings.Contains(seenOpts[1], "m2-cached") || !strings.Contains(seenOpts[len(seenOpts)-1], "刷新模型列表") {
+		t.Fatalf("菜单应包含缓存模型与刷新项，实得: %v", seenOpts)
+	}
+	foundSet := false
+	for _, cmd := range cs.commands {
+		if cmd == "SetModel:m2-cached" {
+			foundSet = true
+		}
+	}
+	if !foundSet {
+		t.Fatalf("选择缓存模型后应调用 SetModel:m2-cached，实得: %v", cs.commands)
+	}
+
+	// /model refresh 显式强制刷新时才调用 FetchModels
+	r2, _ := newTestREPL(cs, "/model refresh\n/quit\n")
+	r2.menuFn = func(title string, options []string, def int) (int, bool) {
+		return 2, true // 选 m3-fresh
+	}
+	r2.Loop(context.Background())
+	if cs.fetchCalls != 1 {
+		t.Fatalf("/model refresh 应触发 1 次 FetchModels，实得 %d", cs.fetchCalls)
 	}
 }

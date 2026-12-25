@@ -16,6 +16,11 @@ import (
 // 端到端：流中途断开时，用户应看到已收到的内容 + 不完整提示。
 func TestE2EMidStreamDisconnect(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// 启动时的 /models 上下文探针不是聊天请求，不参与流中断模拟。
+		if strings.HasSuffix(strings.TrimRight(r.URL.Path, "/"), "/models") {
+			http.NotFound(w, r)
+			return
+		}
 		w.Header().Set("Content-Type", "text/event-stream")
 		fl, _ := w.(http.Flusher)
 		fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"这是模型已经写出的\"}}]}\n\n")

@@ -11,8 +11,12 @@ go build -o build/happy.exe ./cmd/happy
 # 检查环境
 .\build\happy.exe --doctor
 
-# 交互模式
+# 交互模式（终端 TUI）
 .\build\happy.exe
+
+# 交互模式（浏览器 Web 前端）
+.\build\happy.exe --web
+# 或：.\build\happy.exe web   /   .\build\happy.exe --web=7788
 
 # 单次任务
 .\build\happy.exe "把这个包里的日志换成 slog"
@@ -50,6 +54,7 @@ enabled = false
 | 参数 | 作用 |
 |---|---|
 | `happy` | 交互模式（欢迎页 + REPL） |
+| `happy --web` / `happy web` | 启动浏览器 Web 前端（支持 `--web=<port>`、`--no-browser`；仅监听 `127.0.0.1`，含项目树、权限菜单、`tok/s` 速度、暖白/曜石/星夜三主题、每条提问与回复独立勾选参与上下文） |
 | `happy "任务"` | 单次任务后退出 |
 | `--mode <m>` | `plan` / `default` / `yolo` / `goal`（非法值会被拒绝） |
 | `--plan` | 等价于 `--mode plan` |
@@ -76,10 +81,18 @@ enabled = false
 | `/clean` | 清理过期快照备份（显示占用，需二次确认） |
 | `/sessions` | 列出最近的历史会话 |
 | `/resume <id前缀>` | 恢复指定会话 |
+| `/last [序号\|id前缀]` | 切到最近有内容更新的会话（跨工作区列出 5 条，选中即连工作目录一起切） |
+| `/clear` | 原地清空当前会话的对话内容（清内存历史 + 当前会话记录 + 会话统计；会话/工作区/设置保留。`/new` 则是另开新会话，旧会话仍可找回） |
+| `/export [md\|json\|csv] [路径]` | 导出当前会话（默认 md，导出到程序所在目录；路径可文件或目录） |
 | `/help` | 帮助 |
 | `/quit` | 退出 |
 
 快捷键：`Ctrl+C` 第一次取消当前任务、第二次退出；`Ctrl+D` 退出。
+
+命令联想：以 `/` 开头且还没敲空格时显示候选。`Tab` 只做能唯一确定的补全——唯一命中补成
+完整命令（`/ex` → `/export`），多候选补到最长公共前缀（`/mo` → `/mode`），补不动就不动
+（候选仍列着，用 `↑`/`↓` 选）。别名（`/q`、`/exit`、`/h`）只能精确敲，不参与前缀联想，
+`/help` 里会标出。
 
 ## 四个模式
 

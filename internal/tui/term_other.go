@@ -17,3 +17,7 @@ func consoleWindowWidth() int { return 0 }
 
 // ConsoleSizeDiag 非 Windows 平台无控制台尺寸信息。
 func ConsoleSizeDiag() (int, int, bool) { return 0, 0, false }
+
+// restoreConsoleForExit 非 Windows 平台无需恢复控制台模式（终端驱动退出时
+// 会自己复位）。保留这个空实现给 REPL.CleanupTerminal 统一调用。
+func restoreConsoleForExit() {}

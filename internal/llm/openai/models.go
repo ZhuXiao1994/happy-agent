@@ -227,13 +227,15 @@ func parseModelCaps(body []byte) ([]ModelCaps, error) {
 
 // extractContextLimit 尽力从模型对象里找上下文窗口大小（多字段兼容）。
 func extractContextLimit(obj map[string]json.RawMessage) int {
-	// 优先查 metadata 子对象。
-	if raw, ok := obj["metadata"]; ok {
-		var meta map[string]json.RawMessage
-		if json.Unmarshal(raw, &meta) == nil {
-			for _, k := range []string{"context_limit", "context_window", "context_length", "max_context_length"} {
-				if v := intFromRaw(meta[k]); v > 0 {
-					return v
+	// 优先查 metadata / top_provider 子对象（OpenRouter 风格会带 top_provider）。
+	for _, nested := range []string{"metadata", "top_provider"} {
+		if raw, ok := obj[nested]; ok {
+			var sub map[string]json.RawMessage
+			if json.Unmarshal(raw, &sub) == nil {
+				for _, k := range []string{"context_limit", "context_window", "context_length", "max_context_length"} {
+					if v := intFromRaw(sub[k]); v > 0 {
+						return v
+					}
 				}
 			}
 		}

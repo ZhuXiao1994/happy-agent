@@ -31,3 +31,13 @@ func TestUnknownKeyReturnsAsIs(t *testing.T) {
 		t.Errorf("未知 key 应原样返回，实得 %q", got)
 	}
 }
+
+// 权限确认标题曾经和注释写在同一行，被 // 吃掉；Tf 找不到 key 时
+// 会输出 `approve.title%!(EXTRA string=Bash)`。这里钉住实际文案。
+func TestApprovalTitleRegistered(t *testing.T) {
+	SetLang("zh")
+	defer SetLang("zh")
+	if got := Tf("approve.title", "Bash"); got != "需要确认: Bash" {
+		t.Fatalf("approve.title = %q，期望 %q", got, "需要确认: Bash")
+	}
+}

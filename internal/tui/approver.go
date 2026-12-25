@@ -43,9 +43,14 @@ func (a *ConsoleApprover) Approve(ctx context.Context, req perm.ApprovalRequest)
 	// 下回车被 IME 吃掉、bufio 永远等不到 '\n' 而卡死且 Ctrl+C 无效。
 	// 逐键不可用（非 Windows / 非真控制台）时回退 bufio。
 	var line string
-	if l, ok := readLineKeys(os.Stdout); ok {
+	if l, ok := readLineKeysCtx(ctx, os.Stdout); ok {
 		line = l + "\n"
 	} else {
+		// ctx 已取消：不能再回退到 bufio 阻塞读，否则 Ctrl+C 后确认框
+		// 又挂住了（readLineKeysCtx 在非控制台/读取失败时也会返回 false）。
+		if ctx.Err() != nil {
+			return perm.ChoiceNo
+		}
 		l, err := a.In.ReadString('\n')
 		if err != nil && l == "" {
 			return perm.ChoiceNo

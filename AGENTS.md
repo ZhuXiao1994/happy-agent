@@ -12,13 +12,19 @@
 
 ## 项目一句话
 
-本地运行、终端优先、可切换模型的通用 agent。Go 单二进制，Windows 优先，**零外部依赖**。
+本地运行、终端优先、可切换模型的通用 agent。Go 单二进制，Windows 优先。
+
+**依赖策略**：内核 + CLI/TUI 保持 **零外部依赖**（纯 stdlib，这是已交付部分的现状与红线）。
+但这是对**内核与终端形态**的要求，**不是全局禁令**——GUI 等新形态**允许引入必要的第三方依赖**
+（如 WebView2 的 `go-webview2`），前提是：① 依赖只进 UI 层，`internal/core` 永远不 import 任何 UI/第三方包；
+② 新增依赖须在 `docs/` 里记录理由与取舍。参见 `docs/design/20-gui-options.md`。
 
 ## 文档索引（全部在 `docs/`，入口是 `docs/README.md`）
 
 | 想了解 | 看 |
 |---|---|
 | **代码实际的架构 / 启动链路 / 改哪找哪**（以代码为准，**最常查**） | `docs/acceptance/16-impl-architecture.md` |
+| **Web 前端架构 / HTTP+SSE 契约 / UI 规范与踩坑清单**（`--web` 已实现，**改 Web 必读**） | `docs/design/20-gui-options.md` |
 | 定位、目标、成功标准 | `docs/design/00-vision.md` |
 | 早期设计愿景（分层/接口；含未落地设想） | `docs/design/01-architecture.md` |
 | Agent 主循环 / 消息 / 终止条件 | `docs/design/02-agent-loop.md` |
@@ -41,4 +47,4 @@
 - 测试：`$env:GOCACHE="$PWD\.gocache"; $env:GOTMPDIR="$PWD\.gotmp"; go test ./...`
   （装了 gcc 时可加 `-race`，见 `15-acceptance §6.4`）。
 - 提交信息含特殊字符用 `.git-msg.tmp` + `git commit -F`。
-- 交付前核对 `happy.exe` 时间戳 vs 最新提交（避免用户跑的是旧二进制）。
+- 交付前核对 `build/happy.exe` 时间戳 vs 最新提交（改 `cmd/happy/webui/` 必须重新 `go build` 才会打进 `go:embed`，避免用户跑旧二进制）。
