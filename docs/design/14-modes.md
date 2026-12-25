@@ -144,6 +144,16 @@ default ──Tab──▶ plan ──Tab──▶ yolo ──Tab──▶ goal 
       /perm 显示: read_write · workspace   ← 恢复
 ```
 
+> **实现（里程碑 206）**：模式切换不只是重建 `core.Session`（`PlanMode` 只决定
+> 模型**看得见**哪些工具）。`liveSession.SetMode` 现在先通过 `permMode` 回调把
+> 新模式推给 `perm.Gate.SetMode` 与 `perm.Guard.SetReadOnly`，再重建会话。
+>
+> 缺陷来源：Gate 在 `buildWorkspace` 里按**启动时**的 `cfg.Mode` 构造，`/mode`
+> 从不更新它。于是 `default → plan` 后工具集变只读、判定器仍是 default，
+> 写命令会弹权限确认框（plan 本应在 `CheckCommand` 里直接拒绝，连询问都不该有）；
+> 反向 `plan → default` 则会一直按 plan 拒绝写。
+> 回归测试：`internal/perm/runtime_mode_test.go`、`cmd/happy/perm_mode_test.go`。
+
 ## 4. `goal` 的完成判据
 
 ### 4.1 判据是什么

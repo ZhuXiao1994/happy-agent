@@ -76,6 +76,10 @@ func TestDrillBuildEnvInPrompt(t *testing.T) {
 
 	var gotSystem string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if isModelsProbe(r) {
+			http.NotFound(w, r)
+			return
+		}
 		w.Header().Set("Content-Type", "text/event-stream")
 		// 解析请求体拿 system（简化：直接读 body 里是否含标记）
 		buf := make([]byte, 64*1024)
@@ -97,6 +101,10 @@ func TestDrillBuildEnvInPrompt(t *testing.T) {
 // mockEcho 返回固定文本的 provider。
 func mockEcho(text string) *httptest.Server {
 	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if isModelsProbe(r) {
+			http.NotFound(w, r)
+			return
+		}
 		w.Header().Set("Content-Type", "text/event-stream")
 		fmt.Fprintf(w, "data: {\"choices\":[{\"delta\":{\"content\":%q}}]}\n\n", text)
 		fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n")

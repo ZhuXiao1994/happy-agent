@@ -13,6 +13,8 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"happy-agent/internal/homedir"
 )
 
 // Bash 执行 shell 命令（docs/03 §7）。
@@ -135,6 +137,10 @@ func (t *Bash) Exec(ctx context.Context, raw json.RawMessage) Result {
 		errFile.Close()
 		return Result{IsError: true, Content: "Error: 启动命令失败: " + err.Error()}
 	}
+	// 里程碑 209：放进 Job Object，超时时内核整组终止（毫秒级）。
+	// 失败返回 nil，超时分支回退 taskkill /T。
+	job := assignJob(cmd.Process.Pid)
+	defer job.Close()
 	waitDone := make(chan error, 1)
 	go func() { waitDone <- cmd.Wait() }()
 
@@ -150,12 +156,21 @@ func (t *Bash) Exec(ctx context.Context, raw json.RawMessage) Result {
 		// 但 ping 这类孙进程会**变成孤儿进程**继续存活（父 shell 死了它还跑），
 		// 持有输出文件句柄导致临时目录删不掉（实测积累 30+ 个孤儿 ping），
 		// 还在占用 CPU。必须连孙进程一起杀。
+		//
+		// 里程碑 209：**优先用 Job Object**（job_windows.go）。taskkill /T 在
+		// 负载高的机器上要枚举整机进程，单次实测 5~9s；同步等它既慢，又容易
+		// 因预算不足被取消而留下孤儿。Job 的 TerminateJobObject 是内核整组终止，
+		// 不依赖枚举。只有 Job 分配失败（极少数）才回退 taskkill。
 		pid := cmd.Process.Pid
-		// 顺序很重要：**先 taskkill /T 再 Kill**。
-		// taskkill /T 靠 parent-pid 关系找子进程；若先 Kill 掉主进程，
-		// 孙进程会被再孤儿化，taskkill 就找不到它们了（实测残留 8 个 ping）。
-		killTree(pid)
-		_ = cmd.Process.Kill() // 兜底：某些系统上 taskkill 未能带走主进程
+		if job != nil {
+			job.Kill()
+		} else {
+			// 顺序很重要：**先 taskkill /T 再 Kill**。
+			// taskkill /T 靠 parent-pid 关系找子进程；若先 Kill 掉主进程，
+			// 孙进程会被再孤儿化，taskkill 就找不到它们了（实测残留 8 个 ping）。
+			killTree(pid)
+		}
+		_ = cmd.Process.Kill() // 兜底：某些系统上 Job/taskkill 未能带走主进程
 		select {
 		case waitErr = <-waitDone:
 		case <-time.After(3 * time.Second):
@@ -302,31 +317,69 @@ func killTree(pid int) {
 		}
 		tk = p
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	// 超时预算：原为 3s，实测在系统进程数多/负载高时不够（里程碑 209）。
+	//
+	// 2026-12-01 在 455 进程的机器上实测：同一个 `/T /F /PID` 在 Go 里跑了
+	// **5.5s** 才把 pwsh + ping 杀干净；3s 到期时 taskkill 被取消，主进程随后被
+	// cmd.Process.Kill 杀掉，但还没杀完的 ping 被再孤儿化——`TestBash_TimeoutKills
+	// Grandchildren` 因此连续变红（残留 3~4 个 PING.EXE）。放宽到 10s 后恢复。
+	// 10s 是"已经超时的命令"上的兜底等待：宁可多等几秒，也不要留孤儿进程。
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	_ = exec.CommandContext(ctx, tk, "/T", "/F", "/PID", strconv.Itoa(pid)).Run()
 }
 
 // mkOutputTempDir 在候选目录链上逐个尝试创建临时子目录，返回第一个成功的。
-// 候选顺序：Root（若有）→ os.TempDir() → 当前目录。全部失败才返回错误。
+//
+// 候选顺序：工作区 Root（若有）→ os.TempDir() → happy 数据目录下的 tmp →
+// 当前目录。全部失败才返回错误。
+//
+// 里程碑 220：原来只有前两个 + 当前目录。真实症状：用户在受限环境里跑 Bash，
+// 三条都报 Access is denied（工作区/系统临时目录/当前目录），连只读命令都执行不了；
+// 而 happy 自己的数据目录（~/.happy，会话记录就写在那里）是写得进去的。
+// 补上数据目录兜底，并把**每个候选各自的错误**一起报出来——之前只留最后一个，
+// 屏幕上只剩 `mkdir .\happy-bash-...: Access is denied`，完全看不出另外两个为什么失败。
 func mkOutputTempDir(root string) (string, error) {
 	var cands []string
-	if root != "" {
-		cands = append(cands, root)
+	add := func(dir string) {
+		if dir == "" {
+			return
+		}
+		for _, c := range cands {
+			if samePath(c, dir) {
+				return
+			}
+		}
+		cands = append(cands, dir)
 	}
-	if t := os.TempDir(); t != "" && (root == "" || !samePath(t, root)) {
-		cands = append(cands, t)
+	add(root)
+	add(os.TempDir())
+	if h := homedir.Get(); h != "" {
+		tmp := filepath.Join(h, "tmp")
+		// MkdirTemp 不会建父目录。建不出来也照样把它列进候选，
+		// 这样错误信息里能看到"数据目录也不可写"的具体原因。
+		_ = os.MkdirAll(tmp, 0o755)
+		add(tmp)
 	}
-	cands = append(cands, ".")
-	var lastErr error
+	add(".")
+	return mkOutputTempDirIn(cands)
+}
+
+// mkOutputTempDirIn 按顺序尝试候选目录；全部失败时把**每个**候选的错误都带上。
+//
+// 只报最后一个错误（旧行为）会让人误以为只有当前目录不可写：
+// 用户截图里只有 `mkdir .\happy-bash-...: Access is denied`，
+// 工作区与系统临时目录为什么失败完全看不出来。
+func mkOutputTempDirIn(cands []string) (string, error) {
+	var errs []string
 	for _, c := range cands {
 		d, err := os.MkdirTemp(c, ".happy-bash-*")
 		if err == nil {
 			return d, nil
 		}
-		lastErr = err
+		errs = append(errs, fmt.Sprintf("%s: %v", c, err))
 	}
-	return "", lastErr
+	return "", fmt.Errorf("所有候选临时目录都不可写（共 %d 处）: %s", len(cands), strings.Join(errs, "；"))
 }
 
 // samePath 粗判两个目录是否相同（避免重复尝试）。

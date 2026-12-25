@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 )
 
 // wsFingerprint 是工作区的轻量"指纹"：路径 → (大小, mtime)。
@@ -26,24 +27,46 @@ type fileStamp struct {
 	Mtime int64
 }
 
+const (
+	// fingerprintMaxFiles / fingerprintMaxDur 是扫描上限。
+	//
+	// 用户在主目录（C:\Users\xxx）里启动 happy 时，一次 Bash 前后的
+	// 指纹会遍历整个 home（AppData/Edge 缓存/Codex/DSH 日志……），
+	// 单次实测 150~235 秒；而且扫描期间后台进程还在写，diff 会把
+	// 这些无关变化全部算成"Bash 改的"。
+	//
+	// 这里做两层封顶：文件数超过 2 万或耗时超过 2 秒就放弃本轮检测。
+	// 通知是兜底功能，宁可这次不报，也不该让一条命令慢几分钟或刷屏。
+	fingerprintMaxFiles = 20000
+	fingerprintMaxDur   = 2 * time.Second
+)
+
 // fingerprint 扫描 root 下的文件（跳过 .git 和已知的重型目录）。
 func fingerprint(root string) wsFingerprint {
 	fp := wsFingerprint{}
 	if root == "" {
 		return fp
 	}
+	deadline := time.Now().Add(fingerprintMaxDur)
+	aborted := false
+	n := 0
 	_ = filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
 		if err != nil {
 			return nil
 		}
 		if d.IsDir() {
 			name := d.Name()
-			// 跳过版本库与依赖目录：它们文件多、变化大，但不属于"用户工作产出"
-			if name == ".git" || name == "node_modules" || name == "vendor" ||
-				name == ".gocache" || name == ".gotmp" {
+			// 跳过版本库、依赖目录、缓存/日志/应用数据：
+			// 它们文件多、变化大，但不属于"用户工作产出"。
+			if fingerprintSkipDir(name) {
 				return filepath.SkipDir
 			}
 			return nil
+		}
+		n++
+		if n > fingerprintMaxFiles || time.Now().After(deadline) {
+			aborted = true
+			return filepath.SkipAll
 		}
 		info, err := d.Info()
 		if err != nil {
@@ -52,7 +75,27 @@ func fingerprint(root string) wsFingerprint {
 		fp[p] = fileStamp{Size: info.Size(), Mtime: info.ModTime().UnixNano()}
 		return nil
 	})
+	if aborted {
+		// 太大/太慢：放弃本轮"Bash 改了什么"检测，而不是拿半份指纹
+		// 去和另一份半份指纹 diff——那会把没扫描到的文件误报成删除。
+		return nil
+	}
 	return fp
+}
+
+// fingerprintSkipDir 判断扫描时是否跳过这个目录名。
+func fingerprintSkipDir(name string) bool {
+	switch strings.ToLower(name) {
+	case ".git", ".hg", ".svn",
+		"node_modules", "vendor",
+		".gocache", ".gotmp",
+		".happy", ".dsh", ".codex",
+		".cache", "cache", "code cache", "gpucache",
+		"appdata", "logs", "log", "tmp", "temp", "snapshots",
+		"__pycache__", ".pytest_cache":
+		return true
+	}
+	return false
 }
 
 // diff 返回两次指纹之间有变化的路径，按类别分组。
@@ -98,6 +141,17 @@ func isSignificant(path string) bool {
 	// 明确的临时/缓存目录
 	for _, seg := range []string{"__pycache__", ".pytest_cache", "target/debug", "target/release"} {
 		if strings.Contains(filepath.ToSlash(path), seg) {
+			return false
+		}
+	}
+	// 应用数据/日志/会话缓存：用户在主目录启动时，这些会被后台进程
+	// 高频改写，报告它们只会把真正的改动淹掉。
+	lower := strings.ToLower(filepath.ToSlash(path))
+	for _, seg := range []string{
+		"/appdata/", "/.happy/", "/.dsh/", "/.codex/",
+		"/cache/", "/code cache/", "/gpucache/", "/logs/", "/snapshots/",
+	} {
+		if strings.Contains(lower, seg) {
 			return false
 		}
 	}

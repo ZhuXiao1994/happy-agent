@@ -28,6 +28,24 @@
 | T11 | 既有门禁基线债（gofmt/loop.go 行数/discarded） | 既有技术债 | 🟢 门禁实测 | ✅ 已清零 |
 | T12 | 对话历史 fork（从某 user 节点开新会话续聊）`/fork [n]` | 功能缺口（新功能） | 🟢 代码确认无实现 | 待实现（设计已定稿） |
 | T13 | 通用并行子 agent 工具（模型对任意独立子任务并行派发；章节写作为用法示例） | 功能缺口（新功能） | 🟢 代码确认无实现 | 待实现 |
+| T14 | plan 模式下权限判定仍按**启动模式**（/mode 未同步 Gate/Guard） | 真实缺陷（安全边界） | 🟢 代码确认 + 用户实测 | ✅ 已修复 |
+| T15 | TUI 输出区长行被截断（用户消息显示不全） | 真实缺陷（显示） | 🟢 用户实测 + 代码确认 | ✅ 已修复 |
+| T16 | 工具调用只显示名字，看不到 Bash 命令与输出 | 体验缺陷（可观测性） | 🟢 用户实测 | ✅ 已修复 |
+| T17 | 权限确认框答完后不消失（盖住状态栏/与画面糊在一起） | 真实缺陷（显示） | 🟢 用户实测 + 代码确认 | ✅ 已修复 |
+| T18 | 缺 `/export`：当前会话无法导出成文件 | 功能缺口（新功能） | 🟢 用户需求 | ✅ 已实现（docs/design/08 §1.7） |
+| T19 | Bash 超时杀进程树超时预算过小（高负载下留孤儿进程） | 真实缺陷（资源泄漏） | 🟢 门禁实测 + 计时 | ✅ 已修复 |
+| T20 | 指令联想把别名当前缀：`/ex` 按 Tab 补不出来，候选里混进 `/quit` | 真实缺陷（交互） | 🟢 用户实测 + 代码确认 | ✅ 已修复 |
+| T21 | 缺 `/last`：回到某个项目要 `/cd` + `/resume` 两步，且 `/sessions` 只看当前工作区 | 功能缺口（新功能） | 🟢 用户需求 | ✅ 已实现（docs/design/08 §1.8） |
+| T22 | `/new` 只清了模型上下文，屏幕上的旧对话还在（看着像没清干净） | 真实缺陷（交互） | 🟢 用户实测 | ✅ 已修复 |
+| T23 | 门禁偶发：`TestUpsertProviderReplaces` 红（Windows rename 被临时占用） | 测试稳定性 | 🟡 一次偶发，未能复现 | ✅ 已加退避重试 |
+| T24 | `/perm global` 只改了底栏显示，Guard 仍按启动时的 workspace 拒绝越界读写 | 真实缺陷（权限） | 🟢 用户实测 + 代码确认 | ✅ 已修复 |
+| T25 | Bash 输出临时目录三处候选全失败时报错只剩最后一条，且无数据目录兜底 | 真实缺陷（可用性） | 🟢 用户实测 | ✅ 已修复 |
+| T26 | 缺 `/clear`：原地清空当前会话的对话内容（保留会话/设置） | 功能缺口（新功能） | 🟢 用户需求 | ✅ 已实现（docs/design/08 §1.9） |
+| T27 | 底栏上下文上限写死 64K：应探针网关 `/models` 获取真实窗口 | 真实缺陷（显示/预算） | 🟢 用户实测 + 代码确认 | ✅ 已修复 |
+| T28 | Ctrl+C 第二次不退出；权限确认框卡住时既不能输入也不能退出 | 真实缺陷（交互） | 🟢 用户实测 + 代码确认 | ✅ 已修复 |
+| T29 | 主目录工作区下 Bash 改动告知误报 Edge/Codex/DSH 缓存，且全盘指纹让每条 Bash 慢 2~4 分钟 | 真实缺陷（性能/可观测性） | 🟢 用户实测 + 代码确认 | ✅ 已修复 |
+| T30 | 会话索引只在 `Writer.Close` 落盘：进程没正常退出时 `/last`/`/sessions` 显示旧轮次/旧标题 | 真实缺陷（会话元数据） | 🟢 代码确认 + 用户截图 | ✅ 已修复 |
+| T31 | 门禁偶发 `TestConnectTimingOnCrash` 失败：killTree 超时后 `Process.Wait` 仍可能阻塞 40s | 测试/稳定性 | 🟢 门禁两次复现 | ✅ 已修复 |
 
 ---
 
@@ -760,6 +778,707 @@
 ### 状态
 **待实现（方案已定稿）**：通用并行子 agent 工具 `Parallel`（架构乙；结果回摘要、正文落盘、子 agent 允许写）。
 下一步即可开写。
+
+---
+
+## T14 · plan 模式弹权限框：/mode 切换没同步权限判定器
+
+### 现象（用户实测，2026-12-01）
+在 `text-reader` 工作区里用 happy 做设计：先 `/mode plan`，随后模型发起一条
+`Bash`（内含 `Set-Content`、`$env:USERPROFILE` 等），**弹出了权限确认框**。
+用户疑问："plan 不是只做计划吗，为什么需要权限？"
+
+### 根因（代码确认）
+`cmd/happy/main.go` 的 `buildWorkspace` 用**启动时**的 `cfg.Mode` 构造判定器：
+
+```go
+gate := perm.NewGate(g, approver, perm.Mode(cfg.Mode)) // 之后永不更新
+```
+
+而 `/mode` 只走 `liveSession.SetMode → rebuild → makeSess(mode, …)`，重建的是
+`core.Session`（`PlanMode` 决定**发给模型的工具集**），**没有**碰 `perm.Gate`。
+于是：
+
+| 实际模式 | 模型看到的工具集 | 权限判定实际用的模式 | 结果 |
+|---|---|---|---|
+| 启动 default → `/mode plan` | 只读（PlanMode=true） | **default** | 写命令走 default 询问路径 → 弹框（本该直接拒绝） |
+| 启动 plan → `/mode default` | 读写 | **plan** | 写命令一直被拒（本该放行） |
+
+另外 `buildWorkspace` 里 `perm.Policy.ReadOnly` 也取自启动值，工作区重建时同样是旧模式。
+
+### 修法
+- `perm.Gate`：`Mode` 字段私有化 + 读写锁，新增 `Mode()` / `SetMode()`（判定在工具
+  goroutine、切换在 REPL goroutine，必须并发安全）。
+- `perm.Guard`：`policy` 加读写锁，新增 `SetReadOnly()` / `ReadOnly()`；
+  `GrantDir` 也一并加锁（原来就是未保护的并发写）。
+- `liveSession.SetMode`：先触发 `permMode` 回调（同步 Gate/Guard），再重建会话；
+  这样“切模式 = 工具集 + 权限层一起切”是入口处保证的，不靠调用方记得。
+- `cmd/happy` 的 `applyPermMode(gate, guard, mode)` 是唯一的同步实现；
+  `buildWorkspace` 改用 `curMode`（当前运行模式）而不是 `cfg.Mode`。
+- plan 模式下的写命令现在是**直接拒绝**，不会走 `ask`（`CheckCommand` 的 plan 分支
+  在环境变量路径检查之前就返回）。
+
+### 测试
+- `internal/perm/runtime_mode_test.go`：SetMode 双向生效、plan 不触发询问、Guard 只读开关。
+- `cmd/happy/perm_mode_test.go`：applyPermMode、SetMode 回调顺序。
+
+### 状态
+**✅ 已修复（2026-12-01）**。验证：`go test ./internal/perm ./cmd/happy`。
+
+---
+
+## T15 · 长行被截断：用户输入"显示不全"
+
+### 现象（用户实测，2026-12-01）
+首条任务描述较长，transcript 里只显示到终端右边缘，后面的内容没了；
+下一行直接是 assistant 的 `● Bash`，没有折行。
+
+### 根因（代码确认）
+`internal/tui/screen.go` 的输出区按"一行 = 一条逻辑行"存储，渲染时：
+
+```go
+b.WriteString(truncateANSI(line, s.width)) // 超宽截断防折行
+```
+
+`r.scr.write(style.FG(...)+text+"\n")` 把整条用户消息写成一行，于是被截断。
+模型实际收到的是完整文本（截断只发生在显示层），但用户无法核对。
+同时输入行本身也没有超宽处理：在窄终端里，长输入会把状态栏挤走、光标定位算错。
+
+### 修法
+- 新增 `wrapDisplay(line, width)`：按显示宽度折行，ANSI CSI 按 0 宽处理并整段保留，
+  CJK/emoji 按 2 列计且不在字符中间切，空行仍返回一行。
+- `screen` 增加 `raw []string` 保存逻辑行；`lines` 改为**折行后的可视行**，
+  滚动/翻页按可视行算；`setSize` 时用 `raw` 重新折行。
+- 输入行改为**横向滚动**：`fitInput` 保留尾部并加 `…`，光标列按显示串计算，
+  不再把状态栏顶出屏幕。
+- 弹窗（`renderPrompt`）的标题/标签/输入同样按框宽裁剪；顺带修掉右边框多算 1 列
+  导致换行的 off-by-one。
+- 状态栏每行在 `Render` 里兜底 `truncateANSI`。
+
+### 测试
+- `internal/tui/screen_wrap_test.go`：ASCII/CJK/ANSI 折行、resize 重折行、
+  流式行折行、输入横向滚动、弹窗宽度预算、`fitInput`。
+
+### 状态
+**✅ 已修复（2026-12-01）**。
+
+---
+
+## T16 · 工具调用不可见：`● Bash` 只有名字
+
+### 现象（用户实测，2026-12-01）
+终端上每次工具调用只有两行：`● Bash` 和 `✓ Bash 完成`。看不到执行的命令，
+也看不到输出，无从判断它做了什么、要不要打断。
+
+### 根因（代码确认）
+`internal/tui/repl.go` 的 `EventSink` 只用了 `ToolStartInfo.Name` 与
+`ToolEndInfo.Summary`；事件里的 `Args`（原始 JSON 参数）和 `Content`（工具返回文本）
+完全没被读取。`cmd/happy` 的 `renderEvent` 是另一条渲染路径，同样只有名字。
+
+### 修法
+- 新增 `internal/tui/toolview.go`：
+  - `ToolArgsSummary(name, args)`：从 JSON 提取一行目标——Bash 显示 `$ 命令`
+    （多行折叠为首行 + `…`），Read/Edit/Write 显示路径，Grep/Glob 显示模式；
+    外部工具（MCP）参数结构未知，不猜。
+  - `ToolOutputPreview(name, content, isError)`：Bash 结果与其他工具的失败结果
+    展示最多 3 行（超出显示 `…（共 N 行输出）`）；成功的非 Bash 结果不打印正文。
+- REPL `EventSink` 与单次任务 `renderEvent` 都调用同一组函数（两条路径行为一致）。
+- 上限：参数 160 字符、单行预览 200 字符、最多 3 行——避免淹掉对话。
+
+### 测试
+- `internal/tui/toolview_test.go`：参数提取（含 MCP/非法 JSON）、预览截断、
+  REPL sink 实际输出包含命令与输出。
+
+### 状态
+**✅ 已修复（2026-12-01）**。
+
+---
+
+## T17 · 权限确认答完后留着不消失
+
+### 现象（用户实测，2026-12-01）
+在 plan 模式那次会话里，权限确认框问"命令含环境变量路径…"，用户输入 `x`
+（拒绝并停止）；任务停下后，**确认框仍然留在屏幕上**，还和底部状态栏叠在一起
+（框的"原因/预览"行出现在状态栏下面），画面糊掉。
+
+### 根因（代码确认）
+确认框来自 `tui.ConsoleApprover.Approve`：它用 `fmt.Printf` **直接写 os.Stdout**，
+完全绕过 REPL 的屏幕缓冲 `screen`。而备用屏模式下整块画面由 `screen.Render`
+重绘——直写的框：
+
+1. 不在屏幕缓冲里，下一帧 `Render` 不会"记住"它；
+2. 打印位置是 `Render` 留下的输入行光标处，框一高就把：终端滚一段，状态栏和
+   输入行的相对位置全乱；
+3. 答完后没有任何代码负责擦掉它（`ConsoleApprover` 打完最后一行就返回）。
+
+用户截图里的那个进程其实还是 **11-18 23:01 构建的旧二进制**（连备用屏都还没有），
+走的是主屏 `drawBar` 路线，所以症状更明显：框直接写进 transcript，底栏再被
+`drawBar` 用绝对定位盖回来，两套输出互相踩。但即使在新的备用屏代码里，
+ConsoleApprover 直写也照样会盖住最后一帧、并留下一块"不在缓冲里"的残影——
+所以这是真缺陷，不是旧版本独有。
+
+### 修法
+- **REPL 实现 `perm.Approver`**（`internal/tui/approval.go`）：
+  - 备用屏（`r.scr != nil`）：把请求装进 `promptBox`——标题 `需要确认: <工具>`、
+    label `目标: …`、`detail` 放原因/预览/选项，交给 `screen.Render` 统一画；
+    读键复用 `readPromptBox`；返回前 `prompt=nil` + `Render()`，框立即消失。
+  - 非备用屏：回退 `ConsoleApprover` 直写，但答完补一次 `drawBar()` 把底栏钉回去。
+- `promptBox` 新增 `detail []string`，弹窗高度改为 `4 + len(detail)` 动态计算；
+  行数按终端高度截断（保证至少留 1 行输出区），每行按框宽截断加 `…`。
+- `perm.Gate.Approver` 改为私有 + `SetApprover()`（带锁），`main` 在 `tui.New` 之后
+  执行 `approver = repl; curGate.SetApprover(repl)`；工作区重建时 `buildWorkspace`
+  读的也是同一个 `approver` 变量，重建后仍是 REPL 接管。
+- i18n 文案：`approve.*`（标题/目标/原因/预览/选项/高风险/截断提示）。
+
+### 测试
+- `internal/tui/approval_test.go`：输入→决定映射、弹窗内容与高度预算、小终端截断、
+  非备用屏回退、ctx 取消、**清掉 prompt 后新帧不残留确认框内容**。
+- `internal/tui/approval_win_test.go`：`promptLoop` 注入按键序列，断言 Enter/Esc 之后
+  **最后一帧不含确认框内容**（不需要真终端）。
+- `internal/perm/runtime_mode_test.go`：`Gate.SetApprover` 换人后下一次判定生效。
+- `cmd/happy/perm_e2e_test.go` 新增 `TestE2EApprovalReadsREPLInput`：脚本化 stdin
+  （任务行 + 答案 `n` + `/quit`），断言答案被当成"拒绝"、且不会变成下一条用户消息。
+  变异验证：把 `approver = repl` / `curGate.SetApprover(repl)` 去掉，该用例失败
+  （`n` 变成第 2 条用户消息，轮次变 2）。
+- `internal/tui/screen_test.go` 既有的 promptRow 对齐用例继续通过（detail=0 时行为不变）。
+
+### 状态
+**✅ 已修复（2026-12-01）**。注意：用户截图里的那个进程是修复前启动的，需要重启
+（`build\happy.exe` 已重建）才会生效。
+
+---
+
+## T19 · Bash 超时后偶发孤儿进程：杀进程树的 3s 预算在高负载下不够
+
+### 现象（2026-12-01 门禁实测）
+同一天里 `tools/gate.ps1` 先全绿，之后单独跑
+`go test ./internal/tools -run TestBash_TimeoutKillsGrandchildren` 连续两次变红：
+"超时后残留 3~4 个孤儿 PING 进程"。期间代码没动过 Bash 工具。
+
+### 定位
+`killTree` 用 3s 的 `context.WithTimeout` 包 `taskkill /T /F /PID`：
+
+```go
+ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+_ = exec.CommandContext(ctx, tk, "/T", "/F", "/PID", strconv.Itoa(pid)).Run()
+```
+
+探针实测（同一台机器，当时约 455 个进程）：
+
+| 做法 | 耗时 | 结果 |
+|---|---|---|
+| `killTree`（3s 预算） | 3.005s（被 ctx 掐断） | 残留 1 个 ping |
+| 裸 `taskkill /T /F /PID`（20s 预算） | **5.5s** | 0 残留 |
+
+即：taskkill 本身没坏，是**预算不够**。3s 到期时 taskkill 被取消，随后
+`cmd.Process.Kill()` 把 pwsh 杀掉，但尚未杀完的 ping 被再孤儿化——正好绕过了
+里程碑 177 设计的"先 taskkill 再 Kill"顺序（顺序对，但 taskkill 没跑完）。
+
+### 修法
+1. **首选 Job Object**（`internal/tools/job_windows.go`）：进程一启动就
+   `AssignProcessToJobObject` 到一个带 `KILL_ON_JOB_CLOSE` 的作业；超时/取消时
+   `TerminateJobObject` 由内核整组终止，**不枚举进程**（实测毫秒级）。
+   `taskkill` 保留为兜底：Job 创建/分配失败（老系统不允许嵌套作业等）才走它。
+2. 兜底 `killTree` 的预算 3s → 10s（同一份实测：慢环境下 taskkill 要约 5.5s；
+   3s 会把它掐断，导致主进程被 Kill 后孙进程再孤儿化）。
+
+效果（同一台 455 进程的机器）：
+
+| 指标 | 修前 | 修后 |
+|---|---|---|
+| `TestBashNoLeakUnderRepeatedTimeout`（20 次超时） | 205s，残留孤儿 | **10.9s**，0 孤儿 |
+| `TestBash_TimeoutKillsGrandchildren` | 70s / 失败 | **8.5s / 通过** |
+| tools 包整体 | 397s（超 300s 门禁） | **~26s（本次子集）/ 全包待复测** |
+
+### 状态
+**✅ 已修复（2026-12-01）**。验证：`go test ./internal/tools` + full gate。
+
+---
+
+## T20 · `/ex` 按 Tab 补不出来：别名 `/exit` 污染了前缀联想
+
+### 现象（用户实测，2026-12-01）
+备用屏 TUI 里输入 `/ex` 再按 Tab，输入行没有变成 `/export`；截图显示候选列表里
+除了 `/export` 还有一行 `/quit 退出`。
+
+### 根因（代码确认）
+`internal/tui/cmdcomplete.go` 的 `commandSuggestions` 匹配范围是
+
+```go
+names := append([]string{c.Name}, c.Aliases...)
+```
+
+即**别名也参与前缀匹配**。`/quit` 的别名是 `/exit`，`/exit` 以 `/ex` 开头 → 命中，
+于是 `/ex` 的候选变成 `[/export, /quit]`。
+
+Tab 的旧实现只有两条路（`interactive_reader_windows.go` 的 `case vkTab`）：
+
+```go
+if len(cs.Candidates) == 1 {
+    buf = []rune(cmdName(cs.Candidates[0]))
+} else if pre := commonPrefix(cs.Candidates); pre != "" {
+    buf = []rune(pre)          // ← 直接把输入行改成公共前缀
+}
+```
+
+两个问题叠在一起：
+
+1. `commonPrefix("/export", "/quit")` 塌到 `"/"`，**没有唯一候选可补**——用户眼里的
+   "按 Tab 没反应"。
+2. 更糟的是第二支**无条件写回**：`"/"` 比输入 `"/ex"` 还短，Tab 会把用户已经敲的
+   两个字符直接**删掉**，然后列出全部 23 条命令。补全键把输入吃掉，属于硬 bug。
+
+变异验证（本次实际跑过）：把别名匹配加回去 → `tabComplete("/ex")` 变 `""`、
+候选重新出现 `/quit`、逐键用例 `lineAltLoop = ("",false)`（Tab 无进展后回车
+落进"多候选选择"分支，按键耗尽直接返回），三处同时变红。
+
+### 修法
+1. **别名不再参与前缀联想**（`commandSuggestions` 只匹配规范命令名）。别名只保留
+   两种用途：精确敲出来可直接执行（`/q`、`/exit`、`/h`），精确等于别名时解析成规范名
+   （`/exit` → `/quit`）。
+2. **Tab 改为三级判定**（`TabComplete`，`internal/tui/completion.go`）：
+   唯一命中（`Resolved`）→ 完整命令名；多候选 → 公共前缀**且必须比输入更长**才写回；
+   否则不动。永不把输入改短。
+3. 补偿可发现性：`/help` 在每条命令后标出别名（`（别名 /exit /q）`，i18n `help.alias`）。
+4. 顺手把 `cmdName` 从 `interactive_reader_windows.go` 挪到 `completion.go`——
+   纯逻辑函数不该住在 Windows-only 文件里（否则非 Windows 编译不过）。
+5. 抽出 `lineAltLoop(ctx, next func() (keyEvent, bool))`，让逐键链路可以在沙箱里用
+   假按键序列测（`readLineAlt` 只保留 console 模式设置）。
+
+### 测试
+- `internal/tui/cmdcomplete_test.go`：`/ex` 唯一解析 `/export`、候选里**不含** `/quit`、
+  `/exi` 不做任何联想；`/exit` 精确别名仍解析为 `/quit`；`/exit` 回车仍能退出；
+  `/help` 必须标出别名。
+- `internal/tui/completion_test.go`：`TestTabComplete` 覆盖 `/ex`、`/exp`、`/e`、
+  `/pro`、`/q`、`/mo`（→ `/mode`）、`/mode`（不动）、`/`（不动）、`/zzz`、带空格、非命令。
+- `internal/tui/tabcomplete_win_test.go`（windows）：用假按键序列走完整逐键链路——
+  `/ex` + Tab + Enter 必须拿到 `/export`、Tab 后屏幕输入行确实是 `/export`；
+  `/mod` + Tab → `/mode`；`/` + Tab 输入不变且候选仍是全部命令。
+- 变异验证见上；门禁 9/9 全绿（含 e2e）。
+
+### 状态
+**✅ 已修复（2026-12-01）**。用户需要重启（`build\happy.exe` 已重建到 16:40）后生效。
+
+---
+
+## T21 · 缺 `/last`：跨工作区切回最近会话
+
+### 需求（用户 2026-12-01）
+> 增加 `/last` 指令，返回最近一次有内容更新的会话和工作目录。
+> 不是返回，是切换，或者输入 `/last` 然后弹出选中框，显示最近 5 次对话，然后可切换，
+> 避免繁杂的 cd。
+
+即：一条命令同时完成"切工作区 + 认出会话"，不用先 `/cd <路径>` 再 `/resume <id>`。
+
+### 设计
+- `/last` 无参 → 列出最近 5 条**有内容更新**的会话（跨全部项目），每条带工作目录；
+  `↑↓` 选中即切换（整行终端退回编号选择）。
+- `/last <n>` 直接切第 n 条；`/last <id前缀>` 跨工作区按 id 前缀切。
+- 列表判定见 `docs/design/08-session.md` §1.8：索引 `updatedAt` 与文件 mtime 取较晚者；
+  `turns == 0` 时数文件里的 `user` 记录（`/cd` 会建出空会话文件，必须滤掉）；
+  标题为空时取文件里第一句 user 文本。
+
+### 实现要点
+1. `internal/session/recent.go`：`RecentSessions(happyHome, limit)` 扫
+   `<HOME>/projects/*/{meta.json,sessions/}`，跨项目合并排序；单个项目索引坏了只跳过它。
+2. `internal/session/store.go`：新增 `OpenSession(entry)`——**追加**方式重开已有会话，
+   不新建文件、不重写 meta，`turns` 在原条目上继续累加。
+3. `internal/tui`：`Session` 接口加 `RecentSessions` / `SwitchSession`；
+   `/last` 命令 + `lastFlow`（列表→菜单→切换）+ `switchToRecent`（选中的就是当前会话则提示无需切换）。
+4. `cmd/happy`：`live.recentSessions` 只读磁盘；`live.switchSession` 才真的切：
+   按需 `buildWorkspace`（guard/config/store/repo map/undo 全部换到新工作区）→ `OpenSession` →
+   用记录回灌历史（`live.loader`）→ 换 writer / sess / store / undo / wsRoot，关掉旧 writer，
+   `SetLast`。`restoredHistory=false`（writer 就是那条记录，历史和文件一致）。
+5. 顺带修退出缺陷：`main` 原来 `defer writer.Close()` 钉死了启动时那个 writer；
+   `/cd`、`/last` 换过 writer 后，退出时关的是旧文件，新会话索引永不刷新。
+   改成退出时关 `live.writer`（当前那个）。
+
+### 测试
+- `internal/session/recent_test.go`：跨项目倒序 + 工作区字段 + 空会话过滤 + limit +
+  索引落后（turns=0、无标题）时从文件补轮次/标题 + 空数据根 + 无 meta 的野目录跳过。
+- `internal/session/opensession_test.go`：重开后**只有一个会话文件**、`turns` 累加到 2、
+  同一条记录里有 2 条 user 消息；空条目报错。
+- `internal/tui/last_cmd_test.go`：序号切换、无参列表（含工作区路径与标题）、菜单选中、
+  id 前缀、无候选、越界、当前会话无需切换、切换失败、读列表失败、注册进 `commandRegistry`。
+- `cmd/happy/last_e2e_test.go`（e2e，真实二进制 + `HAPPY_TEST_HOME` 隔离）：
+  A 项目聊一轮 → 在 B 项目 `/last 1` → 提示带 A 的工作区、后续问题写进 A 的**同一条**
+  会话记录（A 仍只有 1 个文件、2 条 user），B 不产生带内容的会话。
+- 真实二进制手测：手工造一条 `C:\tmp\projX` 的会话记录后 `/last` 能列出
+  `1) 12-01 17:17  1 轮  手工会话的第一句 / C:\tmp\projX`；该路径不存在时明确报
+  `切换失败: 工作区不存在: C:\tmp\projX`。
+
+### 用户实测后的两处修正（里程碑 216）
+1. **"工作区并没有切换"**：实际切了（模型 system prompt 的 `Working directory` 已换成
+   目标工作区，e2e 直接抓请求体断言），但顶栏欢迎页是启动时的快照、不会变，只报
+   "已切换到会话" 很容易被读成"没切"。改为 `✓ 工作区已切换: A → B` + 会话 id/轮数，
+   并且切换后立刻 `syncBarStatic()` 重画底栏（之前第一帧还挂着旧工作区名），
+   上下文用量改用 `ContextTokens()`（新会话历史的估算），不再清 0。
+2. **"会话也显示出来了，多余"**：菜单可用时不再额外打印一份列表（内容重复）；
+   只有拿不到逐键菜单时才走"打印编号列表 + 输入编号"的兜底。
+   顺带修掉一个渲染顺序问题：之前列表在弹框前没 flush，框先画、列表后到，屏幕上乱序。
+
+### 用户实测 #3（里程碑 217）：顺序反了，而且看不到会话内容
+用户截图指出：屏幕上先冒出菜单选项原文 `1) C:\...`（长路径还折行错位），然后才是
+"已切换"；并且切过去之后屏幕是空的。原话："这里的文本显示有问题，应该是先提示已经切换，
+然后显示对话内容，这样才符合直觉。"
+
+- **菜单不回显选项**：新增 `quietMenu`（`selectMenu`/`selectMenuAlt` 里判 `r.quietMenu`），
+  /last 用它；结果由 /last 自己打完整的。
+- **切换后回放对话**：新增 `Session.RecentDialog(limit)` + `liveSession` 实现
+  （从内存历史取最近 6 条 user/assistant，跳过 `Meta.Synthetic` 注入、跳过空文本）。
+  渲染用 `clipOneLine` 压成一行、截断 200 字，`👤 用户:` / `🤖 助手:` 前缀复用
+  `exp.user` / `exp.assistant` 文案。
+- 顺序固定为：`✓ 工作区已切换 A → B` → `会话: id（N 轮）` → `── 这条会话最近的对话 ──`
+  → 各条对话 → 底栏。
+- e2e 断言三个位置递增（切换提示 < 回放表头 < A 项目的第一句提问），防止以后又被调乱。
+
+### 状态
+**✅ 已实现（2026-12-01）**。门禁 9/9 全绿（含 e2e）。
+
+---
+
+## T22 · `/new` 清了上下文，屏幕上的旧对话还在
+
+### 现象（用户实测，2026-12-01）
+> /new 的时候，清理上下文，之前的上下文都清理掉，现在依然是显示的。
+
+即：模型上下文确实清了（`History.Reset` + 新会话文件），但备用屏输出区里
+上一段对话的每一行都还在，屏幕上只多出一行"已开始新对话（上下文已清空）"。
+用户的判断只能来自眼睛——眼前还是旧内容，自然认为"没清干净"。
+
+### 根因
+`/new` 只调了 `liveSession.NewSession()`（清历史、换 JSONL），完全没碰 `screen.lines`。
+输出区是给 PgUp 翻历史用的**完整行缓冲**，只有进程重启或 resize 才会重排。
+
+### 修法（里程碑 218/219）
+1. `screen.clearOutput()`：清 `lines` / `raw` / `curLine` / `scroll`，不动输入行、候选、
+   弹窗、状态栏（它们各有渲染路径）。
+2. `REPL.resetScreen()`：备用屏走 `clearOutput()` + `Render()`；老式主屏发 `ESC[2J ESC[H`；
+   **管道/测试场景（interactive=false）什么都不做**，避免往输出里灌控制字符。
+3. `REPL.afterSessionLoad(header)`：把"换了一条会话"的收尾统一成
+   清屏 → 打结果 → 回放该会话最近的对话 → 按新会话刷新底栏。
+   `/new`、`/resume`（含 `/sessions` 菜单里的"恢复"）、`/last` 全部改走它。
+   `/new` 之后历史为空，回放自然是空的，所以复用同一个收尾是安全的。
+4. **欢迎页保留**（用户第二轮纠正："清屏是清理对话，不是什么都清理掉"）：
+   第一版把顶部的"工作区/分支/模型"卡也清了。现在 `resetScreen` 清完对话后把欢迎页
+   补回去，且不是塞回启动那份死字符串——新增 `REPL.BannerFn`（`main` 注入），
+   重画时按**当前**工作区/分支/模型/模式取信息。这样 `/last` 切了工作区之后，
+   顶部也跟着变，不会重演"写着旧工作区"的误解（T21 第一条反馈）。
+
+### 测试
+- `internal/tui/reset_screen_test.go`（备用屏，断言整屏内容）：
+  `/new` 后旧对话的暗号从帧里消失、**欢迎页仍在**、仍显示"已开始新对话"、状态栏保留；
+  `/last` 切完旧输出消失、欢迎页按新工作区重画、顺序为 欢迎页 → 切换提示 → 回放；
+  `/resume` 同理；管道场景断言**不出现** `ESC[2J`；
+  `BannerFn` 返回空时退回启动那份 `Banner`。
+- `cmd/happy/new_e2e_test.go`（真实二进制 + 假网关）：录两次请求体，断言
+  `/new` 后那次请求**不含**第一句暗号、`user` 消息只有 1 条、`assistant` 0 条——
+  证明清的不只是屏幕，模型上下文确实断了。
+
+### 状态
+**✅ 已修复（2026-12-01）**。门禁 9/9 全绿（含 e2e）。
+
+---
+
+## T23 · 门禁偶发：`TestUpsertProviderReplaces` 变红
+
+### 现象（2026-12-01，一次）
+跑 `pwsh -File tools\gate.ps1` 时 `internal/config` 的 `TestUpsertProviderReplaces` 失败：
+`--- FAIL: TestUpsertProviderReplaces`；随后单跑该用例、单包 `-count=10`、整套 `go test ./...`
+全部通过，未能再复现。
+
+### 判断（未确证）
+该用例的落盘路径是 `UpsertProvider → writeFileAtomic`：先写 `<path>.tmp` 再
+`os.Rename`。Windows 上 rename 目标文件时，若杀毒/索引服务正在扫描刚写出的文件，
+会短暂返回 "Access is denied"。tests 之间没有共享路径，也未见并行写同一文件。
+
+### 处理
+`writeFileAtomic` 的 rename 加退避重试（最多 5 次，10/20/30/40ms），
+仍失败才把错误抛给上层。rename 幂等，重试安全；崩溃安全语义（tmp+rename）不变。
+
+### 状态
+**✅ 已加退避（2026-12-01）**。之后门禁 9/9 全绿。若再复现需要抓完整错误文本
+（错误里会写明是 rename 还是内容断言失败）再定位。
+
+---
+
+## T24 · `/perm global` 只改了底栏，判定层仍按启动时的 workspace
+
+### 现象（用户实测，2026-12-20）
+在 `C:\Users\94438\Documents\小说\供销社主任` 会话里执行 `/perm global`，
+底栏显示`权限：所有目录`；但随后：
+- `Read ../公共/README.md` → `权限拒绝 ... 在工作区外（当前边界为 workspace）`
+- `Bash Get-ChildItem -Path "C:\Users\94438\Documents\小说"` →
+  `权限拒绝 --命令参数 "C:\Users\94438\Documents\小说" 在工作区外（当前边界为 workspace）`
+
+### 根因（代码确认）
+`liveSession.SetBoundary` 只写 `l.boundary`（供底栏/`/perm` 回显用），
+没有通知 `perm.Guard`；而 Guard 的 `Policy.Boundary` 是 `buildWorkspace` 时按
+启动参数 `--boundary` 建的，运行期从不更新。于是：
+- 底栏读 `liveSession.boundary` → 显示"所有目录"；
+- 真正判定走 `Guard.Read/Write` → 仍是 `workspace`，读工作区外直接 Deny。
+（同日 `/mode` 的同类缺陷已在里程碑 206 修过：`Gate`/`Guard` 的运行时同步。）
+
+### 修法（里程碑 220）
+1. `perm.Guard.SetBoundary(Boundary)`：与 `PolicyBoundary/Read/Write` 同一把锁，
+   未知值按 workspace 处理。
+2. `liveSession.SetBoundary`：先更新 `l.boundary`，再回调 `permBoundary`；
+   `main` 注入 `syncPermBoundary`（更新 `curBoundary` + `curGuard.SetBoundary`）。
+3. `buildWorkspace` 改用 `curBoundary`（工作区重建如 `/cd`、`/last` 后仍保持当前边界）。
+
+### 测试
+- `internal/perm/runtime_mode_test.go`：`TestGuardSetBoundaryTakesEffect`
+  （workspace 拒 → global 放行读且不弹确认 → 写 Ask/Deny 语义 → 切回恢复拒绝 →
+  未知值回退 workspace）、`TestGuardSetBoundaryNilSafe`。
+- `cmd/happy/perm_mode_test.go`：`TestLiveSessionSetBoundarySyncsPermBoundary`。
+- `cmd/happy/perm_e2e_test.go`：
+  - `TestE2EBoundarySwitchAtRuntime`：脚本 `/perm global` 读外部文件成功 →
+    `/perm workspace` 同一文件被拒（看每次请求**最后一条 tool 结果**，不看整段历史）；
+  - `TestE2EBoundaryGlobalAllowsBashOutside`：`/perm global` 下 Bash 列工作区外目录成功。
+- 变异验证：把 `syncPermBoundary` 改成不调 `curGuard.SetBoundary` → 上述 e2e 变红；
+  恢复后 9/9 全绿。
+
+### 状态
+**✅ 已修复（2026-12-20）**。
+
+---
+
+## T25 · Bash「无法创建输出临时目录」：三处候选全失败，报错只剩最后一条
+
+### 现象（用户实测，同一条截图）
+`/perm global` 后模型调 `Bash Get-ChildItem -Force`，输出：
+`Error: 无法创建输出临时目录: mkdir .\happy-bash-1626035859: Access is denied.`
+连只读的列目录命令都跑不了。
+
+### 根因（代码 + 现场数据）
+`mkOutputTempDir` 依次尝试 工作区 Root → `os.TempDir()` → 当前目录，只在最后
+返回**最后一个** `MkdirTemp` 的错误。截图里三处都报 Access is denied
+（用户进程环境受限，可能是从受限终端启动），而 `~/.happy` 是写得进去的
+（同一时刻会话 JSONL 正常落盘），只是它不在候选里。
+另外只报最后一条，让人误以为只失败了一处，无法定位。
+
+### 修法
+1. 候选增加 `<HAPPY_HOME>/tmp`（`homedir.Get()/tmp`；用前 `MkdirAll`）。
+2. 全部失败时把**每个候选的路径与错误**拼在一起返回（"所有候选临时目录都不可写（共 N 处）: …"）。
+3. 拆出 `mkOutputTempDirIn(cands)` 便于单测候选顺序与错误聚合。
+
+### 测试
+- `internal/tools/tempdir_test.go`：
+  - `TestMkOutputTempDirFallsBackToDataDir`：root 指向文件、TMP/TEMP 指向文件时，
+    退到 `homedir.Set(...)/tmp` 成功；
+  - `TestMkOutputTempDirInReportsAllCandidates`：错误里包含每个候选路径与"共 2 处"；
+  - `TestMkOutputTempDirInUsesNextWritable`：第一个失败落到下一个可写目录。
+- e2e `TestE2EBoundaryGlobalAllowsBashOutside` 顺带断言 Bash 结果里不再出现
+  "无法创建输出临时目录"。
+
+### 状态
+**✅ 已修复（2026-12-20）**。门禁 9/9 全绿（含 e2e）。
+
+---
+
+## T26 · 缺 `/clear`：原地清空当前会话的全部内容
+
+### 需求（用户 2026-12-20）
+> 增加/clear指令，用于清空当前会话的所有内容。
+
+已有 `/new`（另开新会话文件，旧对话留在 `/sessions` 可恢复）。`/clear` 的语义按
+"**原地**清空当前这条会话"实现，与 `/new` 明确分工：
+
+| | `/new` | `/clear` |
+|---|---|---|
+| 内存历史 | 清空 | 清空 |
+| 当前会话记录 | 换新文件，旧的仍可 `/resume` | **原地截断**同一个文件（只留 meta），旧内容不可恢复 |
+| 会话 id/文件 | 新的 | 不变 |
+| 重置 | goal | goal + 会话统计（轮/步/时长/TTFT） |
+| 保留 | 工作区/模式/权限/模型/破甲/思考/undo | 同左 |
+
+### 实现
+- `session.Writer.Clear()`：关句柄 → `O_TRUNC` 重建只写一条 meta → 重新 `O_APPEND` 打开；
+  索引条目 `turns=0 / title=""` 且**立即 upsertIndex**（同进程 `/sessions` 立刻看到 0 轮）。
+  不能对 O_APPEND 句柄直接 `Truncate`：Windows 上会 `Access is denied`（实测）。
+- `liveSession.ClearSession()`：先 `w.Clear()`（失败则整体报错、不动内存，避免半清），
+  再 `History.Reset()`，清 `restoredHistory/goalObjective/recErr`，统计归零。
+- `tui.Session` 接口加 `ClearSession() error`；`/clear` 注册进 `commandRegistry`（联想/help 自动可见）；
+  成功后走 `afterSessionLoad`：清对话区、**保留欢迎页**、打一行"已清空当前会话…"、刷新底栏。
+- i18n：`cmd.clear` / `clear.done` / `clear.failed`。
+
+### 测试
+- `internal/session/clear_test.go`：原地清空（id/文件不变、只留 meta、索引立即 0 轮/无标题、
+  清完还能继续写、旧内容不再出现）；文件确实被截断（50 条旧记录后只剩 1 行 meta）。
+- `cmd/happy/clear_test.go`：`ClearSession` 清内存/记录/统计/goal/restored；无 writer 仍清内存；
+  writer 已关闭时报错且内存不清。
+- `internal/tui/clear_cmd_test.go`：备用屏 `/clear` 后旧对话消失、欢迎页保留、提示正确、
+  调用的是 `ClearSession` 而非 `NewSession`；管道场景不发清屏序列；失败提示；注册表检查。
+- `cmd/happy/clear_e2e_test.go`（e2e，真实二进制 + 假网关）：
+  一轮含暗号 ALPHA → `/clear` → 新一轮 BETA：只发生 2 次模型请求（/clear 不调模型），
+  第 2 次请求不含 ALPHA、user 仅 1 条、assistant 0 条；磁盘上仍是 1 个会话文件，
+  JSONL 不含 ALPHA、含 BETA。
+
+### 状态
+**✅ 已实现（2026-12-20）**。门禁 9/9 全绿（含 e2e）。
+
+---
+
+## T27 · 底栏上下文上限写死 64K，应探针获取
+
+### 现象（用户实测，2026-12-20）
+底栏显示 `上下文 0/64k (0%)`。用户："这里的上下文应该增加探针来获取，而不是自己随便写一个。"
+
+实际 openkodo 网关 `/v1/models` 返回的 `deepseek-v4.1-flash-1214` 带
+`context_length: 1000000`（还有 `top_provider.context_length`、`max_completion_tokens`）；
+而 config 里 openkodo 没写 `context_window`，于是：
+- `config.defaults()` 的 `ContextSize: 64000` 成了兜底；
+- 探针只在 `/provider` **编辑**时调用；启动、`/model` 切换、`/provider` 切换/设默认都没探；
+- 切 provider 时连 `pc.ContextSize` 都没拷贝到 `cfg.Provider.ContextSize`。
+
+### 修法（里程碑 222）
+1. `config.defaults()` 的 `ContextSize` 默认改 **0（未知）**；未知时底栏不显示"/上限"，
+   自动压缩预算用 `effectiveContextSize` 兜底 64000×70%（**不显示、不写回配置**）。
+2. `cmd/happy/contextprobe.go`：`probeContextWindow` 调 `openai.FetchModelCaps`
+   （4s 总超时，失败静默返回 0）；`resolveProviderContextSize` 决策：已有值直接用，
+   未知才探；`effectiveContextSize` 仅用于预算。
+3. 启动（`cfg.Provider.ContextSize<=0`）、`/model` 切换/同模型重选、
+   `/provider` 切换/设默认、`/provider` 新增（此前漏探）/编辑/当前 provider 更新：
+   统一探针并更新 `cfg.Provider.ContextSize` + `cfg.Providers[name].ContextSize` +
+   重算 `budget`（`ContextBudget` 显式值时不变）。
+4. `openai.extractContextLimit` 额外兼容 `top_provider` 子对象。
+5. `/model` 重选当前模型不再报"已经是 X"：改为探针刷新并提示
+   `模型已是 X（已重新探测上下文窗口）`（避免用户想刷新上限时看到红字）。
+6. `/model` 切换成功后补 `r.drawBar()`（非备用屏底栏立即刷新）。
+
+### 测试
+- `internal/config/contextwindow_test.go`：没写 `context_window` → 0；写了 → 原值。
+- `internal/llm/openai/modelcaps_test.go`：`top_provider.context_length` 兼容。
+- `cmd/happy/contextprobe_test.go`：`/models` 解析（m1=1,000,000 / metadata 131072 /
+  模型不存在 0）、失败返回 0、已有配置值时不发请求。
+- `internal/tui/context_probe_cmd_test.go`：同模型重选提示；新增 provider 探针并保存 ContextSize。
+- `cmd/happy/context_probe_e2e_test.go`（真实二进制 + mock /models）：启动探到 m1=64000 →
+  底栏 `/64k`；`/model m2` → `/1.0M`；再 `/model m2` → `/2.0M` 且提示"模型已是"；
+  恰好 3 次 `/models` 请求。
+- 既有 e2e mock 增加 `/models` 短路（`isModelsProbe`），避免探针请求干扰
+  "模型只应被调用 N 次"/请求体顺序断言。
+- 真网关手测：`openkodo` 切 `deepseek-v4.1-flash-1214` → 底栏 `上下文 0/1.0M (0%)`。
+- 门禁 9/9 全绿（含 e2e）。
+
+### 状态
+**✅ 已修复（2026-12-20）**。
+
+---
+
+## T28 · Ctrl+C 第二次不退出；权限确认框卡住时输入/退出都无效
+
+### 现象（用户实测，2026-12-21）
+一条 Bash 命令触发权限确认后，用户连按 Ctrl+C，屏幕反复打印
+`[已取消当前任务，再按一次 Ctrl+C 退出]`，但既不能继续输入，也退不出去。
+该命令 23:59:43 发起、次日 23:14:16 才返回 `命令已取消`，中间 **83,673 秒**
+（23 小时 14 分）的等待被底栏统计成工具时间/模型时间。
+
+### 根因
+1. `liveSession.CancelTurn()` 只看 `cancelTurn != nil`；turn 没返回时它一直非空，
+   所以第二次、第三次 Ctrl+C 仍返回 `true`，main 的 `os.Exit(130)` 永远走不到。
+2. 确认框阻塞在 `ReadConsoleInputW`；控制台保持 `enableProcessedInput`，Ctrl+C
+   被系统转成 SIGINT，确认框收不到按键，`Run` 不返回，REPL 主输入循环也不在跑。
+3. 截图里的 `approve.title!(EXTRA string=Bash)` 是 i18n 的 `approve.title`
+   与 `//` 注释写在同一行，被注释掉了；`Tf` 找不到 key，原样返回并追加参数。
+
+### 修法
+- `liveSession` 增加 `cancelRequested`：第一次 Ctrl+C 取消并标记；第二次
+  `CancelTurn()` 返回 false，main 走强制退出。turn 开始/结束时清零。
+- 强制退出前 `repl.CleanupTerminal()`：退出备用屏并把 stdin 恢复成
+  行缓冲 + 回显，避免 `os.Exit` 跳过 defer 后终端停在无回显状态。
+- 权限确认框改为 ctx 感知：`readConsoleOneKeyWait` 用 `WaitForSingleObject`
+  每 100ms 检查一次 context；Ctrl+C 第一次就能取消确认框，而不是等 y/n。
+- 修正 `approve.title` 的注释换行。
+
+### 测试
+- `cmd/happy/cancel_turn_test.go`：第一次取消、第二次返回 false；turn 结束后复位。
+- `internal/tui/approval_win_test.go`：ctx 已取消时确认框立即返回、不读按键。
+
+### 状态
+**✅ 已修复（2026-12-22）**。
+
+---
+
+## T29 · 主目录工作区下 Bash 改动告知误报/扫描慢
+
+### 现象（用户实测，2026-12-21）
+`/last` 回到的会话工作区是 `C:\Users\94438`（用户在主目录启动，之前对话里的
+`cd ...` 只是发给模型的一句话，不是 `/cd`）。一轮只读 `Get-Content` 之后，
+屏幕上出现 60+ 条"Bash 命令改的"：Edge 缓存、Codex 日志、DSH 会话文件……
+而且该会话里每条 Bash 都要 150~235 秒。
+
+### 根因
+- `policy.Hook` 对每条 Bash 前后各做一次**整个工作区**的文件指纹；
+- 工作区是 home 时，`AppData/Edge`、`.codex`、`.dsh`、`.happy` 全在扫描范围内，
+  后台进程的正常写入被 diff 成"Bash 改的"；
+- `isSignificant` 只过滤编译产物，不过滤应用缓存/日志；
+- 全盘扫描本身耗时，命令只要一两秒，工具时间却几分钟。
+
+### 修法
+- 只读命令（`perm.IsReadOnlyCommand`）直接跳过指纹，不扫描；
+- `fingerprint` 增加 20,000 文件 / 2 秒上限，超限返回 nil（本轮放弃检测），
+  避免半份指纹 diff 出假的“删除”；
+- 扫描跳过 `.happy`、`.dsh`、`.codex`、`AppData`、`Cache`、日志/临时目录等；
+- `isSignificant` 同步过滤应用数据/缓存路径；
+- 提示标题改为"Bash 执行期间工作区里这些文件发生了变化……可能包含后台进程写入"，
+  不再断言都是这条命令改的。
+
+### 测试
+- `internal/policy/bashchange_test.go`：写命令的增/删/改仍能检测；只读命令不建指纹。
+- `internal/policy/fingerprint_test.go`：原有重要文件/构建产物过滤仍通过。
+
+### 状态
+**✅ 已修复（2026-12-22）**。仍建议在项目目录启动（或 `/cd`），
+主目录作为工作区天然会有大量后台缓存写入。
+
+---
+
+## T30 · 会话索引只在 Close 落盘，`/last` 显示旧轮次/旧标题
+
+### 现象
+用户长任务进程没有正常退出（卡在确认框/直接关终端），会话文件已有 19 轮，
+但项目 `sessions/index.json` 仍停在 `turns=1`、标题还是第一句 `cd ...`。
+`/last` 靠文件 mtime 能找到这个会话，但菜单/`/sessions` 的元数据是旧的。
+
+### 根因
+`Writer.NoteTurn` 只改内存里的 `w.entry`，索引写入只发生在 `Writer.Close`
+（`Close` 调 `upsertIndex`）。
+
+### 修法
+`NoteTurn` 更新完 `turns/title/updatedAt` 后立即 `upsertIndex(w.entry)`；
+索引写入本身有全局锁与原子替换，失败仍按原逻辑在 Close 时重试/吞掉。
+
+### 测试
+`internal/session/noteturn_index_test.go`：只调 `NoteTurn`（不 Close），
+立刻 `Store.List()` 就能看到 1 轮和正确标题。
+
+### 状态
+**✅ 已修复（2026-12-22）**。
+
+---
+
+## T31 · 门禁偶发 MCP Connect 计时失败（Process.Wait 无上限）
+
+### 现象
+`pwsh -File tools\gate.ps1` 的 Test 步骤偶发红：
+`--- FAIL: TestConnectTimingOnCrash (40.92s)`。单跑该测试只要 2.3s，
+限定阈值是 20s；满载（`go test ./...` 并行跑 24 个包）时偶发。
+
+### 根因
+`stdioTransport.Close()` 在 `killTree`（taskkill 2s 超时）之后直接调
+`cmd.Process.Wait()`。taskkill 超时放弃时目标进程可能还没退出，
+`Wait()` 没有超时，满载/杀软扫描下会拖到 40s——Connect 的失败路径被它拖住。
+
+### 修法
+`Process.Wait()` 放进 goroutine，外层 select 加 3s 上限；超时返回
+`等待 MCP server 进程退出超时`，不再让 Connect/测试无限等。
+
+### 测试
+- `go test ./internal/mcp -run TestConnectTimingOnCrash -count=3`：3 次均 ~2.4s。
+- 全量 gate 9/9。
+
+### 状态
+**✅ 已修复（2026-12-22）**。
 
 ---
 

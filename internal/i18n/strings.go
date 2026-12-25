@@ -34,7 +34,10 @@ func init() {
 		"cmd.undo":      {ZH: "回滚最近 n 轮文件改动（默认 1）", EN: "undo last n turns of file changes (default 1)"},
 		"cmd.sessions":  {ZH: "列出 / 删除历史会话（选中可恢复或删除）", EN: "list / delete sessions (select to resume or delete)"},
 		"cmd.new":       {ZH: "开一个新对话（清空当前上下文）", EN: "start a new conversation (clear context)"},
+		"cmd.clear":     {ZH: "清空当前会话的对话内容（原地清空，保留会话与设置）", EN: "clear the current conversation in place (keeps session and settings)"},
 		"cmd.resume":    {ZH: "恢复指定会话", EN: "resume a session by id"},
+		"cmd.last":      {ZH: "切到最近的会话（跨工作区，免 /cd；/last [序号|id前缀]）", EN: "switch to a recent session (any workspace; /last [n|id-prefix])"},
+		"cmd.export":    {ZH: "导出当前会话（md / json / csv）", EN: "export current session (md / json / csv)"},
 		"cmd.cd":        {ZH: "切换工作区（相对/绝对路径；无参显示当前工作区）", EN: "switch workspace (relative/absolute path; no-arg shows current)"},
 		"cmd.workspace": {ZH: "选择工作区：列出当前工作区的一级子目录（无参）或直接切到指定路径", EN: "select workspace: list subdirectories of current workspace (no-arg) or switch to a path"},
 		"cmd.upload":    {ZH: "上传外部文件当输入（目前支持文本类）", EN: "upload external file as input (text only for now)"},
@@ -43,6 +46,7 @@ func init() {
 
 		// ---- /help 表头与用法说明 ----
 		"help.header": {ZH: "可用命令:", EN: "Available commands:"},
+		"help.alias":  {ZH: "（别名 %s）", EN: "(aliases %s)"},
 		"help.usage":  {ZH: "输入 / 开头可联想补全，/help 查看本帮助。", EN: "Type / for completion; /help shows this help."},
 
 		// ---- 命令运行期提示（未知命令、用法错误、切换确认等）----
@@ -73,6 +77,7 @@ func init() {
 		"model.pick_num":      {ZH: "输入编号切换（1~%d，回车跳过）: ", EN: "enter number to switch (1~%d, Enter to skip): "},
 		"model.invalid":       {ZH: "无效选择 %q（应为 1~%d 的编号）", EN: "invalid choice %q (expected 1~%d)"},
 		"model.switched":      {ZH: "已切换模型为 %s（供应商 %s）", EN: "model switched to %s (provider %s)"},
+		"model.same_ok":       {ZH: "模型已是 %s（已重新探测上下文窗口）", EN: "already on %s (context window re-probed)"},
 		"model.switch_failed": {ZH: "切换模型失败: %s", EN: "failed to switch model: %s"},
 
 		// ---- /provider 菜单 ----
@@ -121,6 +126,17 @@ func init() {
 		// ---- /resume ----
 		"resume.usage": {ZH: "用法: /resume <id前缀>", EN: "usage: /resume <id-prefix>"},
 		"resume.done":  {ZH: "已恢复会话 %s", EN: "resumed session %s"},
+
+		// ---- /last（跨工作区切到最近会话，里程碑 215）----
+		"last.none":          {ZH: "最近没有带内容的会话（本次会话还没有聊过）", EN: "no recent sessions with content yet"},
+		"last.list_header":   {ZH: "最近有内容更新的会话（跨工作区，最近优先，共 %d 条）:", EN: "recent sessions with content (any workspace, newest first, %d total):"},
+		"last.select_title":  {ZH: "选择要切换到的会话（↑↓ 选择，Enter 切换，Esc 取消）:", EN: "select a session to switch to (↑↓, Enter to switch, Esc to cancel):"},
+		"last.invalid":       {ZH: "无效选择 %q（应为 1~%d 的序号，或会话 id 前缀）", EN: "invalid choice %q (expected 1~%d, or a session id prefix)"},
+		"last.list_failed":   {ZH: "读取最近会话失败: %s", EN: "failed to list recent sessions: %s"},
+		"last.switch_failed": {ZH: "切换失败: %s", EN: "switch failed: %s"},
+		"last.switched":      {ZH: "✓ 工作区已切换: %s → %s\n  会话: %s（%d 轮）", EN: "✓ workspace switched: %s → %s\n  session: %s (%d turns)"},
+		"last.dialog_header": {ZH: "── 这条会话最近的对话 ──", EN: "── recent dialog in this session ──"},
+		"last.current":       {ZH: "已经在当前会话（%s），无需切换", EN: "already on the current session (%s)"},
 
 		// ---- /sessions ----
 		"sess.none":           {ZH: "本工作区没有历史会话", EN: "no session history in this workspace"},
@@ -193,8 +209,7 @@ func init() {
 		"pf.match_header":    {ZH: "匹配 \"%s\" 的命令:", EN: "commands matching \"%s\":"},
 
 		// ---- EventSink 运行时状态 ----
-		"ev.compacted":       {ZH: "  ⌁ 上下文已压缩（摘要 %d 字），后续对话基于摘要继续", EN: "  ⌁ context compacted (summary %d chars); continuing on summary"},
-		"ev.pojia_inject":    {ZH: "  %s 破甲注入: %s", EN: "  %s pojia injection: %s"},
+		"ev.compacted": {ZH: "  ⌁ 上下文已压缩（摘要 %d 字），后续对话基于摘要继续", EN: "  ⌁ context compacted (summary %d chars); continuing on summary"}, "ev.pojia_inject": {ZH: "  %s 破甲注入: %s", EN: "  %s pojia injection: %s"},
 		"ev.stop.maxturn":    {ZH: "\n[已到轮次上限，停止]", EN: "\n[reached max turns, stopped]"},
 		"ev.stop.noprogress": {ZH: "\n[连续无进展，停止]", EN: "\n[no progress, stopped]"},
 		"ev.stop.cancelled":  {ZH: "\n[已取消]", EN: "\n[cancelled]"},
@@ -207,9 +222,49 @@ func init() {
 		"ev.partial":         {ZH: "[回答不完整，以下是已收到的部分]", EN: "[incomplete answer, partial content below]"},
 		"ev.line_mode":       {ZH: "[整行模式] stdin 不是交互终端，逐键联想不可用", EN: "[line mode] stdin is not an interactive terminal; per-key completion unavailable"},
 
+		// ---- 权限确认弹窗（里程碑 207：备用屏里画成屏幕内的模态框）----
+		"approve.title":     {ZH: "需要确认: %s", EN: "confirm needed: %s"},
+		"approve.risk":      {ZH: "  ⚠ 高风险", EN: "  ⚠ high risk"},
+		"approve.target":    {ZH: "目标: %s", EN: "target: %s"},
+		"approve.reason":    {ZH: "原因: %s", EN: "reason: %s"},
+		"approve.preview":   {ZH: "预览:", EN: "preview:"},
+		"approve.truncated": {ZH: "…（内容过长，后面的行已省略）", EN: "… (too long, remaining lines omitted)"},
+		"approve.choices":   {ZH: "[y] 允许  [a] 本目录允许  [n] 拒绝  [x] 拒绝并停止", EN: "[y] allow  [a] always allow dir  [n] deny  [x] deny and stop"},
+
+		// ---- /export 会话导出（里程碑 208）----
+		"export.usage":      {ZH: "用法: /export [md|json|csv] [路径]（默认 md；不写路径导出到程序所在目录；路径可文件或目录）", EN: "usage: /export [md|json|csv] [path] (default md; no path exports next to the program; path may be a file or dir)"},
+		"export.empty":      {ZH: "当前会话还没有内容，无法导出", EN: "session is empty; nothing to export"},
+		"export.failed":     {ZH: "✗ 导出失败: %s", EN: "✗ export failed: %s"},
+		"export.done":       {ZH: "✓ 已导出 %d 条记录（%s）: %s", EN: "✓ exported %d records (%s): %s"},
+		"export.overwrote":  {ZH: "（覆盖了已有文件）", EN: " (overwrote existing file)"},
+		"export.perm_hint":  {ZH: "这是文件系统拒绝写入，不是程序里的权限确认；换一个可写路径，或不带路径（默认导出到程序目录）", EN: "the filesystem denied the write; this is not an in-app approval. choose a writable path, or omit the path (defaults next to the program)"},
+		"exp.title":         {ZH: "happy 会话导出", EN: "happy session export"},
+		"exp.workspace":     {ZH: "工作区", EN: "workspace"},
+		"exp.model":         {ZH: "模型", EN: "model"},
+		"exp.mode":          {ZH: "模式", EN: "mode"},
+		"exp.session":       {ZH: "会话", EN: "session"},
+		"exp.exported_at":   {ZH: "导出时间", EN: "exported at"},
+		"exp.records":       {ZH: "记录数", EN: "records"},
+		"exp.note":          {ZH: "由 /export 生成；工具输出过长时按行截断并标注。", EN: "generated by /export; long tool output is truncated and marked."},
+		"exp.user":          {ZH: "👤 用户", EN: "👤 user"},
+		"exp.assistant":     {ZH: "🤖 助手", EN: "🤖 assistant"},
+		"exp.synthetic":     {ZH: "⚙️ 系统注入", EN: "⚙️ system"},
+		"exp.tool_call":     {ZH: "🔧 工具调用", EN: "🔧 tool call"},
+		"exp.tool_result":   {ZH: "结果", EN: "result"},
+		"exp.ok":            {ZH: "成功", EN: "ok"},
+		"exp.err":           {ZH: "失败", EN: "error"},
+		"exp.empty_content": {ZH: "（无输出）", EN: "(no output)"},
+		"exp.truncated":     {ZH: "（已截断：原 %d 行，保留前 %d 行）", EN: "(truncated: %d lines total, kept first %d)"},
+		"exp.attachment":    {ZH: "📎 附件", EN: "📎 attachment"},
+		"exp.images":        {ZH: "（含 %d 张图片，未内嵌）", EN: "(%d image(s) not embedded)"},
+
 		// ---- /new ----
 		"new.failed":  {ZH: "新建对话失败: %s", EN: "failed to start new conversation: %s"},
 		"new.started": {ZH: "已开始新对话（上下文已清空）", EN: "new conversation started (context cleared)"},
+
+		// ---- /clear（里程碑 221）----
+		"clear.failed": {ZH: "清空失败: %s", EN: "clear failed: %s"},
+		"clear.done":   {ZH: "已清空当前会话（对话记录已删除，会话与设置保留）", EN: "current session cleared (records removed; session and settings kept)"},
 
 		// ---- /upload（外部文件上传，T8）----
 		"upload.usage":   {ZH: "用法: /upload <文件路径> [更多路径...]（目前支持文本类文件；工作区外也可）", EN: "usage: /upload <file-path> [more...] (text files only for now; outside workspace allowed)"},
@@ -226,6 +281,8 @@ func init() {
 		"ws.no_children":     {ZH: "当前工作区 %s 下没有可选的子目录。", EN: "no selectable subdirectories under current workspace %s."},
 		"ws.hint_cd":         {ZH: "  可直接用 /cd <相对或绝对路径> 切到别处。", EN: "  use /cd <relative-or-absolute-path> to go elsewhere."},
 		"ws.title":           {ZH: "选择工作区（当前:%s，↑↓ 选择，Enter 确认）:", EN: "select workspace (current: %s, ↑↓ to move, Enter to confirm):"},
+		"ws.recent_title":    {ZH: "最近用过的项目（↑↓ 选择，Enter 确认；要恢复某次对话请用 /last）:", EN: "recently used projects (↑↓ to move, Enter to confirm; use /last to restore a conversation):"},
+		"ws.current_mark":    {ZH: "←当前", EN: "← current"},
 		"ws.pick_num":        {ZH: "输入编号（回车跳过）: ", EN: "enter number (Enter to skip): "},
 		"ws.cancelled":       {ZH: "已取消", EN: "cancelled"},
 

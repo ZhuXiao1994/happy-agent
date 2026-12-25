@@ -313,6 +313,24 @@ cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 
 **只 kill 父进程不够**。`npm test` 之类的命令会派生一堆子进程，不杀进程树会留下僵尸。
 
+> **实现校正（里程碑 177 / 209）**：
+> - Windows 上**没有**用 `CREATE_NEW_PROCESS_GROUP`；实际是普通 `exec.Command`，
+>   超时后显式杀树（不能用 `exec.CommandContext`——它只 Kill 主进程，会把孙进程
+>   再孤儿化，详见 `acceptance/15` §…）。
+> - **首选 Job Object**（`internal/tools/job_windows.go`）：子进程启动后立即
+>   `AssignProcessToJobObject` 到带 `KILL_ON_JOB_CLOSE` 的作业，超时/取消时
+>   `TerminateJobObject`，内核整组终止、不枚举进程（毫秒级）。
+>   实测 `taskkill /T /F` 在 455 进程的机器上要 **5.5~9 秒**，同步等它既慢，
+>   又容易因超时预算不足而留孤儿。
+> - `taskkill /T /F /PID` 保留为**兜底**：Job 创建/分配失败（例如进程已在
+>   不允许嵌套作业的老式 Job 里）时使用，预算 10s。
+> - **输出临时目录**（里程碑 220）：Bash 的 stdout/stderr 落到一个隐藏临时目录
+>   （`.happy-bash-*`），候选顺序为 工作区 → 系统临时目录 → `~/.happy/tmp` →
+>   当前目录。全部不可写时把**每个候选各自的错误**一起返回。早期只有前三档
+>   （没有数据目录），在受限环境里三处都被拒，连只读命令都跑不了；而且只留
+>   最后一个错误，屏幕上只有 `mkdir .\happy-bash-...: Access is denied`，
+>   看不出另外两处为什么失败（用户截图）。
+
 ### 7.3 编码问题（Windows 特有）
 
 PowerShell 默认输出编码可能是 GBK/CP936。先尽量让子进程输出 UTF-8：

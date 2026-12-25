@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 )
 
 // Decision 是三态权限判定。
@@ -46,7 +47,12 @@ type Policy struct {
 }
 
 // Guard 基于工作区与边界判定路径。
+//
+// mu 保护 policy 里**运行时会变**的字段（ReadOnly 随 /mode 进出 plan 切换、
+// ExtraWritableDirs 随"本目录允许"增长）。判定发生在工具 goroutine、
+// 修改发生在 REPL goroutine，必须加锁（里程碑 206）。
 type Guard struct {
+	mu     sync.RWMutex
 	policy Policy
 	root   string // EvalSymlinks 后的根
 }
@@ -70,7 +76,57 @@ func NewGuard(p Policy) (*Guard, error) {
 func (g *Guard) Root() string { return g.root }
 
 // PolicyBoundary 返回当前边界档位（workspace | global）。
-func (g *Guard) PolicyBoundary() Boundary { return g.policy.Boundary }
+func (g *Guard) PolicyBoundary() Boundary {
+	if g == nil {
+		return BoundaryWorkspace
+	}
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	return g.policy.Boundary
+}
+
+// SetBoundary 更新边界档位（/perm global|workspace 切换时调用，并发安全）。
+//
+// 里程碑 220：Guard 的 policy 是**启动时**建好的，/perm 只改了 liveSession
+// 里的展示字段，判定侧一直用旧边界。真实症状：底栏已经写"权限：所有目录"，
+// Read / Bash 仍然报"在工作区外（当前边界为 workspace）"。
+//
+// 判定发生在工具 goroutine、切换发生在 REPL goroutine，必须与 PolicyBoundary /
+// Read / Write 用同一把锁。未知值按最保守的 workspace 处理。
+func (g *Guard) SetBoundary(b Boundary) {
+	if g == nil {
+		return
+	}
+	if b != BoundaryGlobal {
+		b = BoundaryWorkspace
+	}
+	g.mu.Lock()
+	g.policy.Boundary = b
+	g.mu.Unlock()
+}
+
+// SetReadOnly 更新"plan 强制只读"开关。
+//
+// 由 /mode 切换调用：进 plan 置 true，出 plan 恢复 false（docs/14 §3.2）。
+// 判定侧在 Write 里读它，必须与 SetReadOnly 用同一把锁。
+func (g *Guard) SetReadOnly(on bool) {
+	if g == nil {
+		return
+	}
+	g.mu.Lock()
+	g.policy.ReadOnly = on
+	g.mu.Unlock()
+}
+
+// ReadOnly 报告当前是否处于"强制只读"状态。
+func (g *Guard) ReadOnly() bool {
+	if g == nil {
+		return false
+	}
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	return g.policy.ReadOnly
+}
 
 // Write 判定一次写入操作是否允许。
 func (g *Guard) Write(path string) Decision {
@@ -78,6 +134,8 @@ func (g *Guard) Write(path string) Decision {
 	if err != nil {
 		return Deny
 	}
+	g.mu.RLock()
+	defer g.mu.RUnlock()
 	if g.policy.ReadOnly {
 		return Deny
 	}
@@ -91,7 +149,7 @@ func (g *Guard) Write(path string) Decision {
 	if g.policy.Boundary == BoundaryWorkspace {
 		return Deny
 	}
-	if g.isExtraWritable(abs) {
+	if g.isExtraWritableLocked(abs) {
 		return Allow
 	}
 	return Ask // 越界写：永不静默，yolo 也不能跳过
@@ -107,7 +165,10 @@ func (g *Guard) Read(path string) Decision {
 	if inRoot {
 		return Allow
 	}
-	if g.policy.Boundary == BoundaryWorkspace {
+	g.mu.RLock()
+	boundary := g.policy.Boundary
+	g.mu.RUnlock()
+	if boundary == BoundaryWorkspace {
 		return Deny
 	}
 	return Allow // global 边界：全盘可读
@@ -146,8 +207,9 @@ func hasDriveLetter(p string) bool {
 	return p[1] == ':'
 }
 
-// isExtraWritable 判断是否落在某个已授权可写目录内。
-func (g *Guard) isExtraWritable(abs string) bool {
+// isExtraWritableLocked 判断是否落在某个已授权可写目录内。
+// 调用方必须持有 g.mu 的读锁（Write 已持锁）。
+func (g *Guard) isExtraWritableLocked(abs string) bool {
 	labs := strings.ToLower(abs)
 	for _, d := range g.policy.ExtraWritableDirs {
 		rd := evalSymlinksForTarget(d)
@@ -160,8 +222,13 @@ func (g *Guard) isExtraWritable(abs string) bool {
 
 // GrantDir 记录一个可写目录（"本目录允许"）。
 func (g *Guard) GrantDir(dir string) {
+	if g == nil {
+		return
+	}
 	abs, _ := filepath.Abs(dir)
+	g.mu.Lock()
 	g.policy.ExtraWritableDirs = append(g.policy.ExtraWritableDirs, abs)
+	g.mu.Unlock()
 }
 
 // evalSymlinksForTarget 对目标求符号链接；目标不存在时对最近存在的祖先求值

@@ -79,6 +79,14 @@ const (
 | `workspace`（默认） | 工作区内 | 工作区内（增删改查全部直接允许） |
 | `global` | **全盘可读**（含所有磁盘） | **全盘可写**（除系统保护目录，§3.6） |
 
+> **运行时切换必须同步到判定层**（里程碑 220）：`/perm` 改的不只是底栏显示——
+> `liveSession.SetBoundary` 会先更新展示字段，再回调 `perm.Guard.SetBoundary`
+> （Guard 内同一把锁保护 `Policy.Boundary`，与 Read/Write 并发安全）。
+> 工作区重建（`/cd`、`/last`）时 `buildWorkspace` 读的是**当前**边界而不是启动参数。
+> 早期实现只改了 `liveSession.boundary`，Guard 仍拿启动时的 `--boundary`，于是
+> 底栏写"所有目录"，Read/Bash 却仍报"在工作区外（当前边界为 workspace）"
+> （用户实测：读 `C:\Users\94438\Documents\小说` 被拒）。
+
 **所有文件工具都受此边界约束。** 边界是硬线：越界读写在 `workspace` 下直接 Deny；`global` 下除系统保护目录外全部放行。**系统保护目录在两种边界下都永久 Deny。**
 
 > 底栏常驻显示当前边界：`权限：当前目录`（workspace）/ `权限：所有目录`（global）。

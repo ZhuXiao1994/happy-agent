@@ -51,6 +51,28 @@ func TestParseModelCaps_AltFieldNames(t *testing.T) {
 	}
 }
 
+// OpenRouter / openkodo 风格：context_length 在顶层，top_provider 下也有一份。
+func TestParseModelCaps_TopProviderNested(t *testing.T) {
+	body := []byte(`{"data":[
+	  {"id":"openkodo-m","context_length":1000000,"top_provider":{"context_length":1000000,"max_completion_tokens":65536}},
+	  {"id":"nested-only","top_provider":{"context_length":200000}}
+	]}`)
+	caps, err := parseModelCaps(body)
+	if err != nil {
+		t.Fatalf("parse err: %v", err)
+	}
+	m := map[string]ModelCaps{}
+	for _, c := range caps {
+		m[c.ID] = c
+	}
+	if m["openkodo-m"].ContextLimit != 1000000 {
+		t.Errorf("openkodo-m 应解析 1000000，实得 %d", m["openkodo-m"].ContextLimit)
+	}
+	if m["nested-only"].ContextLimit != 200000 {
+		t.Errorf("应兼容 top_provider.context_length，实得 %d", m["nested-only"].ContextLimit)
+	}
+}
+
 // 纯字符串数组（无容量）应解析出 ID、ContextLimit=0，不报错。
 func TestParseModelCaps_FlatArrayFallback(t *testing.T) {
 	body := []byte(`["m1","m2"]`)

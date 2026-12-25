@@ -23,12 +23,14 @@
 | `session` | 会话持久化（JSONL）、快照、undo 索引、清理策略 | `store.go`、`snapshot.go`、`sessionclean.go` |
 | `repomap` | 符号地图（tree-sitter 可选；无则降级），注入 system prompt | `map.go`、`parser.go` 等 |
 | `prompt` | system prompt 中间块组装、构建环境探测 | `build.go`、`buildenv.go` |
-| `config` | 配置加载/合并、provider 增删改、MCP env 解析、原子写 | `config.go`、`save.go` |
+| `config` | 配置加载/合并、provider 增删改、模型列表本地缓存、MCP env 解析、原子写 | `config.go`、`save.go`、`modelcache.go` |
 | `mcp` | MCP 客户端（JSON-RPC over stdio）、工具桥接 | `client.go`、`bridge.go`、`proc.go` |
 | `pojia` | 破甲：guard、状态持久化、文本组装（文案见 `pojia-impl.md`） | `guard.go`、`state.go`、`text.go` |
 | `i18n` | 界面文案表、`T`/`Tf`/`SetLang` | `strings.go` |
 | `logx` | 结构化 JSON 文件日志、滚动、`HAPPY_LOG` 级别 | `logx.go`、`sleep.go` |
 | `tui` | 自写 REPL + 备用屏渲染 + 逐键读行（非 Bubble Tea） | 见 §2 |
+
+> 装配与宿主层在 `cmd/happy/`：`main.go`（启动装配）、`live.go`（`liveSession` 边界）、`mcpmanager.go`、`export.go`、`undo.go`、`doctor.go`，以及 **Web 宿主** `web.go` + `webui/`（`go:embed`，零依赖，详查 `docs/design/20-gui-options.md`）。
 
 > `01-architecture.md §3` 里列出的 `planner.go`、`lenient.go`、`registry.go`、
 > `discover.go`、`session/dir.go`、`tui/app.go`/`update.go`/`view.go`、`comp/*`
@@ -90,23 +92,25 @@ run(args)  [cmd/happy/main.go]  ← 总装配入口，分 6 个阶段（详见�
         middle := prompt.Build(Env{...}); +repomap（非 plan 且开启时）
         system := pojia.BuildText(pojiaState, middle)
         cost/budget/store 准备；[--last] store.LoadRecords 恢复历史
-  【阶段6】分两条路：
+  【阶段6】分三条路：
         ├─ single != ""  → 单次任务：core.NewSession(Run/RunGoal) → renderEvent → 收尾落盘 → return
+        ├─ --web / web   → Web 宿主：构造 liveSession + webHost（接管 Approver 与 EventSink）→ 127.0.0.1 HTTP/SSE → web.Serve()
         └─ 否则          → REPL：构造 liveSession + 注入回调 + tui.New(live) → repl.Loop()
 ```
 
-### 3.1 两条运行路径的区别（重要）
+### 3.1 三条运行路径的区别（重要）
 
-| 维度 | 单次任务（有任务文本） | REPL（无任务文本） |
-|---|---|---|
-| 会话对象 | 直接 `core.NewSession`，跑完即弃 | `liveSession` 持有一个可重建的 `core.Session` |
-| 事件渲染 | `renderEvent(w, e)`（纯文本到 stdout） | `repl.EventSink()`（TUI 渲染）+ `live.RecordToolEvent`（落盘） |
-| 交互 | 无 | alt-screen 逐键 / 主屏逐键 / bufio 降级 |
-| 打断 | Ctrl+C 直接退出 | 一次取消当前 turn，两次退出 |
-| 会话记录 | 手动 recSink 即时落盘 | `liveSession` + `session.Writer` |
+| 维度 | 单次任务（有任务文本） | TUI REPL（默认） | Web 宿主（`--web` / `web`） |
+|---|---|---|---|
+| 会话对象 | 直接 `core.NewSession`，跑完即弃 | `liveSession` 持可重建 `core.Session` | 同 REPL，复用同一 `liveSession` 与全部回调 |
+| 事件渲染 | `renderEvent(w, e)`（纯文本到 stdout） | `repl.EventSink()`（TUI）+ `RecordToolEvent` | `webHost.eventSink`（SSE JSON）+ `RecordToolEvent` |
+| 权限审批 | Auto / Deny / Console | `repl`（屏幕内确认框） | `webHost.Approve`（前端弹窗异步往返） |
+| 交互 | 无 | alt-screen 逐键 / 主屏 / bufio 降级 | 浏览器单页（项目树、三主题、提问/回复独立上下文勾选） |
+| 打断 | Ctrl+C 直接退出 | 一次取消当前 turn，两次退出 | 前端停止按钮 / `Esc` / 终端 Ctrl+C（两次优雅退出） |
+| 会话记录 | 手动 recSink 即时落盘 | `liveSession` + `session.Writer` | 同 REPL（退出经 `web.Shutdown()` 正常走 `defer Close()`） |
 
-> **两条渲染路径是独立的**：改事件展示时，`renderEvent`（单次）和 `repl.EventSink`（REPL）
-> 都要动——历史上多次踩"只改一条"的坑。
+> **三条渲染路径是独立的**：改事件展示时，`renderEvent`（单次）、`repl.EventSink`（TUI）与 `webEventFromCore`（Web，见 `cmd/happy/web.go`）
+> 都要检查——测试 `rendercov_test.go` 与 `web_test.go:TestWebEventFromCoreCoversAll11Kinds` 分别守卫单次与 Web 覆盖。
 
 ---
 
@@ -185,7 +189,8 @@ type Session interface { Run(ctx, text) core.TurnResult; Mode() string; Boundary
 - **provider 流**：`openai/client.go` 起 goroutine 读 SSE，经 channel 回传 Delta；`streamIdleTimeout`（90s）兜底。
 - **Bash**：`internal/tools/bash.go` 起 goroutine `cmd.Wait()` + 超时 `taskkill /T` 杀进程树。
 - **spinner**：`tui/spinner.go` 独立 ticker goroutine 画加载动画。
-- **Ctrl+C**：`run()` 装 `signal.Notify`；`liveSession.CancelTurn()` 第一次取消当前 turn，第二次退进程。
+- **Web 宿主**（`--web`）：`http.Server`（每 SSE 连接独立协程写事件 + 20s 心跳）+ `startTurn` 单回合工作协程（`h.running` 互斥，同一时刻只跑一轮）+ `Approve` 阻塞等前端 `POST /api/approve` 通道。
+- **Ctrl+C**：`run()` 装 `signal.Notify`；`liveSession.CancelTurn()` 第一次取消当前 turn，第二次退进程（Web 模式走 `web.Shutdown()` 优雅收尾）。
 
 `-race` 全量通过（见 `15-acceptance.md §6.4`）。
 
@@ -202,5 +207,7 @@ type Session interface { Run(ctx, text) core.TurnResult; Mode() string; Boundary
 | 改权限规则 | `internal/perm/guard.go`（路径）、`command.go`（命令）、`pipeline.go`（管道/重定向） |
 | 改配置项 | `internal/config/config.go`（加载/合并）+ `save.go`（原子写、provider 增删） |
 | 改 TUI 渲染 | `internal/tui/screen.go`（备用屏）/ `repl.go`（主屏、命令流） |
+| 改 Web 后端 / API / 上下文勾选 | `cmd/happy/web.go`（路由、SSE、审批、项目树、`tok/s`、`webRound`）+ `cmd/happy/web_test.go` |
+| 改 Web 前端页面 / 样式 / 主题 | `cmd/happy/webui/{index.html,assets/style.css,assets/app.js,assets/md.js}`（详见 `docs/design/20-gui-options.md`） |
 | 改日志 | `internal/logx/`；事件→日志在 `cmd/happy/main.go logEvent` + `tui/repl.go logEvent`（两处！） |
 | 改 provider 协议 | `internal/llm/openai/client.go`（SSE/重试/超时）、`models.go`（拉模型列表/能力探测） |

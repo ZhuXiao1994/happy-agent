@@ -4,6 +4,8 @@ import (
 	"context"
 	"strings"
 	"testing"
+
+	"happy-agent/internal/i18n"
 )
 
 // 唯一前缀应解析出规范命令名（供自动补全）。
@@ -46,12 +48,63 @@ func TestCommandSuggestionsNonSlash(t *testing.T) {
 	}
 }
 
-// 别名精确匹配解析到规范名（/q → /quit）。
+// 别名精确匹配解析到规范名（/q、/exit → /quit）。
 func TestCommandSuggestionsAlias(t *testing.T) {
-	_, got := commandSuggestions("/q")
-	// /q 既是 /quit 的别名，又可能前缀命中别的？这里应解析为 /quit。
-	if got != "/quit" {
+	if _, got := commandSuggestions("/q"); got != "/quit" {
 		t.Errorf("/q 应解析为 /quit，实得 %q", got)
+	}
+	// /exit 不以任何规范名为前缀，只能靠"精确等于别名"解析。
+	if _, got := commandSuggestions("/exit"); got != "/quit" {
+		t.Errorf("/exit 应解析为 /quit，实得 %q", got)
+	}
+}
+
+// 里程碑 214：别名不参与前缀联想。
+//
+// 用户实测：输入 /ex 后候选里冒出 /quit（因为 /quit 有别名 /exit），
+// 两者公共前缀塌到 "/"，Tab 变成空操作——"补全没反应"。
+// 现在 /ex 只联想 /export，/quit 必须靠精确别名（/exit）或完整名才能用。
+func TestCommandSuggestionsAliasNotPrefixMatched(t *testing.T) {
+	matches, resolved := commandSuggestions("/ex")
+	if resolved != "/export" {
+		t.Errorf("/ex 应唯一解析为 /export，实得 %q", resolved)
+	}
+	joined := strings.Join(matches, "\n")
+	if strings.Contains(joined, "/quit") {
+		t.Errorf("/ex 不应联想到 /quit（别名 /exit 不参与前缀匹配），实得:\n%s", joined)
+	}
+	if !strings.Contains(joined, "/export") {
+		t.Errorf("/ex 应命中 /export，实得:\n%s", joined)
+	}
+	// /exi 只命中别名 /exit 的前缀，但不是精确别名 → 不做任何联想。
+	if m, r := commandSuggestions("/exi"); len(m) != 0 || r != "" {
+		t.Errorf("/exi 不应联想（别名不参与前缀），实得 %v %q", m, r)
+	}
+}
+
+// 别名仍然可以精确敲（不参与联想，但能执行）：/exit 就是退出。
+func TestLoopAliasStillExecutes(t *testing.T) {
+	fs := &fakeSession{mode: "default", boundary: "workspace"}
+	r, out := newTestREPL(fs, "/exit\n")
+	if err := r.Loop(context.Background()); err != nil {
+		t.Fatalf("Loop 返回错误: %v", err)
+	}
+	if strings.Contains(stripANSI(out.String()), "未知命令") {
+		t.Errorf("/exit 应作为 /quit 执行，实际:\n%s", stripANSI(out.String()))
+	}
+}
+
+// 里程碑 214：别名不再参与前缀联想，/help 必须把别名标出来——
+// 否则 /exit、/q、/h 就成了只有内部人才知道的暗号。
+func TestHelpShowsAliases(t *testing.T) {
+	i18n.SetLang("zh")
+	defer i18n.SetLang("zh")
+	h := helpText()
+	if !strings.Contains(h, "/exit") || !strings.Contains(h, "/q") {
+		t.Errorf("/help 应标出 /quit 的别名 /exit /q，实际:\n%s", h)
+	}
+	if !strings.Contains(h, "别名") {
+		t.Errorf("/help 应带别名提示，实际:\n%s", h)
 	}
 }
 

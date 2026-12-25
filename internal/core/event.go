@@ -185,4 +185,4 @@ func textDoneEvent(turn int, text string) Event {
 //
 // 里程碑 167：REPL 原来丢弃 Run 的返回值，这段提示在交互模式下根本看不到。
 // 用同一个常量，就不会出现"改了措辞但识别不到"的错位。
-const BashChangeHeader = "（下面这些是 Bash 命令改的——它不经过快照，/undo 回滚不了：）"
+const BashChangeHeader = "（Bash 执行期间工作区里这些文件发生了变化；它们不经过快照，/undo 回滚不了。注意：可能包含后台进程写入，不一定都是这条命令改的：）"

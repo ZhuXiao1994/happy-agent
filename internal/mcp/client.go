@@ -199,7 +199,19 @@ func (t *stdioTransport) Close() error {
 	var err error
 	if t.cmd.Process != nil {
 		killTree(t.cmd)
-		_, err = t.cmd.Process.Wait()
+		// Process.Wait 没有 context 版本；taskkill 超时放弃后，进程可能
+		// 还没退出（高负载/杀软扫描时实测可拖到 40s）。这里再套一层
+		// 3s 上限，避免 Connect 失败路径把整个启动/测试卡住。
+		done := make(chan error, 1)
+		go func() {
+			_, werr := t.cmd.Process.Wait()
+			done <- werr
+		}()
+		select {
+		case err = <-done:
+		case <-time.After(3 * time.Second):
+			err = fmt.Errorf("等待 MCP server 进程退出超时")
+		}
 	}
 	return err
 }

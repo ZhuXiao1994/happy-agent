@@ -95,6 +95,7 @@ func (s *Store) Ensure(workspace string) error {
 type Writer struct {
 	store *Store
 	id    string
+	path  string     // 会话 JSONL 的绝对路径（/export 读取已落盘记录用）
 	mu    sync.Mutex // 保护 file 写入：sink 可能在别的 goroutine 里调 Append
 	file  *os.File
 	entry IndexEntry
@@ -108,13 +109,15 @@ func (s *Store) NewSession(workspace, model string) (*Writer, error) {
 	now := time.Now()
 	id := fmt.Sprintf("%s-%s", now.Format("20060102-150405"), randSuffix())
 	name := id + ".jsonl"
-	f, err := os.OpenFile(filepath.Join(s.sessionsDir(), name), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	path := filepath.Join(s.sessionsDir(), name)
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
 	if err != nil {
 		return nil, err
 	}
 	w := &Writer{
 		store: s,
 		id:    id,
+		path:  path,
 		file:  f,
 		entry: IndexEntry{
 			ID: id, File: name, CreatedAt: now.Format(time.RFC3339),
@@ -125,8 +128,50 @@ func (s *Store) NewSession(workspace, model string) (*Writer, error) {
 	return w, nil
 }
 
+// OpenSession 以**追加**方式重新打开一个已存在的会话（/last 切回历史会话用）。
+//
+// 与 NewSession 的区别：
+//   - 不新建文件、不写 meta 记录，沿用索引里的条目（Turns 继续累加、标题不变）；
+//   - 之后 Append 的记录直接写进同一个 JSONL。
+//
+// 这一点很重要：如果"切换回某个会话"却另开一个新文件，会话就被劈成两半，
+// /export 只导得出最新那段，用户也搜不到之前的内容（里程碑 215）。
+func (s *Store) OpenSession(entry IndexEntry) (*Writer, error) {
+	if entry.ID == "" || entry.File == "" {
+		return nil, fmt.Errorf("会话条目缺少 id 或文件名")
+	}
+	path := filepath.Join(s.sessionsDir(), entry.File)
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	if err != nil {
+		return nil, err
+	}
+	return &Writer{store: s, id: entry.ID, path: path, file: f, entry: entry}, nil
+}
+
 // ID 返回会话 id。
 func (w *Writer) ID() string { return w.id }
+
+// Records 读取本会话**已落盘**的全部记录（/export 用）。
+//
+// 不关闭文件：Append 是即时写（O_APPEND + 直接 Write，无用户态缓冲），
+// 已完成的记录都能立刻读到。正在执行中的 turn 的最后一条 assistant 记录
+// 可能还没写（它在 Run 返回后才落盘），导出时如实反映即可。
+func (w *Writer) Records() ([]Record, error) {
+	if w == nil {
+		return nil, fmt.Errorf("会话未记录")
+	}
+	w.mu.Lock()
+	path := w.path
+	w.mu.Unlock()
+	if path == "" {
+		return nil, fmt.Errorf("会话文件路径未知")
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	return parseRecords(data), nil
+}
 
 // Append 追加一条记录并落盘。
 // Append 追加一条记录。
@@ -146,6 +191,68 @@ func (w *Writer) Append(r Record) error {
 	}
 	if _, err := w.file.Write(append(b, '\n')); err != nil {
 		return err
+	}
+	return nil
+}
+
+// Clear 清空本会话已落盘的全部内容，但保留会话 id 与文件本身（/clear 用）。
+//
+// 做法：截断 JSONL，写回一条新的 meta 记录（模型/工作区/时间）把文件“重新开张”；
+// 索引里的轮次与标题清零、updatedAt 置为现在，并立即写回索引——这样同一个进程里
+// 紧接着执行 /sessions 就能看到这条会话已是 0 轮/无标题，而不是等退出才刷新。
+//
+// 与 /new 的区别：/new 另开一个新会话文件，旧对话仍留在磁盘上可 resume；
+// /clear 是**原地清空**，旧内容不保留。文件仍是同一个（id 不变），后续记录继续追加。
+func (w *Writer) Clear() error {
+	if w == nil {
+		return fmt.Errorf("会话未记录")
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.path == "" {
+		return fmt.Errorf("会话文件路径未知")
+	}
+	if w.file == nil {
+		return fmt.Errorf("会话文件已关闭")
+	}
+	now := time.Now()
+	ws := ""
+	if w.store != nil {
+		ws = w.store.ReadMeta().Workspace
+	}
+	rec := Record{T: "meta", Model: w.entry.Model, Cwd: ws, At: now.Format(time.RFC3339)}
+	b, err := json.Marshal(rec)
+	if err != nil {
+		return err
+	}
+	// 不能对 O_APPEND 句柄直接 Truncate：Windows 上 O_APPEND 的句柄没有
+	// FILE_WRITE_DATA，SetEndOfFile 会返回 Access is denied（实测）。
+	// 关掉、按 O_TRUNC 重建写回 meta，再以 O_APPEND 重新打开供后续 Append。
+	if w.file != nil {
+		_ = w.file.Close()
+		w.file = nil
+	}
+	f, err := os.OpenFile(w.path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(append(b, '\n')); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	af, err := os.OpenFile(w.path, os.O_WRONLY|os.O_APPEND, 0o644)
+	if err != nil {
+		return err
+	}
+	w.file = af
+	w.entry.Turns = 0
+	w.entry.Title = ""
+	w.entry.UpdatedAt = now.Format(time.RFC3339)
+	if w.store != nil {
+		return w.store.upsertIndex(w.entry)
 	}
 	return nil
 }
@@ -170,6 +277,12 @@ func (w *Writer) NoteTurn(title string) {
 		w.entry.Title = truncateRunes(title, 40)
 	}
 	w.entry.UpdatedAt = time.Now().Format(time.RFC3339)
+	// 立即落索引：/last、/sessions 在进程还没退出时也要看到最新轮次，
+	// 否则会话被强杀（或长任务中途查看）时索引还停在 1 轮/旧标题。
+	// 原来只在 Close 时写，用户实测 /last 菜单显示的是旧元数据。
+	if w.store != nil {
+		_ = w.store.upsertIndex(w.entry)
+	}
 }
 
 // Close 关闭并更新索引。
@@ -376,6 +489,11 @@ func (s *Store) LoadRecords(entry IndexEntry) ([]Record, error) {
 	if err != nil {
 		return nil, err
 	}
+	return parseRecords(data), nil
+}
+
+// parseRecords 把 JSONL 内容解析成记录；损坏行跳过（docs/08 §1.5）。
+func parseRecords(data []byte) []Record {
 	lines := strings.Split(string(data), "\n")
 	var out []Record
 	for _, l := range lines {
@@ -385,11 +503,11 @@ func (s *Store) LoadRecords(entry IndexEntry) ([]Record, error) {
 		}
 		var r Record
 		if err := json.Unmarshal([]byte(l), &r); err != nil {
-			continue // 跳过损坏行（docs/08 §1.5）
+			continue
 		}
 		out = append(out, r)
 	}
-	return out, nil
+	return out
 }
 
 // FindByPrefix 按 id 前缀查找会话。

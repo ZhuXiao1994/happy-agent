@@ -45,6 +45,10 @@ func TestMCPCrashDoesNotHang(t *testing.T) {
 	// mock provider：第一轮要求调用工具，第二轮给出答案
 	var calls int32
 	mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if isModelsProbe(r) {
+			http.NotFound(w, r)
+			return
+		}
 		n := atomic.AddInt32(&calls, 1)
 		w.Header().Set("Content-Type", "text/event-stream")
 		if n == 1 {
@@ -102,6 +106,10 @@ func TestDeniedWriteDoesNotCrash(t *testing.T) {
 
 	var calls int32
 	mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if isModelsProbe(r) {
+			http.NotFound(w, r)
+			return
+		}
 		n := atomic.AddInt32(&calls, 1)
 		w.Header().Set("Content-Type", "text/event-stream")
 		if n == 1 {

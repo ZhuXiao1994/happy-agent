@@ -45,12 +45,35 @@ type Session interface {
 	RecordError() error
 	// Sessions 列出可恢复的会话（docs/08 §1.5）
 	Sessions() []SessionInfo
-	// NewSession 清空当前对话、就地开新对话（/new）。
+	// NewSession 清空当前对话、就地开新会话（/new）。
 	NewSession() error
+	// ClearSession 原地清空当前会话的对话内容（/clear，里程碑 221）：
+	// 清内存历史、清当前会话文件里已落盘的内容、重置会话统计；
+	// 会话 id/文件不变，工作区与模式/权限/模型等设置不变。
+	// 与 /new 的区别：/new 另开新会话文件，旧对话仍可在历史里找到。
+	ClearSession() error
 	// DeleteSessions 按 id 前缀删除历史会话，返回实际删除的 id 列表。
 	DeleteSessions(prefixes []string) ([]string, error)
 	// Resume 按 id 前缀恢复会话
 	Resume(prefix string) error
+	// RecentSessions 返回跨全部工作区、最近有内容更新的会话（/last，最多 limit 条）。
+	RecentSessions(limit int) ([]RecentSessionInfo, error)
+	// SwitchSession 切到指定工作区里的指定会话（/last 选中之后）。
+	//
+	// 与 SwitchWorkspace 的区别：不清空对话、不新开文件——按需重建工作区、
+	// 以追加方式打开那个会话文件、载入历史，之后接着聊在同一条记录里。
+	SwitchSession(workspace, id string) error
+	// ContextTokens 返回当前会话历史的大致 token 数（底栏"上下文"用）。
+	ContextTokens() int
+	// RecentDialog 返回当前会话最近 limit 条"有文本"的对话，供 /last 切回后回放。
+	RecentDialog(limit int) []ConversationLine
+	// SessionID 返回当前会话 id（/export 头部展示用）。
+	SessionID() string
+	// ExportRecords 返回当前会话的完整记录（/export 用）。
+	//
+	// 实现应优先取会话存储里的 JSONL 记录——它包含上下文压缩之前的完整对话；
+	// 没有记录（禁用落盘/写入失败）时回退内存历史。
+	ExportRecords() ([]ExportRecord, error)
 	// SetGoalObjective 设定 goal 判据（docs/14 §4.2）
 	SetGoalObjective(obj string)
 	// Lang 返回当前界面语言（zh/en）。
@@ -102,6 +125,11 @@ type Session interface {
 	// 已按规则过滤隐藏目录 / .git / .happy；返回的 Path 是全绝对路径，
 	// Name 是目录名（展示用）。没有子目录时返回空切片而非错误。
 	WorkspaceChildren() ([]WorkspaceEntry, error)
+	// RecentWorkspaces 列出"最近用过的项目"（/workspace 无参菜单，里程碑 216）。
+	//
+	// 与会话无关：它只回答"我在哪些目录里干过活"，按最后活动倒序、按路径去重，
+	// 工作区目录已不存在的自动跳过。要恢复某次**对话**请用 /last。
+	RecentWorkspaces(limit int) ([]WorkspaceEntry, error)
 	// SwitchWorkspace 在运行时切换工作区（/cd、/workspace 共用，T5）。
 	//
 	// path 支持相对当前工作区与绝对路径；实现方负责校验存在且是目录、规范化成
@@ -124,10 +152,14 @@ type WorkspaceInfo struct {
 	Name string // 末级目录名（展示用，如 "happy-agent"）
 }
 
-// WorkspaceEntry 是 /workspace 菜单里的一项（一级子目录，T5）。
+// WorkspaceEntry 是 /workspace 菜单里的一项。
 type WorkspaceEntry struct {
 	Name string // 目录名（展示用）
 	Path string // 绝对路径（切换用）
+	// Updated 是该工作区最后一次活动（"12-16 11:46"）；列子目录兜底时为空（里程碑 216）。
+	Updated string
+	// Sessions 是该工作区下的会话条数；列子目录兜底时为 0（里程碑 216）。
+	Sessions int
 }
 
 // MCPStatus 是一个 MCP server 的状态快照（/mcp 列表用，T4）。
@@ -184,11 +216,18 @@ type ProviderEntry struct {
 	Model       string
 	BaseURL     string
 	KeyEnv      string
-	APIKey      string // 仅新增时从交互输入携带；列表展示时为空
-	HasKey      bool   // 是否已配置 key（明文或环境变量可解析到）
-	Current     bool   // 是否为当前使用的 provider
-	Disabled    bool   // 是否已禁用
-	ContextSize int    // 上下文窗口（>0 时写入 config；由 /models 探针自动获取）
+	APIKey      string   // 仅新增时从交互输入携带；列表展示时为空
+	HasKey      bool     // 是否已配置 key（明文或环境变量可解析到）
+	Current     bool     // 是否为当前使用的 provider
+	Disabled    bool     // 是否已禁用
+	ContextSize int      // 上下文窗口（>0 时写入 config；由 /models 探针自动获取）
+	Models      []string // 已缓存的可用模型列表（设置/刷新时写入，切换时零延迟读取）
+}
+
+// modelCacheSession 是 Session 的可选扩展接口：支持读取按供应商缓存的模型列表，
+// 使 TUI `/model` 优先直接读缓存而非每次都阻塞请求网关。
+type modelCacheSession interface {
+	CachedModels(provider string) ([]string, bool)
 }
 
 // ModelStatusInfo 是 /model 命令的展示数据。
@@ -226,11 +265,32 @@ type SessionInfo struct {
 	Turns   int
 }
 
+// RecentSessionInfo 是 /last 列表的一项（跨工作区，里程碑 215）。
+type RecentSessionInfo struct {
+	ID        string
+	Title     string
+	Workspace string // 该会话所属工作区绝对路径
+	Updated   string // 展示用 MM-DD HH:MM
+	Turns     int
+}
+
+// ConversationLine 是 /last 切回会话后回放的一行对话（里程碑 217）。
+type ConversationLine struct {
+	Role string // "user" / "assistant"
+	Text string
+}
+
 // REPL 是交互式终端。
 type REPL struct {
 	Sess   Session
 	Banner string
 	Model  string
+
+	// BannerFn 可选：重画欢迎页时用它取**当前**信息（工作区/分支/模型可能已经变了）。
+	//
+	// 里程碑 219：/new、/last 之后要"清对话但保留欢迎页"。启动时那份 Banner 是
+	// 死字符串，切过工作区就过期了，所以这里允许运行时重新生成；为 nil 时退回 Banner。
+	BannerFn func() string
 
 	// awaitGoalCriteria：/mode goal 后等待用户给出判据
 	awaitGoalCriteria bool
@@ -241,7 +301,21 @@ type REPL struct {
 
 	// menuFn 可替换"↑↓ 菜单"的实现，供测试注入（逐键菜单无法在测试环境跑）。
 	// 为 nil 时用平台默认 selectMenu。
+	//
+	// 约定：返回 (-1, false) 表示"用户取消（Esc）"；返回 (0, false) 表示
+	// "菜单不可用，请退回数字选择"。两者后果不同，见菜单取消的处理（里程碑 219）。
 	menuFn func(title string, options []string, def int) (int, bool)
+
+	// menuCancelled 记录"上一条菜单是不是被用户主动取消"。
+	//
+	// 里程碑 219 修 bug：菜单 Esc 取消后，调用方原本会继续打"输入编号"并 readAnswer，
+	// 把用户紧接着敲的 `/quit` 当成编号读走 —— 表现为"要按两次 /quit 才退出"。
+	// 现在取消后，本次命令里紧随其后的 readAnswer 直接返回"已取消"，不再消费输入。
+	menuCancelled bool
+
+	// quietMenu 为 true 时，selectMenu 选中后不回显选项文本。
+	// /last 用它：它自己会打"工作区已切换 …"的完整结果，再回显一遍选项是重复噪声。
+	quietMenu bool
 
 	// loadingStop 非 nil 时表示当前有一轮正在等模型首个事件，
 	// 事件 sink 收到第一个可见事件就调用它把 loading 行擦掉。
@@ -263,14 +337,101 @@ type REPL struct {
 
 	out *bufio.Writer
 	in  *bufio.Reader
+
+	// consoleApproverImpl 是非备用屏下的直写审批器（惰性创建，见 approval.go）。
+	consoleApproverImpl *ConsoleApprover
 }
 
 // menu 调用可注入的菜单实现；未注入则用平台 selectMenu。
 func (r *REPL) menu(title string, options []string, def int) (int, bool) {
 	if r.menuFn != nil {
-		return r.menuFn(title, options, def)
+		idx, ok := r.menuFn(title, options, def)
+		// 测试注入的约定：(-1, false) = 用户取消，(0, false) = 菜单不可用。
+		r.menuCancelled = !ok && idx < 0
+		return idx, ok
 	}
-	return r.selectMenu(title, options, def)
+	idx, ok, canceled := r.selectMenu(title, options, def)
+	r.menuCancelled = canceled
+	return idx, ok
+}
+
+// menuQuiet 同 menu，但**不在输出区回显选中项**（里程碑 217）。
+//
+// /last 的流程是"选中 → 打一行更完整的切换结果 → 回放该会话最近的对话"，
+// 若菜单还按老规矩把选项原文再回显一遍，屏幕上会先冒出 `1) C:\...` 这一坨
+// （长路径还会折行错位），既重复又把真正的结果挤到后面（用户实测反馈）。
+func (r *REPL) menuQuiet(title string, options []string, def int) (int, bool) {
+	if r.menuFn != nil {
+		idx, ok := r.menuFn(title, options, def)
+		r.menuCancelled = !ok && idx < 0
+		return idx, ok
+	}
+	r.quietMenu = true
+	defer func() { r.quietMenu = false }()
+	idx, ok, canceled := r.selectMenu(title, options, def)
+	r.menuCancelled = canceled
+	return idx, ok
+}
+
+// bannerText 返回当前应显示的欢迎页文本：优先 BannerFn 的"刷新版",
+// 未注入时退回启动时那份 Banner。
+//
+// strings.TrimSpace 判空是为了：BannerFn 返回空（例如信息取不到）时
+// 不要用空横幅把启动那份也顶掉。
+func (r *REPL) bannerText() string {
+	if r.BannerFn != nil {
+		if s := r.BannerFn(); strings.TrimSpace(s) != "" {
+			return s
+		}
+	}
+	return r.Banner
+}
+
+// resetScreen 清空**对话区**（保留欢迎页），让 /new、/last 之后屏幕上只剩"新的开始"。
+//
+// 里程碑 218 第一版把欢迎页也一起清了，用户当场纠正：
+// **"清屏是清理对话，不是什么都清理掉"**——顶部那张卡（工作区/分支/模型）
+// 是身份信息，每次都要看得见；该清的是上一段对话。
+func (r *REPL) resetScreen() {
+	banner := r.bannerText()
+	if r.scr != nil {
+		r.scr.clearOutput()
+		if banner != "" {
+			r.scr.write(strings.TrimRight(banner, "\n") + "\n")
+		}
+		r.scr.Render()
+		return
+	}
+	if r.interactive {
+		// 非备用屏（老式主屏）没法只清一部分：清整屏并把光标回左上角，再补回欢迎页。
+		// 管道/测试场景（interactive=false）不动，免得往输出里灌控制字符。
+		fmt.Fprint(r.out, "\x1b[2J\x1b[H")
+		if banner != "" {
+			fmt.Fprint(r.out, banner)
+			if !strings.HasSuffix(banner, "\n") {
+				fmt.Fprint(r.out, "\n")
+			}
+		}
+		r.out.Flush()
+	}
+}
+
+// afterSessionLoad 是"换了一条会话"之后的统一收尾（/new、/resume、/last 共用）：
+// 清屏 → 打一行结果 → 回放该会话最近的对话 → 按新会话刷新底栏。
+//
+// 里程碑 218：只清模型上下文、不清屏幕是不够的——上一段对话的文字还在眼前，
+// 用户会认为"没清/没切"。清屏后再打结果，顺序也符合直觉（先结论、后内容）。
+func (r *REPL) afterSessionLoad(header string) {
+	r.resetScreen()
+	if header != "" {
+		fmt.Fprintln(r.out, style.FG(style.Accent, header))
+	}
+	r.printRecentDialog()
+	r.bar.ContextUsed = r.Sess.ContextTokens()
+	r.bar.TokPerSec = 0
+	r.syncBarStatic()
+	r.drawBar()
+	r.out.Flush()
 }
 
 // New 创建 REPL。
@@ -402,8 +563,13 @@ func (r *REPL) EventSink() func(core.Event) {
 				streaming = false
 			}
 			lastTool = e.ToolStart.Name
-			r.emitf("%s %s\n",
-				style.FG(style.Tool, "●"), style.FG(style.Tool, e.ToolStart.Name))
+			// 工具名之后带上"目标"（Bash 命令 / 文件路径 / 匹配模式）。
+			// 里程碑 206：原来只有 "● Bash"，用户完全看不到执行了什么。
+			head := style.FG(style.Tool, "● "+e.ToolStart.Name)
+			if detail := ToolArgsSummary(e.ToolStart.Name, e.ToolStart.Args); detail != "" {
+				head += "  " + style.FG(style.Muted, detail)
+			}
+			r.emit(head + "\n")
 
 		case core.EvToolEnd:
 			mark := style.FG(style.Accent, "✓")
@@ -418,6 +584,10 @@ func (r *REPL) EventSink() func(core.Event) {
 			}
 			_ = lastTool
 			r.emitf("  %s %s\n", mark, summary)
+			// 有限输出预览：Bash 的结果、以及任何失败结果的前几行。
+			for _, line := range ToolOutputPreview(e.ToolEnd.Name, e.ToolEnd.Content, e.ToolEnd.IsError) {
+				r.emitf("    %s\n", style.FG(style.ToolDone, line))
+			}
 
 		case core.EvCompacted:
 			if streaming {
@@ -588,6 +758,7 @@ func (r *REPL) Loop(ctx context.Context) error {
 			return nil
 		}
 		text := strings.TrimSpace(line)
+		text = normalizeSlashCommand(text)
 		if text == "" {
 			continue
 		}
@@ -626,6 +797,18 @@ func (r *REPL) Loop(ctx context.Context) error {
 		}
 		r.runTurn(ctx, text)
 	}
+}
+
+// CleanupTerminal 在 os.Exit 之前恢复终端。
+//
+// os.Exit 不执行 defer，Interactive Loop 里的 exitAltScreen / console mode
+// 恢复都会被跳过。用户按第二次 Ctrl+C 强制退出时，先调这里把备用屏和
+// 回调模式还原，否则 shell 会停在备用屏或没有回显的状态。
+func (r *REPL) CleanupTerminal() {
+	if r.scr != nil {
+		exitAltScreen(os.Stdout)
+	}
+	restoreConsoleForExit()
 }
 
 // runTurn 执行一轮并把 loading/底栏收尾逻辑集中于此（备用屏与旧路径共用）。
@@ -834,6 +1017,8 @@ func (r *REPL) drawBar() {
 
 // handleCommand 处理 / 命令。返回 true 表示退出。
 func (r *REPL) handleCommand(cmd string) bool {
+	// 每条命令开始时重置"菜单被取消"标记，避免上一次取消影响到无关的下一条命令。
+	r.menuCancelled = false
 	parts := strings.Fields(cmd)
 	name := strings.ToLower(parts[0])
 	arg := ""
@@ -991,25 +1176,44 @@ func (r *REPL) handleCommand(cmd string) bool {
 		r.sessionsSelectFlow()
 		r.out.Flush()
 
+	case "/export":
+		// 导出当前会话（Markdown / JSON）。参数保留大小写、支持带空格的引号路径。
+		r.exportFlow(parseQuotedArgs(cmd))
+		r.out.Flush()
+
 	case "/resume":
 		if arg == "" {
 			fmt.Fprintln(r.out, i18n.T("resume.usage"))
 		} else if err := r.Sess.Resume(arg); err != nil {
 			fmt.Fprintf(r.out, "%s\n", style.FG(style.Error, err.Error()))
 		} else {
-			fmt.Fprintf(r.out, "%s\n", style.FG(style.Accent, i18n.Tf("resume.done", arg)))
+			// 换了会话就换一屏：旧会话的文字留着会被误当成当前上下文。
+			r.afterSessionLoad(i18n.Tf("resume.done", arg))
 		}
+		r.out.Flush()
+
+	case "/last":
+		// 跨工作区切到最近会话（里程碑 215）：免掉"先 /cd 再 /resume"。
+		r.lastFlow(arg)
 		r.out.Flush()
 
 	case "/new":
 		if err := r.Sess.NewSession(); err != nil {
 			fmt.Fprintf(r.out, "%s\n", style.FG(style.Error, i18n.Tf("new.failed", err.Error())))
 		} else {
-			fmt.Fprintln(r.out, style.FG(style.Accent, i18n.T("new.started")))
-			// 底栏上下文用量归零。
-			r.bar.ContextUsed = 0
-			r.bar.TokPerSec = 0
-			r.drawBar()
+			// 清屏 + 只留一行提示：/new 清的是**模型上下文**，但屏幕上还留着上一段
+			// 对话的全部文字，用户看到的仍是旧内容，会以为没清干净（用户实测反馈）。
+			r.afterSessionLoad(i18n.T("new.started"))
+		}
+		r.out.Flush()
+
+	case "/clear":
+		// 原地清空当前会话（里程碑 221）：不动会话 id/文件，只把里面的内容清掉。
+		// 与 /new 的区别见 clear.done 文案与 docs/design/08 §1.9。
+		if err := r.Sess.ClearSession(); err != nil {
+			fmt.Fprintf(r.out, "%s\n", style.FG(style.Error, i18n.Tf("clear.failed", err.Error())))
+		} else {
+			r.afterSessionLoad(i18n.T("clear.done"))
 		}
 		r.out.Flush()
 
@@ -1069,8 +1273,11 @@ func (r *REPL) handleCommand(cmd string) bool {
 
 	case "/model":
 		if arg == "" {
-			// 无参：拉当前供应商的模型列表，↑↓ 选模型。
-			r.modelSelectFlow()
+			// 无参：优先读当前供应商缓存的模型列表，↑↓ 选模型。
+			r.modelSelectFlow(false)
+		} else if arg == "refresh" {
+			// 强制刷新模型列表缓存后再打开选择菜单。
+			r.modelSelectFlow(true)
 		} else {
 			// 带参：直接把当前供应商的模型设为 arg（不换供应商）。
 			r.applyModel(arg)
@@ -1267,36 +1474,57 @@ func (r *REPL) cdFlow(args []string) {
 	r.applySwitchWorkspace(args[0])
 }
 
-// workspaceSelectFlow 是无参 /workspace 的交互菜单（T5）：
-// 列出当前工作区的一级子目录，↑↓ 选择后切换过去；不可用则退化为数字选择，
-// 与 /mode、/provider、/pojia 完全同一套。
+// workspaceSelectFlow 是无参 /workspace 的交互菜单。
+//
+// 里程碑 216 改语义（用户反馈）：原来列"当前工作区的一级子目录"，
+// 但工作区通常就是仓库根，列出来的是 cmd/、internal/、docs/ 这些源码目录，
+// 等价于 dir /ad，切进去毫无意义；而且它只能往下走，回不到别的项目。
+//
+// 现在按"最近用过的项目"列（跨工作区、按最后活动倒序）——这才是"回到我做过的项目"。
+// 会话仍归 /last（那是恢复对话），两者职责不重叠。
+//
+// 只有在**从没记录过任何项目**时才退回老行为（列子目录），保证首次可用。
 func (r *REPL) workspaceSelectFlow() {
-	entries, err := r.Sess.WorkspaceChildren()
+	info := r.Sess.WorkspaceInfo()
+
+	entries, err := r.Sess.RecentWorkspaces(8)
 	if err != nil {
 		fmt.Fprintf(r.out, "%s\n", style.FG(style.Error, i18n.Tf("ws.list_failed", err.Error())))
 		r.out.Flush()
 		return
 	}
+	title := i18n.T("ws.recent_title")
 	if len(entries) == 0 {
-		info := r.Sess.WorkspaceInfo()
-		fmt.Fprintf(r.out, "%s\n", style.FG(style.Muted, i18n.Tf("ws.no_children", info.Root)))
-		fmt.Fprintf(r.out, "%s\n", style.FG(style.Muted, i18n.T("ws.hint_cd")))
-		r.out.Flush()
-		return
+		entries, err = r.Sess.WorkspaceChildren()
+		if err != nil {
+			fmt.Fprintf(r.out, "%s\n", style.FG(style.Error, i18n.Tf("ws.list_failed", err.Error())))
+			r.out.Flush()
+			return
+		}
+		if len(entries) == 0 {
+			fmt.Fprintf(r.out, "%s\n", style.FG(style.Muted, i18n.Tf("ws.no_children", info.Root)))
+			fmt.Fprintf(r.out, "%s\n", style.FG(style.Muted, i18n.T("ws.hint_cd")))
+			r.out.Flush()
+			return
+		}
+		title = i18n.Tf("ws.title", info.Root)
 	}
+
 	opts := make([]string, len(entries))
 	for i, e := range entries {
-		opts[i] = e.Name
+		opts[i] = workspaceOption(e, info.Root)
 	}
-	info := r.Sess.WorkspaceInfo()
-	if idx, ok := r.menu(i18n.Tf("ws.title", info.Root), opts, 0); ok {
+	if idx, ok := r.menu(title, opts, 0); ok {
 		r.applySwitchWorkspace(entries[idx].Path)
 		return
 	}
+	if r.menuCancelled {
+		return
+	}
 	// 兜底：数字选择（与 /provider 同一方式）。
-	fmt.Fprintf(r.out, "%s\n", i18n.Tf("ws.current", info.Root))
-	for i, e := range entries {
-		fmt.Fprintf(r.out, "%d) %s\n", i+1, e.Name)
+	fmt.Fprintf(r.out, "%s\n", title)
+	for i, o := range opts {
+		fmt.Fprintf(r.out, "%d) %s\n", i+1, o)
 	}
 	fmt.Fprint(r.out, style.FG(style.Muted, i18n.T("ws.pick_num")))
 	r.out.Flush()
@@ -1304,14 +1532,47 @@ func (r *REPL) workspaceSelectFlow() {
 	if err := r.readAnswer(&ans); err != nil {
 		return
 	}
-	n := strings.TrimSpace(ans)
-	v, convErr := strconv.Atoi(n)
+	v, convErr := strconv.Atoi(strings.TrimSpace(ans))
 	if convErr != nil || v < 1 || v > len(entries) {
 		fmt.Fprintln(r.out, style.FG(style.Muted, i18n.T("ws.cancelled")))
 		r.out.Flush()
 		return
 	}
 	r.applySwitchWorkspace(entries[v-1].Path)
+}
+
+// workspaceOption 拼一条菜单项：名字 + 最后活动 + 路径（长路径保留尾部）。
+func workspaceOption(e WorkspaceEntry, current string) string {
+	same := sameWorkspacePath(e.Path, current)
+	parts := []string{e.Name}
+	if e.Updated != "" {
+		parts = append(parts, e.Updated)
+	}
+	if e.Path != "" && !same {
+		parts = append(parts, shortenPath(e.Path, 46))
+	}
+	s := strings.Join(parts, "  ")
+	if same {
+		s += "  " + i18n.T("ws.current_mark")
+	}
+	return s
+}
+
+// sameWorkspacePath 判断两个工作区路径是否同一个（Windows 大小写不敏感）。
+func sameWorkspacePath(a, b string) bool {
+	if a == "" || b == "" {
+		return false
+	}
+	return strings.EqualFold(strings.TrimRight(a, `\/`), strings.TrimRight(b, `\/`))
+}
+
+// shortenPath 过长的路径只保留尾部（菜单一行放不下完整绝对路径）。
+func shortenPath(p string, max int) string {
+	r := []rune(p)
+	if len(r) <= max {
+		return p
+	}
+	return "…" + string(r[len(r)-max:])
 }
 
 // applySwitchWorkspace 执行一次工作区切换并给出反馈（cdFlow / workspaceSelectFlow 共用）。
@@ -1387,6 +1648,9 @@ func (r *REPL) pojiaSelectFlow() {
 		r.applyPojia(idx == 0)
 		return
 	}
+	if r.menuCancelled {
+		return
+	}
 
 	// 兜底：数字选择。
 	fmt.Fprintf(r.out, "%s\n", i18n.Tf("msg.pojia_now", onOff(on)))
@@ -1447,6 +1711,9 @@ func (r *REPL) langSelectFlow() {
 		}
 		return
 	}
+	if r.menuCancelled {
+		return
+	}
 
 	// 兜底：数字选择。
 	fmt.Fprintf(r.out, "%s\n", i18n.Tf("msg.lang_current", cur))
@@ -1478,10 +1745,11 @@ func (r *REPL) applyPojia(on bool) {
 	r.render()
 }
 
-// modelSelectFlow 是 /model 无参时的交互流程：从**当前供应商**的网关拉取模型
-// 列表（/models），让用户 ↑↓ 选一个模型切过去（与 /mode、/pojia 同一套菜单）。
+// modelSelectFlow 是 /model 无参时的交互流程：优先从当前供应商的本地缓存
+// 读取模型列表（零延迟，不再每次阻塞请求网关）；缓存未命中或用户选择刷新时
+// 才向网关拉取 `/models` 并更新缓存。
 // 注意：这里不换供应商——换供应商是 /provider 的事。
-func (r *REPL) modelSelectFlow() {
+func (r *REPL) modelSelectFlow(forceRefresh bool) {
 	st := r.Sess.ModelStatus()
 
 	// 未接线/无网关：没法拉列表，退回手输模型名。
@@ -1497,11 +1765,26 @@ func (r *REPL) modelSelectFlow() {
 		return
 	}
 
-	// 拉当前供应商的模型列表。
-	fmt.Fprint(r.out, style.FG(style.Muted, i18n.Tf("model.fetching", st.BaseURL)))
-	r.out.Flush()
-	r.render()
-	models, err := r.Sess.FetchModels(st.BaseURL, st.APIKey)
+	var (
+		models    []string
+		err       error
+		fromCache bool
+	)
+	if !forceRefresh {
+		if cs, ok := r.Sess.(modelCacheSession); ok {
+			if cached, hit := cs.CachedModels(st.Current); hit && len(cached) > 0 {
+				models = cached
+				fromCache = true
+			}
+		}
+	}
+	if !fromCache {
+		// 拉当前供应商的模型列表（成功后后端自动写入本地缓存）。
+		fmt.Fprint(r.out, style.FG(style.Muted, i18n.Tf("model.fetching", st.BaseURL)))
+		r.out.Flush()
+		r.render()
+		models, err = r.Sess.FetchModels(st.BaseURL, st.APIKey)
+	}
 	if err != nil || len(models) == 0 {
 		r.emitln()
 		if err != nil {
@@ -1533,7 +1816,7 @@ func (r *REPL) modelSelectFlow() {
 		}
 	}
 
-	opts := make([]string, 0, len(ordered))
+	opts := make([]string, 0, len(ordered)+1)
 	curIdx := 0
 	for i, m := range ordered {
 		if m == st.Model {
@@ -1543,13 +1826,25 @@ func (r *REPL) modelSelectFlow() {
 			opts = append(opts, fmt.Sprintf("  %-32s", m))
 		}
 	}
+	refreshIdx := -1
+	if fromCache {
+		refreshIdx = len(opts)
+		opts = append(opts, "  ↻ 刷新模型列表（重新从网关拉取）")
+	}
 
 	title := i18n.Tf("model.title", st.Current)
 	if idx, ok := r.menu(title, opts, curIdx); ok {
+		if refreshIdx >= 0 && idx == refreshIdx {
+			r.modelSelectFlow(true)
+			return
+		}
 		if idx < 0 || idx >= len(ordered) {
 			return
 		}
 		r.applyModel(ordered[idx])
+		return
+	}
+	if r.menuCancelled {
 		return
 	}
 
@@ -1601,18 +1896,26 @@ func (r *REPL) applyModel(model string) {
 	if model == "" {
 		return
 	}
+	before := r.Sess.ModelStatus()
 	if err := r.Sess.SetModel(model); err != nil {
 		fmt.Fprintf(r.out, "%s\n", style.FG(style.Error, i18n.Tf("model.switch_failed", err.Error())))
 		r.out.Flush()
 		return
 	}
 	ns := r.Sess.ModelStatus()
-	fmt.Fprintf(r.out, "%s\n", style.FG(style.Accent,
-		i18n.Tf("model.switched", ns.Model, ns.Current)))
+	if before.Model == ns.Model {
+		// 模型没变（用户重选当前模型）：后台照常探针刷新了上下文窗口，这里如实说明。
+		fmt.Fprintf(r.out, "%s\n", style.FG(style.Muted,
+			i18n.Tf("model.same_ok", ns.Model)))
+	} else {
+		fmt.Fprintf(r.out, "%s\n", style.FG(style.Accent,
+			i18n.Tf("model.switched", ns.Model, ns.Current)))
+	}
 	r.syncBarStatic()
 	if r.scr != nil {
 		r.scr.status = r.screenStatusText()
 	}
+	r.drawBar()
 	r.out.Flush()
 	r.render()
 }
@@ -1639,6 +1942,9 @@ func (r *REPL) modeSelectFlow() {
 			return
 		}
 		r.applyMode(modeChoices[idx], nil)
+		return
+	}
+	if r.menuCancelled {
 		return
 	}
 
@@ -1749,6 +2055,9 @@ func (r *REPL) thinkSelectFlow() {
 		r.applyThink(thinkChoices[idx])
 		return
 	}
+	if r.menuCancelled {
+		return
+	}
 
 	// 兜底：整行模式 → 打印编号 + 数字选择。
 	fmt.Fprintf(r.out, "%s\n", i18n.Tf("think.current", style.FG(style.Accent, curDisplayThinking(cur))))
@@ -1816,6 +2125,9 @@ func (r *REPL) sessionsSelectFlow() {
 		r.sessionActions(list, idx)
 		return
 	}
+	if r.menuCancelled {
+		return
+	}
 
 	// 兜底：整行模式 → 打印编号 + 数字选择。
 	for i, s := range list {
@@ -1860,6 +2172,9 @@ func (r *REPL) sessionActions(list []SessionInfo, idx int) {
 	if ci, ok := r.menu(i18n.Tf("sess.action_title", s.ID), opts, 0); ok {
 		choice = ci
 	} else {
+		if r.menuCancelled {
+			return
+		}
 		for i, o := range opts {
 			fmt.Fprintf(r.out, "  %d) %s\n", i+1, o)
 		}
@@ -1889,7 +2204,7 @@ func (r *REPL) sessionActions(list []SessionInfo, idx int) {
 		if err := r.Sess.Resume(s.ID); err != nil {
 			fmt.Fprintf(r.out, "%s\n", style.FG(style.Error, i18n.Tf("sess.resume_failed", err.Error())))
 		} else {
-			fmt.Fprintf(r.out, "%s\n", style.FG(style.Accent, i18n.Tf("sess.resumed", s.ID)))
+			r.afterSessionLoad(i18n.Tf("sess.resumed", s.ID))
 		}
 	case 1: // 删除（二次确认）
 		// 提示与输入同一行：readLineRaw 逐字符回显、不擦行，提示会自然保留。
@@ -1915,6 +2230,157 @@ func (r *REPL) sessionActions(list []SessionInfo, idx int) {
 		fmt.Fprintln(r.out, style.FG(style.Muted, i18n.T("sess.cancelled")))
 	}
 	r.out.Flush()
+}
+
+// lastLimit 是 /last 默认列出的条数（用户要求：最近 5 次对话）。
+const lastLimit = 5
+
+// lastFlow 处理 /last：跨工作区列出最近有内容更新的会话，选中即切过去。
+//
+// 动机（用户 2026-12-01）：切回某个项目要 /cd <路径> 再 /resume <id>，两条命令
+// 还得记住路径。这里把"最近 5 次对话 + 它们各自的工作目录"一次列出来，
+// 选一个就同时完成工作区切换与会话恢复。
+//
+// 用法：
+//
+//	/last            列出最近 5 条，↑↓ 选、Enter 切换（整行终端退回编号选择）
+//	/last <n>        直接切到第 n 条
+//	/last <id前缀>   跨工作区按 id 前缀切换
+func (r *REPL) lastFlow(arg string) {
+	list, err := r.Sess.RecentSessions(lastLimit)
+	if err != nil {
+		fmt.Fprintf(r.out, "%s\n", style.FG(style.Error, i18n.Tf("last.list_failed", err.Error())))
+		return
+	}
+	if len(list) == 0 {
+		fmt.Fprintln(r.out, style.FG(style.Muted, i18n.T("last.none")))
+		return
+	}
+
+	// 带参：直接切（序号或 id 前缀）。
+	if arg != "" {
+		idx := -1
+		if n, perr := strconv.Atoi(arg); perr == nil {
+			if n >= 1 && n <= len(list) {
+				idx = n - 1
+			}
+		} else {
+			for i, s := range list {
+				if strings.HasPrefix(s.ID, arg) {
+					idx = i
+					break
+				}
+			}
+		}
+		if idx < 0 {
+			fmt.Fprintf(r.out, "%s\n", style.FG(style.Error,
+				i18n.Tf("last.invalid", arg, len(list))))
+			return
+		}
+		r.switchToRecent(list[idx])
+		return
+	}
+
+	// 无参：优先弹 ↑↓ 选择框（真终端）。
+	//
+	// 里程碑 216：选择框自己已经显示了"时间 / 轮次 / 工作目录 / 标题"，
+	// 就**不再额外打印一份列表**——同样的内容显示两遍是纯噪声（用户实测反馈：
+	// 上一版先打列表再弹框，屏幕上出现一份重复的水单）。
+	opts := make([]string, 0, len(list))
+	for i, s := range list {
+		title := s.Title
+		if title == "" {
+			title = i18n.T("sess.untitled")
+		}
+		// 工作目录放最前：选会话主要就是按项目挑，长路径被截尾也比标题被截要轻。
+		opts = append(opts, fmt.Sprintf("%d) %s  %s  %s  %s", i+1, s.Workspace,
+			s.Updated, i18n.Tf("sess.turns", s.Turns), title))
+	}
+	if idx, ok := r.menuQuiet(i18n.T("last.select_title"), opts, 0); ok {
+		if idx >= 0 && idx < len(list) {
+			r.switchToRecent(list[idx])
+		}
+		return
+	}
+	if r.menuCancelled {
+		return
+	}
+
+	// 兜底（整行/管道/拿不到逐键菜单）：这时才打印列表 + 编号选择。
+	fmt.Fprintln(r.out, style.FG(style.Muted, i18n.Tf("last.list_header", len(list))))
+	for i, s := range list {
+		title := s.Title
+		if title == "" {
+			title = i18n.T("sess.untitled")
+		}
+		fmt.Fprintf(r.out, "  %d) %s  %s  %s\n       %s\n", i+1,
+			style.FG(style.Muted, s.Updated),
+			i18n.Tf("sess.turns", s.Turns),
+			style.FG(style.Assistant, title),
+			style.FG(style.Muted, s.Workspace))
+	}
+	fmt.Fprint(r.out, style.FG(style.Muted, i18n.Tf("sess.pick_num", len(list))))
+	r.out.Flush()
+	var ans string
+	if aerr := r.readAnswer(&ans); aerr != nil {
+		r.out.Flush()
+		return
+	}
+	ans = strings.TrimSpace(ans)
+	if ans == "" {
+		return
+	}
+	n, perr := strconv.Atoi(ans)
+	if perr != nil || n < 1 || n > len(list) {
+		fmt.Fprintf(r.out, "%s\n", style.FG(style.Error, i18n.Tf("sess.invalid", ans, len(list))))
+		r.out.Flush()
+		return
+	}
+	r.switchToRecent(list[n-1])
+}
+
+// switchToRecent 切到一个最近会话：工作区跟着一起切，之后继续写进同一个会话文件。
+func (r *REPL) switchToRecent(s RecentSessionInfo) {
+	if cur := r.Sess.SessionID(); cur != "" && cur == s.ID {
+		fmt.Fprintf(r.out, "%s\n", style.FG(style.Muted, i18n.Tf("last.current", s.ID)))
+		return
+	}
+	from := r.Sess.WorkspaceInfo().Root
+	if err := r.Sess.SwitchSession(s.Workspace, s.ID); err != nil {
+		fmt.Fprintf(r.out, "%s\n", style.FG(style.Error, i18n.Tf("last.switch_failed", err.Error())))
+		return
+	}
+	// 切过去之后先把屏幕清空：屏幕上是**另一个会话/另一个项目**的输出，
+	// 留着只会让人以为上下文还在。清完再从"切换结果"开始重新写。
+	// 明确打出"工作区 A → B"：顶部的欢迎页是启动时画的，切完不会变，
+	// 只报"已切换到会话"会让人以为工作区没换（用户实测反馈）。
+	// 后面接该会话最近的对话回放（用户：先提示、再内容）。
+	r.afterSessionLoad(i18n.Tf("last.switched", from, s.Workspace, s.ID, s.Turns))
+}
+
+// lastDialogLines 是切回会话后回放的对话条数（约等于最近 3 个来回）。
+const lastDialogLines = 6
+
+// printRecentDialog 打印当前会话最近的几条对话（/last 切换后回放）。
+//
+// 每条压成一行并截断：历史里可能夹着超长粘贴、多段代码，整段回放会把屏幕淹掉，
+// 也会把"已切换"的提示顶出视野。
+func (r *REPL) printRecentDialog() {
+	lines := r.Sess.RecentDialog(lastDialogLines)
+	if len(lines) == 0 {
+		return
+	}
+	fmt.Fprintln(r.out, style.FG(style.Muted, i18n.T("last.dialog_header")))
+	for _, l := range lines {
+		label := i18n.T("exp.user")
+		color := style.User
+		if l.Role == "assistant" {
+			label = i18n.T("exp.assistant")
+			color = style.Assistant
+		}
+		fmt.Fprintf(r.out, "  %s %s\n", style.FG(style.Muted, label+":"),
+			style.FG(color, clipOneLine(l.Text, 200)))
+	}
 }
 
 // sessionsDeleteFlow 处理 /sessions rm <id前缀...>：批量删除。
@@ -1987,6 +2453,9 @@ func (r *REPL) handleProvider(parts []string) {
 				return
 			}
 			r.providerActions(list, idx)
+			return
+		}
+		if r.menuCancelled {
 			return
 		}
 
@@ -2181,6 +2650,9 @@ func (r *REPL) mcpSelectFlow(stats []MCPStatus) {
 		r.mcpActions(stats[idx])
 		return
 	}
+	if r.menuCancelled {
+		return
+	}
 	// 兜底：数字选择。
 	r.printMCPStatuses(stats)
 	fmt.Fprint(r.out, style.FG(style.Muted, i18n.Tf("mcp.pick_num", len(stats))))
@@ -2212,6 +2684,9 @@ func (r *REPL) mcpActions(s MCPStatus) {
 	}
 	if idx, ok := r.menu(i18n.Tf("mcp.act_title", s.Name), opts, 0); ok {
 		r.applyMCPAction(s, idx)
+		return
+	}
+	if r.menuCancelled {
 		return
 	}
 	// 兜底：数字选择。
@@ -2278,6 +2753,9 @@ func (r *REPL) providerActions(list []ProviderEntry, idx int) {
 	if i, ok := r.menu(title, labels, 0); ok {
 		chosen = i
 	} else {
+		if r.menuCancelled {
+			return
+		}
 		for i, l := range labels {
 			fmt.Fprintf(r.out, "%d) %s\n", i+1, l)
 		}
@@ -2423,7 +2901,7 @@ func (r *REPL) providerEditFlow(p ProviderEntry) {
 		e.ContextSize = cs
 	}
 
-	if e.BaseURL == "" && e.Model == "" && e.APIKey == "" && e.KeyEnv == "" {
+	if e.BaseURL == "" && e.Model == "" && e.APIKey == "" && e.KeyEnv == "" && e.ContextSize == 0 {
 		fmt.Fprintln(r.out, style.FG(style.Muted, i18n.T("pe.no_change")))
 		return
 	}
@@ -2563,6 +3041,12 @@ func (r *REPL) providerAddFlow(name string) {
 		fmt.Fprintln(r.out, style.FG(style.Error, i18n.T("pa.model_empty")))
 		return
 	}
+	// 探针：取所选模型的上下文窗口并一并保存，避免底栏/预算又用默认值
+	// （里程碑 222；以前只有编辑 provider 时探，新增时漏了）。
+	// 探不到就留 0（未知），不影响新增。
+	if cs := r.probeContextSize(e.BaseURL, e.APIKey, e.KeyEnv, e.Model); cs > 0 {
+		e.ContextSize = cs
+	}
 	if err := r.Sess.AddProvider(e); err != nil {
 		fmt.Fprintf(r.out, "%s\n", style.FG(style.Error, i18n.Tf("pa.add_failed", err.Error())))
 		return
@@ -2614,6 +3098,9 @@ func (r *REPL) chooseModelEdit(baseURL, apiKey, keyEnv, cur string) (string, err
 			return cur, nil
 		}
 		return ordered[idx-1], nil
+	}
+	if r.menuCancelled {
+		return cur, nil // 取消 = 保持当前模型
 	}
 	// 菜单不可用：数字兜底。
 	for i, o := range opts {
@@ -2667,6 +3154,9 @@ func (r *REPL) chooseModel(baseURL, apiKey, keyEnv string) string {
 	// 优先 ↑↓ 菜单；不可用则数字选择；再不行手输。
 	if idx, ok := r.menu(i18n.T("cm.select_title"), models, 0); ok {
 		return models[idx]
+	}
+	if r.menuCancelled {
+		return ""
 	}
 	for i, m := range models {
 		fmt.Fprintf(r.out, "%d) %s\n", i+1, m)
@@ -2768,6 +3258,10 @@ func isExactCommand(name string) bool {
 
 // helpText 生成 /help 文本：从 commandRegistry（命令的唯一事实源）派生，
 // 按当前 i18n 语言取每条命令的说明，避免"命令加了但 help 忘了更新"。
+//
+// 里程碑 214：别名不再参与前缀联想（见 commandSuggestions），但仍然能精确
+// 敲（/q、/exit、/h）。所以这里把别名挂在对应命令后面，保证"能用"的命令
+// 在帮助里看得见，不会变成只有内部人才知道的暗号。
 func helpText() string {
 	// 从命令注册表派生（单一事实源），按当前语言取说明。
 	var b strings.Builder
@@ -2775,7 +3269,12 @@ func helpText() string {
 	b.WriteString("\n")
 	for _, c := range commandRegistry {
 		b.WriteString("  ")
-		fmt.Fprintf(&b, "%-32s %s\n", c.Name, c.help())
+		fmt.Fprintf(&b, "%-32s %s", c.Name, c.help())
+		if len(c.Aliases) > 0 {
+			b.WriteString(" ")
+			b.WriteString(i18n.Tf("help.alias", strings.Join(c.Aliases, " ")))
+		}
+		b.WriteString("\n")
 	}
 	b.WriteString("\n")
 	b.WriteString(i18n.T("help.usage"))
@@ -2799,6 +3298,19 @@ func boolToOnOff(b bool) string {
 	return "off"
 }
 
+// normalizeSlashCommand 把行首的全角斜杠规范成 ASCII "/"（里程碑 210）。
+//
+// 中文输入法下很容易打出 "／export"（U+FF0F）。这类行以前会被当成普通消息发给
+// 模型，模型再用 Bash/Write 去"帮忙导出"——于是弹出权限确认框（用户实测
+// "导出提示需要权限"）。命令就是命令，在判断之前先规范化；只动行首，正文里的
+// 全角斜杠保持原样。
+func normalizeSlashCommand(s string) string {
+	if strings.HasPrefix(s, "／") {
+		return "/" + strings.TrimPrefix(s, "／")
+	}
+	return s
+}
+
 // clipRunes 按字符（rune）截断到最多 n 个字符，超长追加 "…"。与 cmd/happy.clip 同义，
 // 放在 tui 包内以免跨包依赖；按 rune 切避免中文被切半。
 func clipRunes(s string, n int) string {
@@ -2811,6 +3323,12 @@ func clipRunes(s string, n int) string {
 
 // readAnswer 读取一行确认输入。
 func (r *REPL) readAnswer(out *string) error {
+	// 里程碑 219：上一条菜单被 Esc/Ctrl+C 取消 → 本次命令已作罢，
+	// 绝不能再读一行（否则用户接着敲的 /quit 会被当成这里的答案）。
+	if r.menuCancelled {
+		r.menuCancelled = false
+		return fmt.Errorf("已取消")
+	}
 	// 备用屏模式：输入同步到 scr.input 并整屏重绘（里程碑 199）。
 	// readLineKeys 会直接写 os.Stdout、绕过备用屏渲染，故这里单独处理。
 	if r.scr != nil {
