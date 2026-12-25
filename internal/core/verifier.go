@@ -5,10 +5,44 @@ package core
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
 )
+
+// ToolExecStatus 标识工具执行的结构化状态，避免仅用 IsError 压扁失败、拒停、拒绝、取消、超时与权限阻塞。
+type ToolExecStatus string
+
+const (
+	ToolStatusUnset       ToolExecStatus = ""
+	ToolStatusOK          ToolExecStatus = "ok"
+	ToolStatusFailed      ToolExecStatus = "failed"
+	ToolStatusAborted     ToolExecStatus = "aborted"
+	ToolStatusRefused     ToolExecStatus = "refused"
+	ToolStatusCanceled    ToolExecStatus = "canceled"
+	ToolStatusTimedOut    ToolExecStatus = "timeout"
+	ToolStatusDenied      ToolExecStatus = "denied"
+	ToolStatusStartFailed ToolExecStatus = "start_failed"
+)
+
+// CheckStatus 标识单次程序化 check 的结构化执行结果。
+type CheckStatus string
+
+const (
+	CheckStatusUnset CheckStatus = ""
+	CheckPassed      CheckStatus = "passed"
+	CheckFailed      CheckStatus = "failed"
+	CheckAborted     CheckStatus = "aborted"
+	CheckRefused     CheckStatus = "refused"
+	CheckCanceled    CheckStatus = "canceled"
+	CheckTimedOut    CheckStatus = "timeout"
+	CheckBlocked     CheckStatus = "blocked"
+	CheckUnknown     CheckStatus = "unknown"
+)
+
+// errToolAborted 表示用户在 Critic 只读工具审批中选择"拒绝并停止"。
+var errToolAborted = errors.New("用户拒绝并停止")
 
 // CheckSpec 是用户批准的程序化验证命令规格。
 type CheckSpec struct {
@@ -17,33 +51,114 @@ type CheckSpec struct {
 	Timeout time.Duration `json:"timeout,omitempty"`
 }
 
-// CheckResult 是单次程序化 check 的执行结果，严格绑定当前代码版本指纹。
+// CheckResult 是单次程序化 check 的结构化执行结果，严格绑定当前代码版本指纹。
 type CheckResult struct {
-	Command     string `json:"command"`
-	CWD         string `json:"cwd,omitempty"`
-	ExitCode    int    `json:"exit_code"`
-	Passed      bool   `json:"passed"`
-	Output      string `json:"output,omitempty"`
-	CodeVersion string `json:"code_version,omitempty"`
-	LogRef      string `json:"log_ref,omitempty"`
-	Err         string `json:"err,omitempty"`
+	Command     string      `json:"command"`
+	CWD         string      `json:"cwd,omitempty"`
+	ExitCode    int         `json:"exit_code"`
+	Passed      bool        `json:"passed"`
+	Executed    bool        `json:"executed"`
+	Status      CheckStatus `json:"status,omitempty"`
+	Stop        bool        `json:"stop,omitempty"`
+	Canceled    bool        `json:"canceled,omitempty"`
+	TimedOut    bool        `json:"timed_out,omitempty"`
+	Output      string      `json:"output,omitempty"`
+	CodeVersion string      `json:"code_version,omitempty"`
+	LogRef      string      `json:"log_ref,omitempty"`
+	Err         string      `json:"err,omitempty"`
 }
 
 // CheckRunner 执行一条程序化验证命令；生产路径通过统一 ToolRunner(Bash) 经过完整权限检查。
 type CheckRunner func(ctx context.Context, spec CheckSpec) CheckResult
 
-// ToolCheckRunner 通过统一 ToolRunner 执行 Bash 验证命令，不绕过 perm.Gate / policy.Hook。
+func firstNonEmptyText(vals ...string) string {
+	for _, v := range vals {
+		if s := strings.TrimSpace(v); s != "" {
+			return s
+		}
+	}
+	return ""
+}
+
+// normalizeCheckResult 补齐自定义 CheckRunner 省略的结构化字段，保证未执行状态绝不伪装为通过或退出码 0。
+func normalizeCheckResult(res CheckResult, ctxErr error) CheckResult {
+	if res.Status == CheckStatusUnset {
+		switch {
+		case res.Stop:
+			res.Status = CheckAborted
+		case res.Canceled || errors.Is(ctxErr, context.Canceled):
+			res.Status = CheckCanceled
+		case res.TimedOut || errors.Is(ctxErr, context.DeadlineExceeded):
+			res.Status = CheckTimedOut
+		case res.Passed:
+			res.Status = CheckPassed
+		default:
+			res.Status = CheckFailed
+		}
+	}
+	switch res.Status {
+	case CheckPassed:
+		res.Passed = true
+		res.Executed = true
+	case CheckFailed:
+		res.Passed = false
+		res.Executed = true
+	case CheckAborted:
+		res.Stop = true
+		res.Passed = false
+		res.Executed = false
+		if res.ExitCode == 0 {
+			res.ExitCode = -1
+		}
+	case CheckCanceled:
+		res.Canceled = true
+		res.Passed = false
+		res.Executed = false
+		if res.ExitCode == 0 {
+			res.ExitCode = -1
+		}
+	case CheckTimedOut:
+		res.TimedOut = true
+		res.Passed = false
+		res.Executed = false
+		if res.ExitCode == 0 {
+			res.ExitCode = -1
+		}
+	case CheckRefused, CheckBlocked, CheckUnknown:
+		res.Passed = false
+		res.Executed = false
+		if res.ExitCode == 0 {
+			res.ExitCode = -1
+		}
+	}
+	return res
+}
+
+// ToolCheckRunner 通过统一 ToolRunner 执行 Bash 验证命令，不绕过 perm.Gate / policy.Hook，
+// 并完整保留实际退出码、实际工作目录、是否执行、用户拒停/拒绝、取消、超时与权限阻塞语义。
 func ToolCheckRunner(tools ToolRunner) CheckRunner {
 	return func(ctx context.Context, spec CheckSpec) CheckResult {
-		res := CheckResult{Command: spec.Command, CWD: spec.CWD}
+		res := CheckResult{Command: spec.Command, CWD: spec.CWD, ExitCode: -1}
 		if tools == nil {
-			res.ExitCode = 1
+			res.Status = CheckBlocked
 			res.Err = "未配置工具执行器"
 			return res
 		}
 		if strings.TrimSpace(spec.Command) == "" {
-			res.ExitCode = 1
+			res.Status = CheckUnknown
 			res.Err = "验证命令为空"
+			return res
+		}
+		if errors.Is(ctx.Err(), context.Canceled) {
+			res.Status = CheckCanceled
+			res.Canceled = true
+			res.Err = "验证已取消"
+			return res
+		}
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			res.Status = CheckTimedOut
+			res.TimedOut = true
+			res.Err = "验证已超时"
 			return res
 		}
 		runCtx := ctx
@@ -55,20 +170,81 @@ func ToolCheckRunner(tools ToolRunner) CheckRunner {
 		args, _ := json.Marshal(map[string]string{"command": spec.Command})
 		out, ok := tools.Exec(runCtx, "Bash", args)
 		if !ok {
-			res.ExitCode = 1
+			res.Status = CheckBlocked
 			res.Err = "Bash 工具未注册"
 			return res
 		}
 		res.Output = out.Content
-		if out.IsError {
-			res.ExitCode = 1
+		if strings.TrimSpace(out.CWD) != "" {
+			res.CWD = out.CWD
+		}
+
+		switch {
+		case out.Stop || out.Status == ToolStatusAborted:
+			res.Status = CheckAborted
+			res.Stop = true
+			res.Executed = false
+			res.ExitCode = -1
 			res.Passed = false
+			res.Err = firstNonEmptyText(summarizeValidationOutput(out.Content, true), "用户拒绝并停止")
+			return res
+		case out.Status == ToolStatusRefused:
+			res.Status = CheckRefused
+			res.Executed = false
+			res.ExitCode = -1
+			res.Passed = false
+			res.Err = firstNonEmptyText(summarizeValidationOutput(out.Content, true), "用户拒绝执行验证命令")
+			return res
+		case out.Status == ToolStatusCanceled || errors.Is(ctx.Err(), context.Canceled):
+			res.Status = CheckCanceled
+			res.Canceled = true
+			res.Executed = false
+			res.ExitCode = -1
+			res.Passed = false
+			res.Err = firstNonEmptyText(summarizeValidationOutput(out.Content, true), "验证已取消")
+			return res
+		case out.Status == ToolStatusTimedOut || errors.Is(runCtx.Err(), context.DeadlineExceeded):
+			res.Status = CheckTimedOut
+			res.TimedOut = true
+			res.Executed = false
+			res.ExitCode = -1
+			res.Passed = false
+			res.Err = firstNonEmptyText(summarizeValidationOutput(out.Content, true), "验证命令超时")
+			return res
+		case out.Status == ToolStatusDenied:
+			res.Status = CheckBlocked
+			res.Executed = false
+			res.ExitCode = -1
+			res.Passed = false
+			res.Err = firstNonEmptyText(summarizeValidationOutput(out.Content, true), "权限不允许执行验证命令")
+			return res
+		case out.Status == ToolStatusStartFailed:
+			res.Status = CheckBlocked
+			res.Executed = false
+			res.ExitCode = -1
+			res.Passed = false
+			res.Err = firstNonEmptyText(summarizeValidationOutput(out.Content, true), "验证命令无法启动")
+			return res
+		case out.IsError:
+			res.Status = CheckFailed
+			res.Executed = true
+			res.Passed = false
+			if out.HasExitCode {
+				res.ExitCode = out.ExitCode
+			} else if out.ExitCode != 0 {
+				res.ExitCode = out.ExitCode
+			} else {
+				res.ExitCode = 1
+			}
 			res.Err = summarizeValidationOutput(out.Content, true)
 			return res
+		default:
+			res.Status = CheckPassed
+			res.Executed = true
+			res.Passed = true
+			res.ExitCode = 0
+			return res
 		}
-		res.ExitCode = 0
-		res.Passed = true
-		return res
 	}
 }
 
@@ -112,27 +288,81 @@ func (s *Session) appendReviewRecord(rec LoopReviewRecord) {
 	s.reviewHistory = append(s.reviewHistory, rec)
 }
 
-// runProgrammaticCheck 执行一次程序化验证，将结果绑定当前代码版本指纹并写入 EvidenceLedger。
+// classifyNonExecutedCheck 将未实际执行（或被拒停/拒绝/取消/超时/权限阻塞）的 check 结果
+// 映射为外层迭代调度应传播的终止原因与验证状态。仅真实执行失败（CheckFailed）返回 stopLoop=false。
+func classifyNonExecutedCheck(cr CheckResult, isLoopTimeout bool) (stopLoop bool, reason string, vs VerifyStatus, phase string, verdict string, summary string) {
+	switch cr.Status {
+	case CheckAborted:
+		return true, "aborted", VerifyUnknown, "aborted", "ABORTED",
+			firstNonEmptyText(cr.Err, "用户拒绝并停止验证，任务已中止")
+	case CheckCanceled:
+		return true, "canceled", VerifyUnknown, "canceled", "CANCELED",
+			"验证途中已取消，保留当前已完成版本（未验证）"
+	case CheckTimedOut:
+		r := "check-timeout"
+		if isLoopTimeout {
+			r = "loop-timeout"
+		}
+		return true, r, VerifyUnknown, "timeout", "UNKNOWN",
+			firstNonEmptyText(cr.Err, "程序化验证命令超时，任务已停止（未验证）")
+	case CheckRefused:
+		return true, "completed", VerifyUnknown, "unknown", "UNKNOWN",
+			fmt.Sprintf("用户拒绝执行验证命令 `%s`（未执行，未冒充通过或失败）", cr.Command)
+	case CheckBlocked:
+		return true, "blocked", VerifyBlocked, "blocked", "BLOCKED",
+			fmt.Sprintf("程序化验证命令 `%s` 无法执行：%s", cr.Command, firstNonEmptyText(cr.Err, "权限不允许或无法启动"))
+	case CheckUnknown:
+		return true, "completed", VerifyUnknown, "unknown", "UNKNOWN",
+			fmt.Sprintf("程序化验证命令 `%s` 未能执行：%s", cr.Command, firstNonEmptyText(cr.Err, "验证配置无效"))
+	default:
+		if cr.Stop {
+			return true, "aborted", VerifyUnknown, "aborted", "ABORTED",
+				firstNonEmptyText(cr.Err, "用户拒绝并停止验证，任务已中止")
+		}
+		if cr.Canceled {
+			return true, "canceled", VerifyUnknown, "canceled", "CANCELED",
+				"验证途中已取消，保留当前已完成版本（未验证）"
+		}
+		if cr.TimedOut {
+			r := "check-timeout"
+			if isLoopTimeout {
+				r = "loop-timeout"
+			}
+			return true, r, VerifyUnknown, "timeout", "UNKNOWN",
+				firstNonEmptyText(cr.Err, "程序化验证命令超时，任务已停止（未验证）")
+		}
+		return false, "", VerifyFail, "revise", "FAIL", ""
+	}
+}
+
+// runProgrammaticCheck 执行一次程序化验证，将结果绑定当前代码版本指纹；
+// 仅在命令实际执行（PASS / FAIL）时写入 EvidenceLedger.Validations，避免把拒停/拒绝/取消/超时/阻塞冒充为测试结果。
 func (s *Session) runProgrammaticCheck(ctx context.Context, spec CheckSpec, runner CheckRunner) CheckResult {
 	if runner == nil {
 		runner = ToolCheckRunner(s.cfg.Tools)
 	}
-	res := runner(ctx, spec)
+	res := normalizeCheckResult(runner(ctx, spec), ctx.Err())
 	snap := s.Ledger().Snapshot()
 	res.CodeVersion = snap.Checkpoint.CandidateVersion
-	args, _ := json.Marshal(map[string]string{"command": spec.Command})
-	s.Ledger().RecordTool(s.turn, ToolCall{
-		ID:   fmt.Sprintf("check_%d", s.turn),
-		Name: "Bash",
-		Args: args,
-	}, ToolOutcome{
-		Content: res.Output,
-		IsError: !res.Passed,
-		Summary: summarizeValidationOutput(res.Output, !res.Passed),
-	})
-	afterSnap := s.Ledger().Snapshot()
-	if len(afterSnap.Validations) > 0 {
-		res.LogRef = afterSnap.Validations[len(afterSnap.Validations)-1].LogRef
+	if res.Executed {
+		args, _ := json.Marshal(map[string]string{"command": spec.Command})
+		s.Ledger().RecordTool(s.turn, ToolCall{
+			ID:   fmt.Sprintf("check_%d", s.turn),
+			Name: "Bash",
+			Args: args,
+		}, ToolOutcome{
+			Content:     res.Output,
+			IsError:     !res.Passed,
+			Summary:     summarizeValidationOutput(res.Output, !res.Passed),
+			Executed:    true,
+			ExitCode:    res.ExitCode,
+			HasExitCode: true,
+			CWD:         res.CWD,
+		})
+		afterSnap := s.Ledger().Snapshot()
+		if len(afterSnap.Validations) > 0 {
+			res.LogRef = afterSnap.Validations[len(afterSnap.Validations)-1].LogRef
+		}
 	}
 	return res
 }
@@ -164,6 +394,9 @@ func (s *Session) callCriticWithOptionalTools(ctx context.Context, req ModelRequ
 	var totalUsage Usage
 	const maxJudgeSteps = 4
 	for step := 0; step < maxJudgeSteps; step++ {
+		if err := ctx.Err(); err != nil {
+			return ChatResult{Usage: totalUsage}, err
+		}
 		stepReq := req
 		stepReq.Messages = msgs
 		stepReq.Tools = roSpecs
@@ -187,6 +420,9 @@ func (s *Session) callCriticWithOptionalTools(ctx context.Context, req ModelRequ
 			Meta:      Meta{Timestamp: now()},
 		})
 		for _, tc := range cRes.ToolCalls {
+			if err := ctx.Err(); err != nil {
+				return ChatResult{Usage: totalUsage}, err
+			}
 			if tc.Name != "Read" && tc.Name != "Glob" && tc.Name != "Grep" {
 				msgs = append(msgs, Message{
 					Role: RoleTool,
@@ -201,6 +437,9 @@ func (s *Session) callCriticWithOptionalTools(ctx context.Context, req ModelRequ
 			out, ok := criticTools.Exec(ctx, tc.Name, tc.Args)
 			if !ok {
 				out = ToolOutcome{Content: "unknown tool: " + tc.Name, IsError: true}
+			}
+			if out.Stop || out.Status == ToolStatusAborted {
+				return ChatResult{Usage: totalUsage}, errToolAborted
 			}
 			msgs = append(msgs, Message{
 				Role: RoleTool,

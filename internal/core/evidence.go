@@ -334,7 +334,9 @@ func (l *EvidenceLedger) RecordTool(turn int, call ToolCall, out ToolOutcome) {
 		}
 		ref := l.storeLogLocked("log", fmt.Sprintf("$ %s\n%s", cmd, out.Content))
 		exitCode := 0
-		if out.IsError {
+		if out.HasExitCode {
+			exitCode = out.ExitCode
+		} else if out.IsError {
 			exitCode = 1
 		}
 		ve := ValidationEvidence{

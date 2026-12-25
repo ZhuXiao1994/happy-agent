@@ -237,6 +237,7 @@ func (h *webHost) startTurn(text string) error {
 			"roundId":            roundID,
 			"assistantInContext": true,
 			"reason":             res.Reason,
+			"verifyStatus":       string(res.VerifyStatus),
 			"turns":              res.TurnsRun,
 			"in":                 res.InputTokens,
 			"out":                res.OutputTokens,

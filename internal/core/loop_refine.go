@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -207,6 +208,11 @@ func (p *LoopProgressInfo) FormatLine() string {
 		return fmt.Sprintf("🔁 loop [%d/%d]：已达时长上限，保留当前最佳版本", p.Round, p.MaxRounds)
 	case "canceled":
 		return fmt.Sprintf("🔁 loop [%d/%d]：已取消，保留当前已完成版本", p.Round, p.MaxRounds)
+	case "aborted":
+		if strings.TrimSpace(p.Summary) != "" {
+			return fmt.Sprintf("🔁 loop [%d/%d]：用户中止（%s）", p.Round, p.MaxRounds, strings.TrimSpace(p.Summary))
+		}
+		return fmt.Sprintf("🔁 loop [%d/%d]：用户中止，任务已停止", p.Round, p.MaxRounds)
 	default:
 		if strings.TrimSpace(p.Summary) != "" {
 			return tag + "：" + strings.TrimSpace(p.Summary)
@@ -330,12 +336,29 @@ func (s *Session) RunLoopRefine(ctx context.Context, userText string, lcfg LoopR
 		}))
 
 		// 阶段四（check+judge）：若配置了程序化 check，先按当前代码版本跑验证；
-		// 若 check 失败，直接给出可复现失败证据驱动打磨，绝不放过或冒充通过。
+		// 明确区分真实执行失败（FAIL 可回退修复）与拒停/拒绝/取消/超时/权限阻塞（未执行，不得冒充失败或通过）。
 		var checkRes *CheckResult
 		if lcfg.Check != nil && strings.TrimSpace(lcfg.Check.Command) != "" {
 			cr := s.runProgrammaticCheck(loopCtx, *lcfg.Check, lcfg.CheckRunner)
 			checkRes = &cr
 			if !cr.Passed {
+				if stopLoop, reason, vs, phase, verdict, summary := classifyNonExecutedCheck(cr, isLoopTimeout()); stopLoop {
+					s.appendReviewRecord(LoopReviewRecord{
+						Round:            round,
+						CandidateVersion: cr.CodeVersion,
+						Verdict:          verdict,
+						VerifyStatus:     vs,
+						Verified:         false,
+						Summary:          summary,
+						CheckPassed:      nil,
+						CheckCodeVersion: cr.CodeVersion,
+					})
+					s.emit(loopProgressEvent(s.turn, &LoopProgressInfo{
+						Phase: phase, Round: round, MaxRounds: maxRounds,
+						Verdict: verdict, Verified: false, Summary: summary,
+					}))
+					return finishBest(reason, vs, nil), refinedRounds
+				}
 				passed := false
 				issue := fmt.Sprintf("程序化验证命令 `%s` 失败（exit=%d）：%s", cr.Command, cr.ExitCode, summarizeValidationOutput(cr.Output, true))
 				s.appendReviewRecord(LoopReviewRecord{
@@ -400,6 +423,13 @@ func (s *Session) RunLoopRefine(ctx context.Context, userText string, lcfg LoopR
 		totalOut += cRes.Usage.OutputTokens
 
 		if cErr != nil {
+			if errors.Is(cErr, errToolAborted) {
+				s.emit(loopProgressEvent(s.turn, &LoopProgressInfo{
+					Phase: "aborted", Round: round, MaxRounds: maxRounds, Verdict: "ABORTED",
+					Summary: "审稿工具被用户拒绝并停止，任务已中止",
+				}))
+				return finishBest("aborted", VerifyUnknown, nil), refinedRounds
+			}
 			if ctx.Err() != nil {
 				s.emit(loopProgressEvent(s.turn, &LoopProgressInfo{
 					Phase: "canceled", Round: round, MaxRounds: maxRounds, Verdict: string(VerifyUnknown),
@@ -445,16 +475,29 @@ func (s *Session) RunLoopRefine(ctx context.Context, userText string, lcfg LoopR
 			// check+judge 强不变量：若启用了 check 且代码版本与最近 check 通过版本不一致，必须复跑 check 才可 PASS！
 			if lcfg.Check != nil && strings.TrimSpace(lcfg.Check.Command) != "" && (checkRes == nil || checkVer != curVer) {
 				cr := s.runProgrammaticCheck(loopCtx, *lcfg.Check, lcfg.CheckRunner)
-				p := cr.Passed
-				checkPassedPtr = &p
 				checkVer = cr.CodeVersion
 				if !cr.Passed {
+					if stopLoop, reason, vs, phase, verdict, summary := classifyNonExecutedCheck(cr, isLoopTimeout()); stopLoop {
+						s.appendReviewRecord(LoopReviewRecord{
+							Round: round, CandidateVersion: curVer, Verdict: verdict, VerifyStatus: vs,
+							Summary: summary, CheckPassed: nil, CheckCodeVersion: checkVer,
+						})
+						s.emit(loopProgressEvent(s.turn, &LoopProgressInfo{
+							Phase: phase, Round: round, MaxRounds: maxRounds,
+							Verdict: verdict, Verified: false, Summary: summary,
+						}))
+						return finishBest(reason, vs, nil), refinedRounds
+					}
+					p := cr.Passed
+					checkPassedPtr = &p
 					s.appendReviewRecord(LoopReviewRecord{
 						Round: round, CandidateVersion: curVer, Verdict: "FAIL", VerifyStatus: VerifyFail,
 						Summary: "终版复跑程序化 check 失败", CheckPassed: checkPassedPtr, CheckCodeVersion: checkVer,
 					})
 					return finishBest("completed", VerifyFail, nil), refinedRounds
 				}
+				p := cr.Passed
+				checkPassedPtr = &p
 			}
 			summary := review.Summary
 			if summary == "" {

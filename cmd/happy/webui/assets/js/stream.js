@@ -421,10 +421,11 @@ function onLoopProgress(d) {
     card.el.classList.add('done');
     card.titleEl.textContent = t('loop.maxRounds', { n: turn.loopRefinedCount || m });
     card.statEl.innerHTML = `<span class="warn">UNKNOWN ${m}/${m}</span>`;
-  } else if (phase === 'timeout' || phase === 'canceled') {
+  } else if (phase === 'timeout' || phase === 'canceled' || phase === 'aborted') {
     turn.loopSteps.push({ phase, r, m, verdict: phase.toUpperCase(), summary, issues: [] });
     card.el.classList.add('done');
-    card.titleEl.textContent = t(phase === 'timeout' ? 'loop.timeout' : 'loop.canceled', { r, m });
+    const key = phase === 'timeout' ? 'loop.timeout' : (phase === 'aborted' ? 'loop.aborted' : 'loop.canceled');
+    card.titleEl.textContent = t(key, { r, m });
     card.statEl.innerHTML = `<span class="warn">${esc(phase)}</span>`;
   }
 

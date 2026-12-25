@@ -48,9 +48,17 @@ type Tool interface {
 
 // Result 是工具执行的统一返回。错误不走 error，而是 IsError + Content，
 // 让模型有机会自我纠正（docs/03 §5）。
+// 附加的结构化元数据均为零值安全，供命令类工具向验证器透传真实退出码、CWD 与中止/超时状态。
 type Result struct {
-	Content string
-	IsError bool
+	Content  string
+	IsError  bool
+	Executed bool   // 命令是否实际启动并执行完成
+	ExitCode int    // Executed 为 true 时的真实退出码
+	HasExit  bool   // 区分真实退出码（含 0）与未提供
+	CWD      string // 实际执行工作目录
+	Canceled bool   // 调用方 ctx 取消
+	TimedOut bool   // 命令超时或 deadline 到期
+	NotStart bool   // 参数错误、临时文件准备失败或进程未能启动
 }
 
 // Registry 是工具注册表。

@@ -233,6 +233,7 @@ func init() {
 		"ev.stop.blocked":    {ZH: "\n[目标受阻，已停止]", EN: "\n[goal blocked, stopped]"},
 		"ev.stop.goaltime":   {ZH: "\n[goal 已达时长上限，停止]", EN: "\n[goal time limit reached, stopped]"},
 		"ev.stop.looptime":   {ZH: "\n[loop 已达时长上限，停止]", EN: "\n[loop time limit reached, stopped]"},
+		"ev.stop.checktime":  {ZH: "\n[程序化验证命令超时，任务已停止]", EN: "\n[programmatic check timed out, task stopped]"},
 		"ev.stop.turnlong":   {ZH: "\n[本轮已运行过久，停止。长任务请用 /mode goal]", EN: "\n[turn ran too long, stopped. use /mode goal for long tasks]"},
 		"ev.stop.budget":     {ZH: "\n[成本预算已用完，停止]", EN: "\n[cost budget exhausted, stopped]"},
 		"ev.stop.filter":     {ZH: "\n[模型输出被内容过滤中断，回答可能不完整]", EN: "\n[model output stopped by content filter; response may be incomplete]"},

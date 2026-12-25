@@ -383,6 +383,23 @@ func (s *Session) RunResumableTask(ctx context.Context, cfg ResumableTaskConfig)
 			cr := s.runProgrammaticCheck(taskCtx, *cp.Check, cfg.CheckRunner)
 			checkRes = &cr
 			if !cr.Passed {
+				isTaskTimeout := ctx.Err() == nil && errors.Is(taskCtx.Err(), context.DeadlineExceeded)
+				if stopLoop, reason, vs, _, verdict, summary := classifyNonExecutedCheck(cr, isTaskTimeout); stopLoop {
+					s.appendReviewRecord(LoopReviewRecord{
+						Round: round, CandidateVersion: cr.CodeVersion, Verdict: verdict,
+						VerifyStatus: vs, Verified: false, Summary: summary,
+						CheckPassed: nil, CheckCodeVersion: cr.CodeVersion,
+					})
+					st := StageInterrupted
+					if reason == "completed" || reason == "blocked" {
+						st = StageCompleted
+					}
+					_ = persist(st, reason, vs)
+					r := newTurnResult(reason, totalTurns, cp.TokensIn, cp.TokensOut)
+					r.VerifyStatus = vs
+					r.Final = cp.BestCandidate
+					return r, cp, nil
+				}
 				p := false
 				s.appendReviewRecord(LoopReviewRecord{
 					Round: round, CandidateVersion: cr.CodeVersion, Verdict: "FAIL",
@@ -427,7 +444,10 @@ func (s *Session) RunResumableTask(ctx context.Context, cfg ResumableTaskConfig)
 			if cErr != nil {
 				reason := "completed"
 				st := StageCompleted
-				if ctx.Err() != nil {
+				if errors.Is(cErr, errToolAborted) {
+					reason = "aborted"
+					st = StageInterrupted
+				} else if ctx.Err() != nil {
 					reason = "canceled"
 					st = StageInterrupted
 				} else if taskCtx.Err() == context.DeadlineExceeded {

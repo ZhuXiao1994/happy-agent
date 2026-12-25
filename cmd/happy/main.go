@@ -966,7 +966,12 @@ func run(args []string) int {
 				Check:       checkSpec,
 			})
 			if verbose {
-				fmt.Fprintf(os.Stderr, "[loop] 优化轮数=%d 结束原因=%s\n", refined, res.Reason)
+				fmt.Fprintf(os.Stderr, "[loop] 优化轮数=%d 结束原因=%s 验证状态=%s\n", refined, res.Reason, res.VerifyStatus)
+			}
+			if res.Reason != "completed" {
+				if msg := reasonText(&res); msg != "" {
+					fmt.Fprintf(w, "\n[%s]\n", msg)
+				}
 			}
 		} else {
 			res = sess.Run(ctx, single)
@@ -2396,6 +2401,8 @@ func reasonText(r *core.TurnResult) string {
 		return "goal 已达时长上限，停止"
 	case "loop-timeout":
 		return "loop 已达时长上限，停止"
+	case "check-timeout":
+		return "程序化验证命令超时，任务已停止"
 	case "turn-timeout":
 		return "本轮已运行过久，停止（长任务请用 --mode goal）"
 	case "budget-exceeded":

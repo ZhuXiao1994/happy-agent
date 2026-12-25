@@ -18,11 +18,15 @@ type ToolRunner interface {
 
 // ToolOutcome 是工具执行结果。
 type ToolOutcome struct {
-	Content string
-	IsError bool
-	Summary string // UI 用一句话摘要
-	// Stop 为 true 表示应终止整个 turn（用户主动中止，docs/02 T7）
-	Stop bool
+	Content     string
+	IsError     bool
+	Summary     string // UI 用一句话摘要
+	Stop        bool   // Stop 为 true 表示应终止整个 turn（用户主动中止，docs/02 T7）
+	Status      ToolExecStatus
+	Executed    bool
+	ExitCode    int
+	HasExitCode bool
+	CWD         string
 }
 
 // LoopConfig 是主循环的配置。
