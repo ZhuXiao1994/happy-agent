@@ -67,6 +67,12 @@ export function applyState(s) {
   $$('button[data-mode]', el.modeSeg).forEach((b) => {
     b.classList.toggle('active', b.dataset.mode === store.appState.mode);
   });
+  if (el.loopRoundsBtn) {
+    const isLoop = store.appState.mode === 'loop';
+    const rounds = Number(store.appState.loopRounds) || 3;
+    el.loopRoundsBtn.textContent = '×' + rounds;
+    el.loopRoundsBtn.classList.toggle('hidden', !isLoop);
+  }
 
   const th = s.thinking || 'off';
   el.thinkLabel.textContent = t('think.prefix') + thinkLabel(th);
@@ -300,6 +306,10 @@ function ensureTurn(roundId = '', inCtx = true) {
     toolsBox: null,
     tools: new Map(),
     pojiaShown: false,
+    loopCard: null,
+    loopSteps: [],
+    loopRefinedCount: 0,
+    loopAwaitingDraft: false,
   };
   syncHasMessages();
   enforceDomCap();
@@ -308,6 +318,15 @@ function ensureTurn(roundId = '', inCtx = true) {
 }
 
 function ensureTextSeg(turn) {
+  if (turn.loopAwaitingDraft) {
+    // 进入新一轮打磨输出：移除旧版草稿正文，仅突出展示当前最新打磨版，不堆叠多份长稿
+    $$(':scope > .md', turn.body).forEach((n) => n.remove());
+    turn.fullTexts = [];
+    turn.segEl = null;
+    turn.segBuf = '';
+    turn.dirty = false;
+    turn.loopAwaitingDraft = false;
+  }
   if (!turn.segEl) {
     const d = document.createElement('div');
     d.className = 'md streaming';
@@ -317,6 +336,93 @@ function ensureTextSeg(turn) {
     turn.toolsBox = null;
   }
   return turn.segEl;
+}
+
+function ensureLoopCard(turn) {
+  if (turn.loopCard) return turn.loopCard;
+  const card = document.createElement('div');
+  card.className = 'loop-card';
+  card.innerHTML = `
+    <div class="loop-card-head">
+      <span class="loop-ico">${ICONS.loop}</span>
+      <span class="loop-title"></span>
+      <span class="loop-stat"><span class="spin"></span></span>
+      ${ICONS.chev}
+    </div>
+    <div class="loop-card-body"></div>
+  `;
+  $('.loop-card-head', card).onclick = () => card.classList.toggle('open');
+  turn.body.insertBefore(card, turn.body.firstChild);
+  turn.loopCard = {
+    el: card,
+    titleEl: $('.loop-title', card),
+    statEl: $('.loop-stat', card),
+    bodyEl: $('.loop-card-body', card),
+  };
+  return turn.loopCard;
+}
+
+function onLoopProgress(d) {
+  const turn = ensureTurn();
+  const card = ensureLoopCard(turn);
+  const phase = d.phase || '';
+  const r = Number(d.round) || 1;
+  const m = Number(d.maxRounds) || 3;
+  const issues = Array.isArray(d.issues) ? d.issues : [];
+  const summary = d.summary || '';
+
+  if (phase === 'reviewing') {
+    sealTextSeg(turn);
+    card.el.classList.remove('done');
+    const txt = t('loop.reviewing', { r, m });
+    card.titleEl.textContent = txt;
+    card.statEl.innerHTML = '<span class="spin"></span>';
+    turn.thinking.querySelector('.t-status').textContent = txt;
+    maybeScroll();
+    return;
+  }
+
+  if (phase === 'revise') {
+    turn.loopRefinedCount++;
+    turn.loopAwaitingDraft = true;
+    turn.loopSteps.push({ phase, r, m, verdict: 'REVISE', summary, issues });
+    card.el.classList.remove('done');
+    const txt = t('loop.revise', { r, m, n: issues.length });
+    card.titleEl.textContent = txt;
+    card.statEl.innerHTML = `<span class="warn">${r}/${m}</span><span class="spin"></span>`;
+    turn.thinking.querySelector('.t-status').textContent = txt;
+  } else if (phase === 'pass') {
+    turn.loopSteps.push({ phase, r, m, verdict: 'PASS', summary, issues: [] });
+    card.el.classList.add('done');
+    card.titleEl.textContent = turn.loopRefinedCount > 0
+      ? t('loop.passRefined', { n: turn.loopRefinedCount })
+      : t('loop.passFirst', { r });
+    card.statEl.innerHTML = '<span class="ok">✓ PASS</span>';
+  } else if (phase === 'max_rounds') {
+    card.el.classList.add('done');
+    card.titleEl.textContent = t('loop.maxRounds', { n: turn.loopRefinedCount || m });
+    card.statEl.innerHTML = `<span class="ok">✓ ${m}/${m}</span>`;
+  } else if (phase === 'timeout' || phase === 'canceled') {
+    turn.loopSteps.push({ phase, r, m, verdict: phase.toUpperCase(), summary, issues: [] });
+    card.el.classList.add('done');
+    card.titleEl.textContent = t(phase === 'timeout' ? 'loop.timeout' : 'loop.canceled', { r, m });
+    card.statEl.innerHTML = `<span class="warn">${esc(phase)}</span>`;
+  }
+
+  card.bodyEl.innerHTML = turn.loopSteps.map((st) => {
+    const cls = st.verdict === 'PASS' ? 'pass' : (st.verdict === 'REVISE' ? 'revise' : 'info');
+    const listHtml = st.issues && st.issues.length
+      ? `<ul class="loop-issues">${st.issues.map((it) => `<li>${esc(it)}</li>`).join('')}</ul>`
+      : '';
+    return `<div class="loop-step">
+      <div class="loop-step-head">
+        <span class="loop-badge ${cls}">${esc(st.verdict || st.phase)}</span>
+        <span class="loop-step-summary">${esc(t('loop.stepRound', { r: st.r, m: st.m }))}${st.summary ? ' · ' + esc(st.summary) : ''}</span>
+      </div>
+      ${listHtml}
+    </div>`;
+  }).join('');
+  maybeScroll();
 }
 
 function scheduleStreamFlush() {
@@ -628,7 +734,7 @@ function finishCurrentTurn(d) {
   refreshProjects();
 }
 
-// ───────────── SSE 事件分发（覆盖全部 11 种 core.Event） ─────────────
+// ───────────── SSE 事件分发（覆盖全部 12 种 core.Event） ─────────────
 export function handleEvent(ev) {
   if (!ev || !ev.type) return;
   const d = ev.data || {};
@@ -708,6 +814,9 @@ export function handleEvent(ev) {
       break;
     case 'goal':
       appendCallout('info', t('turn.goalProgress', { n: d.turn || 1, text: d.text || '' }), store.curTurn);
+      break;
+    case 'loop':
+      onLoopProgress(d);
       break;
     case 'error':
       appendCallout('err', t('turn.errorPrefix') + (d.message || t('turn.unknownErr')), store.curTurn);

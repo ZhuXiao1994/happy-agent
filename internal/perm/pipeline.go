@@ -41,6 +41,7 @@ const (
 	ModeDefault Mode = "default"
 	ModeYolo    Mode = "yolo"
 	ModeGoal    Mode = "goal"
+	ModeLoop    Mode = "loop"
 )
 
 // Gate 把守卫、模式、审批统一成一次判定。
@@ -300,9 +301,9 @@ var ErrUserStop = errors.New("用户拒绝并停止")
 // 其余一律 return nil —— **所有 MCP 工具完全跳过了权限检查**，
 // default 模式下也能无确认执行任意外部工具。
 //
-// yolo / goal 模式仍跳过确认（用户明确选择了"别问我"），与内置工具一致。
+// yolo / goal / loop 模式仍跳过确认（用户明确选择了"别问我"），与内置工具一致。
 func (g *Gate) CheckForeignTool(ctx context.Context, tool, target, preview string) error {
-	if m := g.Mode(); m == ModeYolo || m == ModeGoal {
+	if m := g.Mode(); m == ModeYolo || m == ModeGoal || m == ModeLoop {
 		return nil
 	}
 	return g.ask(ctx, tool, target,

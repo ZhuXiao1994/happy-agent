@@ -29,6 +29,8 @@ func TestREPLSinkCoversUserVisibleEvents(t *testing.T) {
 			Text: &core.TextDelta{Delta: "摘要"}}, "上下文已压缩"},
 		{"goal 进度", core.Event{Kind: core.EvGoalProgress,
 			Text: &core.TextDelta{Delta: "🎯 goal 进度"}}, "goal 进度"},
+		{"loop 进度", core.Event{Kind: core.EvLoopProgress,
+			Loop: &core.LoopProgressInfo{Phase: "revise", Round: 1, MaxRounds: 3, Verdict: "REVISE", Summary: "缺边界", Issues: []string{"补边界"}}}, "loop 审稿"},
 		{"错误", core.Event{Kind: core.EvError, Err: sinkErr("boom")}, "boom"},
 	}
 

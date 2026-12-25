@@ -20,6 +20,7 @@ export const permLabel = (k) => t(k === 'global' ? 'perm.global' : 'perm.workspa
 export const store = {
   appState: {
     mode: 'default',
+    loopRounds: 3,
     boundary: 'workspace',
     thinking: 'off',
     lang: 'zh',
@@ -95,6 +96,7 @@ export const el = {
   modelProvider: $('#model-provider'),
   modelName: $('#model-name'),
   modeSeg: $('#mode-seg'),
+  loopRoundsBtn: $('#loop-rounds-btn'),
   permBtn: $('#perm-btn'),
   permLabel: $('#perm-label'),
   permMenu: $('#perm-menu'),
@@ -127,6 +129,7 @@ export const ICONS = {
   check: '<svg class="check" viewBox="0 0 24 24"><path d="m5 12 5 5L20 7"/></svg>',
   miniCheck: '<svg viewBox="0 0 24 24"><path d="m5 12 5 5L20 7"/></svg>',
   shield: '<svg viewBox="0 0 24 24"><path d="M12 3 4 7v5c0 5 3.5 8.5 8 9 4.5-.5 8-4 8-9V7z"/><path d="M12 8v4M12 16h.01"/></svg>',
+  loop: '<svg viewBox="0 0 24 24"><path d="M17 2l4 4-4 4"/><path d="M3 11v-1a4 4 0 0 1 4-4h14"/><path d="M7 22l-4-4 4-4"/><path d="M21 13v1a4 4 0 0 1-4 4H3"/></svg>',
   close: '<svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></svg>',
 };
 

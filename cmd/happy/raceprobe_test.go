@@ -135,9 +135,9 @@ func TestRaceProbe_LockedStructNoTear(t *testing.T) {
 // 读到的是脏字符串或触发运行时 map/内存错误（无 -race 时表现为 panic 或非法值）。
 func TestRaceProbe_LiveSessionConcurrentModeBoundary(t *testing.T) {
 	live := &liveSession{mode: "default", boundary: "workspace"}
-	modes := []string{"plan", "default", "yolo", "goal"}
+	modes := []string{"plan", "default", "yolo", "goal", "loop"}
 	boundaries := []string{"workspace", "global"}
-	validMode := map[string]bool{"plan": true, "default": true, "yolo": true, "goal": true}
+	validMode := map[string]bool{"plan": true, "default": true, "yolo": true, "goal": true, "loop": true}
 	validBoundary := map[string]bool{"workspace": true, "global": true}
 
 	var wg sync.WaitGroup

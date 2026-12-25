@@ -134,6 +134,8 @@ type webState struct {
 	Pojia         bool            `json:"pojia"`
 	Notify        notify.Settings `json:"notify"`
 	Goal          string          `json:"goal"`
+	LoopRounds    int             `json:"loopRounds"`
+	LoopFocus     string          `json:"loopFocus,omitempty"`
 	Running       bool            `json:"running"`
 	SessionFile   string          `json:"sessionFile"`
 	ContextTokens int             `json:"contextTokens"`
@@ -171,6 +173,8 @@ func (h *webHost) state() webState {
 		Pojia:         l.Pojia(),
 		Notify:        l.NotifySettings(),
 		Goal:          l.GoalObjective(),
+		LoopRounds:    l.LoopRounds(),
+		LoopFocus:     l.LoopFocus(),
 		Running:       running,
 		SessionFile:   h.currentSessionFile(),
 		ContextTokens: l.ContextTokens(),

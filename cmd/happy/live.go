@@ -97,6 +97,12 @@ type liveSession struct {
 	onGoalSet      func(obj string)
 	onGoalDone     func(met bool)
 
+	// loop 质量打磨模式（docs/design/23-loop-mode.md）
+	loopMaxRounds   int
+	loopMaxMinutes  int
+	loopFocus       string
+	lastLoopRefined int
+
 	// 模型切换（里程碑 179）：/model 命令用。
 	// modelStatus 返回当前状态供展示；switchModel 真正切换并返回错误。
 	modelStatus func() tui.ModelStatusInfo
@@ -252,6 +258,9 @@ func (l *liveSession) Run(ctx context.Context, text string) core.TurnResult {
 	l.toolRecMu.Unlock()
 
 	var res core.TurnResult
+	l.mu.Lock()
+	l.lastLoopRefined = 0
+	l.mu.Unlock()
 	if mode == "goal" {
 		obj := goalObj
 		if obj == "" {
@@ -274,6 +283,25 @@ func (l *liveSession) Run(ctx context.Context, text string) core.TurnResult {
 		if l.onGoalDone != nil {
 			l.onGoalDone(met)
 		}
+	} else if mode == "loop" {
+		l.mu.Lock()
+		maxRounds := l.loopMaxRounds
+		maxMin := l.loopMaxMinutes
+		focus := l.loopFocus
+		l.mu.Unlock()
+		var maxDur time.Duration
+		if maxMin > 0 {
+			maxDur = time.Duration(maxMin) * time.Minute
+		}
+		var refined int
+		res, refined = s.RunLoopRefine(turnCtx, text, core.LoopRefineConfig{
+			MaxRounds:   maxRounds,
+			MaxDuration: maxDur,
+			Focus:       focus,
+		})
+		l.mu.Lock()
+		l.lastLoopRefined = refined
+		l.mu.Unlock()
 	} else {
 		res = s.Run(turnCtx, text)
 	}
@@ -659,6 +687,7 @@ func (l *liveSession) NewSession() error {
 	oldWriter := l.writer
 	l.writer = nil
 	l.goalObjective = ""
+	l.loopFocus = ""
 	l.restoredHistory = false
 	l.recErr = nil
 	l.statTurns = 0
@@ -708,6 +737,7 @@ func (l *liveSession) ClearSession() error {
 	l.restoredHistory = false
 	l.recErr = nil
 	l.goalObjective = ""
+	l.loopFocus = ""
 	// 会话统计归零（底栏的 轮/步/模型用时/工具用时/TTFT 都是"当前会话的内容"）。
 	l.statTurns = 0
 	l.statSteps = 0
@@ -877,6 +907,34 @@ func (l *liveSession) GoalObjective() string {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return l.goalObjective
+}
+
+// SetLoopRounds 设置 loop 模式最大优化轮数（钳位到 1~10）。
+func (l *liveSession) SetLoopRounds(n int) {
+	l.mu.Lock()
+	l.loopMaxRounds = core.NormalizeLoopRounds(n)
+	l.mu.Unlock()
+}
+
+// LoopRounds 返回 loop 模式当前最大优化轮数（默认 3）。
+func (l *liveSession) LoopRounds() int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return core.NormalizeLoopRounds(l.loopMaxRounds)
+}
+
+// SetLoopFocus 设置 loop 模式可选的审稿焦点。
+func (l *liveSession) SetLoopFocus(focus string) {
+	l.mu.Lock()
+	l.loopFocus = strings.TrimSpace(focus)
+	l.mu.Unlock()
+}
+
+// LoopFocus 返回当前 loop 审稿焦点。
+func (l *liveSession) LoopFocus() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.loopFocus
 }
 
 // SetMode 切换模式并重建。
@@ -1532,17 +1590,26 @@ func (l *liveSession) NotifyApproval(req perm.ApprovalRequest) {
 func (l *liveSession) notifyTurnFinished(dur time.Duration, res core.TurnResult) {
 	l.mu.Lock()
 	n := l.notifier
+	mode := l.mode
+	refined := l.lastLoopRefined
 	l.mu.Unlock()
 	if n == nil {
 		return
 	}
 	kind := notify.KindDone
 	title := i18n.T("notify.done_title")
-	if res.Reason == "error" || res.Reason == "budget_exceeded" || res.Reason == "max_turns" {
+	if res.Reason == "error" || res.Reason == "budget_exceeded" || res.Reason == "budget-exceeded" || res.Reason == "max_turns" || res.Reason == "max-turns" {
 		kind = notify.KindError
 		title = i18n.T("notify.err_title")
 	}
 	body := fmt.Sprintf("%.0fs", dur.Seconds())
+	if mode == "loop" && kind == notify.KindDone {
+		if refined > 0 {
+			body += " · " + i18n.Tf("loop.notify_refined", refined)
+		} else {
+			body += " · " + i18n.T("loop.notify_pass")
+		}
+	}
 	if first := firstLinePreview(res.Final, 120); first != "" {
 		body += " · " + first
 	} else if res.Reason != "" {

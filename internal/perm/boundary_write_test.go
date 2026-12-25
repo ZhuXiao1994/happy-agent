@@ -18,7 +18,7 @@ import (
 func TestGlobalAllowsOutOfWorkspaceWrite(t *testing.T) {
 	root := t.TempDir()
 	g, _ := NewGuard(Policy{Root: root, Boundary: BoundaryGlobal})
-	for _, mode := range []Mode{ModeDefault, ModeYolo, ModeGoal} {
+	for _, mode := range []Mode{ModeDefault, ModeYolo, ModeGoal, ModeLoop} {
 		gate := NewGate(g, nil, mode)
 		outside := filepath.Join(t.TempDir(), "x.txt")
 		if err := gate.CheckWrite(context.Background(), "Write", outside, ""); err != nil {
@@ -31,7 +31,7 @@ func TestGlobalAllowsOutOfWorkspaceWrite(t *testing.T) {
 func TestWorkspaceDeniesOutOfWorkspaceWrite(t *testing.T) {
 	root := t.TempDir()
 	g, _ := NewGuard(Policy{Root: root, Boundary: BoundaryWorkspace})
-	for _, mode := range []Mode{ModeDefault, ModeYolo, ModeGoal} {
+	for _, mode := range []Mode{ModeDefault, ModeYolo, ModeGoal, ModeLoop} {
 		gate := NewGate(g, nil, mode)
 		outside := filepath.Join(t.TempDir(), "x.txt")
 		if err := gate.CheckWrite(context.Background(), "Write", outside, ""); err == nil {
@@ -44,7 +44,7 @@ func TestWorkspaceDeniesOutOfWorkspaceWrite(t *testing.T) {
 func TestWorkspaceAllowsInsideNoAsk(t *testing.T) {
 	root := t.TempDir()
 	g, _ := NewGuard(Policy{Root: root, Boundary: BoundaryWorkspace})
-	for _, mode := range []Mode{ModeDefault, ModeYolo, ModeGoal} {
+	for _, mode := range []Mode{ModeDefault, ModeYolo, ModeGoal, ModeLoop} {
 		gate := NewGate(g, nil, mode) // nil approver：若触发询问会报错
 		if err := gate.CheckWrite(context.Background(), "Write", "a.txt", ""); err != nil {
 			t.Fatalf("%s/workspace 下工作区内写应直接放行（不询问），实得: %v", mode, err)
@@ -56,7 +56,7 @@ func TestWorkspaceAllowsInsideNoAsk(t *testing.T) {
 func TestGlobalAllowsInsideNoAsk(t *testing.T) {
 	root := t.TempDir()
 	g, _ := NewGuard(Policy{Root: root, Boundary: BoundaryGlobal})
-	for _, mode := range []Mode{ModeDefault, ModeYolo, ModeGoal} {
+	for _, mode := range []Mode{ModeDefault, ModeYolo, ModeGoal, ModeLoop} {
 		gate := NewGate(g, nil, mode)
 		if err := gate.CheckWrite(context.Background(), "Write", "a.txt", ""); err != nil {
 			t.Fatalf("%s/global 下工作区内写应放行，实得: %v", mode, err)
@@ -68,7 +68,7 @@ func TestGlobalAllowsInsideNoAsk(t *testing.T) {
 func TestSystemProtectedDeniedEvenInGlobalYolo(t *testing.T) {
 	root := t.TempDir()
 	g, _ := NewGuard(Policy{Root: root, Boundary: BoundaryGlobal})
-	for _, mode := range []Mode{ModeDefault, ModeYolo, ModeGoal} {
+	for _, mode := range []Mode{ModeDefault, ModeYolo, ModeGoal, ModeLoop} {
 		gate := NewGate(g, nil, mode)
 		for _, p := range []string{
 			`C:\Windows\System32\drivers\etc\hosts`,
@@ -90,6 +90,26 @@ func TestWorkspaceBashRedirectOutsideBlocked(t *testing.T) {
 	gate := NewGate(g, nil, ModeYolo)
 	if err := gate.CheckCommand(context.Background(), `echo hi > ../out.txt`); err == nil {
 		t.Fatal("workspace 边界下 Bash 重定向写越界必须被拦")
+	}
+}
+
+// L7：loop 模式下放行审批同 yolo/goal，但硬 Deny 与越界保护绝对不变。
+func TestLoopMode_L7_SecurityBoundaryIntact(t *testing.T) {
+	root := t.TempDir()
+	g, _ := NewGuard(Policy{Root: root, Boundary: BoundaryWorkspace})
+	gate := NewGate(g, nil, ModeLoop)
+
+	if err := gate.CheckCommand(context.Background(), "rm -rf /"); err == nil {
+		t.Fatal("loop 模式下危险命令 rm -rf / 必须被硬 Deny")
+	}
+	if err := gate.CheckCommand(context.Background(), `echo hi > ../escape.txt`); err == nil {
+		t.Fatal("loop/workspace 模式下越界写入必须被拦截")
+	}
+	if err := gate.CheckWrite(context.Background(), "Write", `C:\Windows\System32\drivers\etc\hosts`, ""); err == nil {
+		t.Fatal("loop 模式下写系统保护目录必须被拦截")
+	}
+	if err := gate.CheckForeignTool(context.Background(), "mcp_echo", "arg", ""); err != nil {
+		t.Fatalf("loop 模式下外部工具放行策略应同 yolo/goal，实得: %v", err)
 	}
 }
 

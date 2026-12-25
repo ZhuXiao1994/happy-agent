@@ -35,6 +35,8 @@ func TestRenderEventCoversUserVisibleEvents(t *testing.T) {
 			Text: &core.TextDelta{Delta: "摘要"}}, "上下文已压缩"},
 		{"goal 进度", core.Event{Kind: core.EvGoalProgress,
 			Text: &core.TextDelta{Delta: "🎯 goal 进度"}}, "goal 进度"},
+		{"loop 进度", core.Event{Kind: core.EvLoopProgress,
+			Loop: &core.LoopProgressInfo{Phase: "pass", Round: 1, MaxRounds: 3, Verdict: "PASS", Summary: "完整"}}, "loop 审稿"},
 		{"错误", core.Event{Kind: core.EvError, Err: errString("boom")}, "错误"},
 		{"非正常结束", core.Event{Kind: core.EvTurnFinished,
 			Finished: &core.TurnResult{Reason: "max-turns"}}, "轮次上限"},

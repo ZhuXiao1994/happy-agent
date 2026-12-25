@@ -637,6 +637,15 @@ func (r *REPL) EventSink() func(core.Event) {
 				r.emitf("%s\n", style.FG(style.Goal, e.Text.Delta))
 			}
 
+		case core.EvLoopProgress:
+			if line := e.Loop.FormatLine(); line != "" {
+				if streaming {
+					r.emitln()
+					streaming = false
+				}
+				r.emitf("%s\n", style.FG(style.Plan, line))
+			}
+
 		case core.EvPojiaInjected:
 			if streaming {
 				r.emitln()
@@ -679,6 +688,8 @@ func (r *REPL) EventSink() func(core.Event) {
 					r.emitln(style.FG(style.Warn, i18n.T("ev.stop.blocked")))
 				case "goal-timeout":
 					r.emitln(style.FG(style.Warn, i18n.T("ev.stop.goaltime")))
+				case "loop-timeout":
+					r.emitln(style.FG(style.Warn, i18n.T("ev.stop.looptime")))
 				case "turn-timeout":
 					r.emitln(style.FG(style.Warn, i18n.T("ev.stop.turnlong")))
 				case "budget-exceeded":
@@ -1272,7 +1283,7 @@ func (r *REPL) handleCommand(cmd string) bool {
 			// 里程碑 188：无参 /mode 改成和 /provider 一样的交互菜单——
 			// 弹 ↑↓ 选择当前模式（真终端），不可用时退回数字选择。
 			r.modeSelectFlow()
-		} else if arg != "plan" && arg != "default" && arg != "yolo" && arg != "goal" {
+		} else if arg != "plan" && arg != "default" && arg != "yolo" && arg != "goal" && arg != "loop" {
 			// 非法模式名必须拒绝。
 			//
 			// 缺陷（里程碑 89）：原来直接把 arg 塞给 SetMode 并回显
@@ -1806,8 +1817,15 @@ func (r *REPL) applySwitchWorkspace(path string) {
 	r.render()
 }
 
+// loopConfigurable 是可选扩展接口，供支持 loop 参数微调的会话实现（如 liveSession）。
+type loopConfigurable interface {
+	SetLoopRounds(n int)
+	LoopRounds() int
+	SetLoopFocus(focus string)
+}
+
 // applyMode 是切换模式的统一入口（带参 /mode 与菜单选择都走这里）。
-// extra 是 /mode goal 后面跟着的判据词（可为空）。
+// extra 是 /mode goal 后面跟着的判据词，或 /mode loop 后面跟着的轮数/焦点（可为空）。
 func (r *REPL) applyMode(mode string, extra []string) {
 	r.Sess.SetMode(mode)
 	msg := i18n.Tf("msg.mode_set", mode)
@@ -1820,6 +1838,23 @@ func (r *REPL) applyMode(mode string, extra []string) {
 			// 文档 14 §4.2：不带判据时追问一句
 			msg += "\n" + style.FG(style.Goal, "这个 goal 的完成判据是什么？下一条消息将作为判据。")
 			r.awaitGoalCriteria = true
+		}
+	} else if mode == "loop" {
+		if lc, ok := r.Sess.(loopConfigurable); ok {
+			focusParts := extra
+			if len(extra) > 0 {
+				if n, err := strconv.Atoi(extra[0]); err == nil && n > 0 {
+					lc.SetLoopRounds(n)
+					focusParts = extra[1:]
+				}
+			}
+			focus := strings.TrimSpace(strings.Join(focusParts, " "))
+			lc.SetLoopFocus(focus)
+			if focus != "" {
+				msg += fmt.Sprintf("（最多 %d 轮优化，焦点：%s）", lc.LoopRounds(), focus)
+			} else {
+				msg += fmt.Sprintf("（最多 %d 轮优化）", lc.LoopRounds())
+			}
 		}
 	}
 	fmt.Fprintf(r.out, "%s\n", style.FG(style.Accent, msg))
@@ -2196,6 +2231,8 @@ func modeDesc(m string) string {
 		return i18n.T("mode.desc.yolo")
 	case "goal":
 		return i18n.T("mode.desc.goal")
+	case "loop":
+		return i18n.T("mode.desc.loop")
 	default:
 		return ""
 	}
@@ -3592,7 +3629,7 @@ func (r *REPL) reportSnapshotError() {
 }
 
 // modeChoices 是 /mode 的合法参数（顺序即帮助里的展示顺序）。
-var modeChoices = []string{"plan", "default", "yolo", "goal"}
+var modeChoices = []string{"plan", "default", "yolo", "goal", "loop"}
 
 // permChoices 是 /perm 的合法参数。
 var permChoices = []string{"workspace", "global"}

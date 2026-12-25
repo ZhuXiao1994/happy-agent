@@ -52,7 +52,9 @@ docs/
 | [20-gui-options.md](design/20-gui-options.md) | **Web 前端与 GUI 架构手册（阶段 1 `--web` 已实现）**：文件地图、HTTP/SSE 契约、项目树、`tok/s`、提问/回复独立上下文勾选、Wails 路线 |
 | [21-continuation-plan.md](design/21-continuation-plan.md) | 冻结期之后的候选路线 |
 | [22-notify-and-web-polish.md](design/22-notify-and-web-polish.md) | **跨平台消息通知与 Web 代码拆分 / Markdown 升级规划**（已定稿） |
-| [23-loop-mode.md](design/23-loop-mode.md) | **`loop` 高质量迭代打磨模式规划**（Draft → 干净视角 Critic → Refine，排期 v1.7） |
+| [23-loop-mode.md](design/23-loop-mode.md) | **`loop` 高质量迭代打磨模式规划**（Draft → 干净视角 Critic → Refine，v1.7 已落地） |
+| [24-modes-reference.md](design/24-modes-reference.md) | **五模式全景参考手册（以当前代码为准）**：`plan`/`default`/`yolo`/`goal`/`loop` 机制拆解、源码地图与待评审优化点 |
+| [25-modes-v2.md](design/25-modes-v2.md) | 📝 **模式体系 v2 评审稿**：拆为「权限档位 × 执行工作流」两轴、goal/loop 合并为可插拔验证器、plan 交接流程、落地顺序 |
 
 ### pojia/ — 破甲
 
