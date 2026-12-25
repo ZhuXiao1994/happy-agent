@@ -270,6 +270,11 @@ func (l *liveSession) Run(ctx context.Context, text string) core.TurnResult {
 			l.mu.Unlock()
 			if l.onGoalSet != nil {
 				l.onGoalSet(obj)
+				// R-05：onGoalSet 可能重建了 l.sess，本轮必须立即读取最新 Session，
+				// 避免首条 Goal 消息仍在无 <goal_mode> 判据的旧 Session 上运行。
+				l.mu.Lock()
+				s = l.sess
+				l.mu.Unlock()
 			}
 		}
 		var met bool
@@ -895,11 +900,16 @@ func shortHash(h string) string {
 	return h
 }
 
-// SetGoalObjective 设定 goal 判据（/mode goal <判据>）。
+// SetGoalObjective 设定 goal 判据（/mode goal <判据>），并同步更新当前 Session 判据（R-05）。
 func (l *liveSession) SetGoalObjective(obj string) {
 	l.mu.Lock()
 	l.goalObjective = obj
+	inGoal := l.mode == "goal"
+	cb := l.onGoalSet
 	l.mu.Unlock()
+	if inGoal && cb != nil {
+		cb(obj)
+	}
 }
 
 // GoalObjective 返回当前判据。

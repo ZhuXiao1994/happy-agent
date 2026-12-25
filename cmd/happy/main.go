@@ -1685,20 +1685,20 @@ func run(args []string) int {
 		live.mu.Unlock()
 		return nil
 	}
-	// goal 模式：判据变化时重建 session 的 system prompt（docs/14 §4.2）
+	// goal 模式：判据变化（设定/更改/清空）时基于当前历史重建 session 并更新 system prompt（R-05）。
+	// 关键修复：此前用启动时的 restored 恢复历史，导致切换/设置 goal 丢掉当前对话上下文，
+	// 且未沿用当前模型 curModel、Summarizer、ReasoningEffort 与 RequestHook。
 	live.onGoalSet = func(obj string) {
-		if obj == "" {
-			return
+		live.mu.Lock()
+		var carry []core.Message
+		if live.sess != nil {
+			carry = live.sess.History().Snapshot()
 		}
+		live.mu.Unlock()
+
+		s := makeSess("goal", sink, carry)
 		base := pojia.BuildText(pojiaState, middle)
-		withGoal := core.BuildGoalSystem(base, obj)
-		s := core.NewSession(core.LoopConfig{
-			Model: model, Tools: runner, System: withGoal,
-			MaxTurns: cfg.MaxTurns, MaxTokens: cfg.MaxOutput,
-			ContextBudget: budget, Cost: costTracker, Guard: pojiaGuard, SessionID: sid,
-			OnEvent: sink,
-		})
-		restoreHistory(s, restored)
+		s.SetSystem(core.BuildGoalSystem(base, obj))
 		live.mu.Lock()
 		live.sess = s
 		live.mu.Unlock()

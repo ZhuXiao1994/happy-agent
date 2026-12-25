@@ -88,6 +88,10 @@ func ParseLoopReview(text string) LoopReview {
 				rev.Verdict = "PASS"
 			} else if strings.HasPrefix(v, "REVISE") {
 				rev.Verdict = "REVISE"
+			} else if strings.HasPrefix(v, "FAIL") {
+				rev.Verdict = "FAIL"
+			} else if strings.HasPrefix(v, "BLOCKED") {
+				rev.Verdict = "BLOCKED"
 			}
 		case strings.HasPrefix(lLow, "summary:"):
 			inIssues = false
@@ -105,7 +109,7 @@ func ParseLoopReview(text string) LoopReview {
 			}
 		}
 	}
-	if rev.Verdict == "PASS" || rev.Verdict == "REVISE" {
+	if rev.Verdict == "PASS" || rev.Verdict == "REVISE" || rev.Verdict == "FAIL" || rev.Verdict == "BLOCKED" {
 		rev.Parsed = true
 	}
 	return rev
@@ -178,11 +182,21 @@ func (p *LoopProgressInfo) FormatLine() string {
 			return fmt.Sprintf("%s：审稿通过，提前收敛（%s）", tag, strings.TrimSpace(p.Summary))
 		}
 		return tag + "：审稿通过，提前收敛"
+	case "unknown":
+		if strings.TrimSpace(p.Summary) != "" {
+			return fmt.Sprintf("%s：未验证 [UNKNOWN]（%s）", tag, strings.TrimSpace(p.Summary))
+		}
+		return tag + "：审稿状态未知 [UNKNOWN]，当前版本未经验证"
+	case "blocked":
+		if strings.TrimSpace(p.Summary) != "" {
+			return fmt.Sprintf("%s：外部受阻 [BLOCKED]（%s）", tag, strings.TrimSpace(p.Summary))
+		}
+		return tag + "：外部受阻 [BLOCKED]"
 	case "max_rounds":
 		if strings.TrimSpace(p.Summary) != "" {
 			return fmt.Sprintf("🔁 loop [%d/%d]：%s", p.Round, p.MaxRounds, strings.TrimSpace(p.Summary))
 		}
-		return fmt.Sprintf("🔁 loop [%d/%d]：已达最大优化轮数，交付最佳版本", p.Round, p.MaxRounds)
+		return fmt.Sprintf("🔁 loop [%d/%d]：已达最大优化轮数，最终版本未经复审 [UNKNOWN]", p.Round, p.MaxRounds)
 	case "timeout":
 		return fmt.Sprintf("🔁 loop [%d/%d]：已达时长上限，保留当前最佳版本", p.Round, p.MaxRounds)
 	case "canceled":
@@ -230,14 +244,16 @@ func (s *Session) RunLoopRefine(ctx context.Context, userText string, lcfg LoopR
 
 	if isLoopTimeout() {
 		r := newTurnResult("loop-timeout", totalTurns, totalIn, totalOut)
+		r.VerifyStatus = VerifyUnknown
 		r.Final = draftRes.Final
 		s.emit(loopProgressEvent(s.turn, &LoopProgressInfo{
-			Phase: "timeout", Round: 0, MaxRounds: maxRounds,
+			Phase: "timeout", Round: 0, MaxRounds: maxRounds, Verdict: string(VerifyUnknown),
 			Summary: fmt.Sprintf("初稿阶段已达时长上限 %s", maxDuration),
 		}))
 		return r, 0
 	}
 	if draftRes.Reason != "completed" || strings.TrimSpace(draftRes.Final) == "" {
+		draftRes.VerifyStatus = VerifyUnknown
 		return draftRes, 0
 	}
 
@@ -263,10 +279,21 @@ func (s *Session) RunLoopRefine(ctx context.Context, userText string, lcfg LoopR
 		s.history.ReplaceAll(finalMsgs)
 	}
 
-	finishBest := func(reason string) TurnResult {
-		compactRefinedHistory(bestDraft)
+	finishBest := func(reason string, vs VerifyStatus, unrevTools []string) TurnResult {
+		finalText := bestDraft
+		// R-02：打磨中断回退旧文字时，若该轮已执行写/命令类工具，工作区磁盘文件并未自动回滚，
+		// 必须显式告警，避免把回退旧文字误导为代码已恢复。
+		if len(unrevTools) > 0 {
+			note := fmt.Sprintf(
+				"\n\n[注意] 本轮打磨已调用写入/命令工具（%s），当前无自动代码检查点可回滚工作区文件；"+
+					"以上仅保留上一轮文字答案，请通过 git diff 或 /undo 核对实际代码状态。",
+				strings.Join(unrevTools, ", "))
+			finalText = strings.TrimSpace(finalText) + note
+		}
+		compactRefinedHistory(finalText)
 		r := newTurnResult(reason, totalTurns, totalIn, totalOut)
-		r.Final = bestDraft
+		r.VerifyStatus = vs
+		r.Final = finalText
 		return r
 	}
 
@@ -274,20 +301,20 @@ func (s *Session) RunLoopRefine(ctx context.Context, userText string, lcfg LoopR
 	for round := 1; round <= maxRounds; round++ {
 		if ctx.Err() != nil {
 			s.emit(loopProgressEvent(s.turn, &LoopProgressInfo{
-				Phase: "canceled", Round: round, MaxRounds: maxRounds,
-				Summary: "已取消，保留当前已完成版本",
+				Phase: "canceled", Round: round, MaxRounds: maxRounds, Verdict: string(VerifyUnknown),
+				Summary: "已取消，保留当前已完成版本（未经本轮验证）",
 			}))
-			return finishBest("canceled"), refinedRounds
+			return finishBest("canceled", VerifyUnknown, nil), refinedRounds
 		}
 		if isLoopTimeout() || now().After(deadline) {
 			s.emit(loopProgressEvent(s.turn, &LoopProgressInfo{
-				Phase: "timeout", Round: round, MaxRounds: maxRounds,
-				Summary: fmt.Sprintf("已达时长上限 %s，交付当前最佳版本", maxDuration),
+				Phase: "timeout", Round: round, MaxRounds: maxRounds, Verdict: string(VerifyUnknown),
+				Summary: fmt.Sprintf("已达时长上限 %s，交付当前最佳版本（未经本轮验证）", maxDuration),
 			}))
-			return finishBest("loop-timeout"), refinedRounds
+			return finishBest("loop-timeout", VerifyUnknown, nil), refinedRounds
 		}
 		if s.cost != nil && s.cost.Exceeded() {
-			return finishBest("budget-exceeded"), refinedRounds
+			return finishBest("budget-exceeded", VerifyUnknown, nil), refinedRounds
 		}
 
 		s.emit(loopProgressEvent(s.turn, &LoopProgressInfo{
@@ -303,79 +330,103 @@ func (s *Session) RunLoopRefine(ctx context.Context, userText string, lcfg LoopR
 		if cErr != nil {
 			if ctx.Err() != nil {
 				s.emit(loopProgressEvent(s.turn, &LoopProgressInfo{
-					Phase: "canceled", Round: round, MaxRounds: maxRounds,
-					Summary: "审稿途中取消，保留当前已完成版本",
+					Phase: "canceled", Round: round, MaxRounds: maxRounds, Verdict: string(VerifyUnknown),
+					Summary: "审稿途中取消，保留当前已完成版本（未验证）",
 				}))
-				return finishBest("canceled"), refinedRounds
+				return finishBest("canceled", VerifyUnknown, nil), refinedRounds
 			}
 			if isLoopTimeout() {
 				s.emit(loopProgressEvent(s.turn, &LoopProgressInfo{
-					Phase: "timeout", Round: round, MaxRounds: maxRounds,
-					Summary: fmt.Sprintf("审稿途中已达时长上限 %s，保留当前已完成版本", maxDuration),
+					Phase: "timeout", Round: round, MaxRounds: maxRounds, Verdict: string(VerifyUnknown),
+					Summary: fmt.Sprintf("审稿途中已达时长上限 %s，保留当前已完成版本（未验证）", maxDuration),
 				}))
-				return finishBest("loop-timeout"), refinedRounds
+				return finishBest("loop-timeout", VerifyUnknown, nil), refinedRounds
 			}
-			// Critic 临时失败时保守交付已有的最佳版本，避免把已完成的好答案报废。
+			// R-03：Critic 调用失败不得冒充 PASS，明确标为 UNKNOWN（未验证）。
 			s.emit(loopProgressEvent(s.turn, &LoopProgressInfo{
-				Phase: "pass", Round: round, MaxRounds: maxRounds, Verdict: "PASS",
-				Summary: fmt.Sprintf("审稿跳过（%v），交付当前版本", cErr),
+				Phase: "unknown", Round: round, MaxRounds: maxRounds,
+				Verdict: string(VerifyUnknown), Verified: false,
+				Summary: fmt.Sprintf("审稿失败（%v），当前版本未经验证", cErr),
 			}))
-			return finishBest("completed"), refinedRounds
+			return finishBest("completed", VerifyUnknown, nil), refinedRounds
 		}
 
 		review := ParseLoopReview(cRes.Text)
-		if !review.Parsed || review.Verdict != "REVISE" || len(review.Issues) == 0 {
+		if !review.Parsed {
+			// R-03：审稿输出无法解析时不得冒充 PASS，明确标为 UNKNOWN。
+			s.emit(loopProgressEvent(s.turn, &LoopProgressInfo{
+				Phase: "unknown", Round: round, MaxRounds: maxRounds,
+				Verdict: string(VerifyUnknown), Verified: false,
+				Summary: "审稿输出未含合法 <loop_review> 结构块，当前版本未经验证",
+			}))
+			return finishBest("completed", VerifyUnknown, nil), refinedRounds
+		}
+		if review.Verdict == "PASS" {
 			summary := review.Summary
 			if summary == "" {
-				if !review.Parsed {
-					summary = "审稿输出未含结构块，保守通过并收敛"
-				} else {
-					summary = "审稿通过，无实质短板"
-				}
+				summary = "审稿通过，无实质短板"
 			}
 			s.emit(loopProgressEvent(s.turn, &LoopProgressInfo{
 				Phase: "pass", Round: round, MaxRounds: maxRounds,
-				Verdict: "PASS", Summary: summary,
+				Verdict: string(VerifyPass), Verified: true, Summary: summary,
 			}))
-			return finishBest("completed"), refinedRounds
+			return finishBest("completed", VerifyPass, nil), refinedRounds
+		}
+		if review.Verdict == "BLOCKED" {
+			summary := review.Summary
+			if summary == "" {
+				summary = "审稿判定存在外部阻塞"
+			}
+			s.emit(loopProgressEvent(s.turn, &LoopProgressInfo{
+				Phase: "blocked", Round: round, MaxRounds: maxRounds,
+				Verdict: string(VerifyBlocked), Verified: false, Summary: summary, Issues: review.Issues,
+			}))
+			return finishBest("blocked", VerifyBlocked, nil), refinedRounds
+		}
+		// REVISE / FAIL 但无具体改进清单：无法构造有效修改指令，也不得冒充 PASS（R-03）。
+		if len(review.Issues) == 0 {
+			summary := review.Summary
+			if summary == "" {
+				summary = "审稿未给出具体可执行改进清单，当前版本未经验证"
+			} else {
+				summary += "（未给出可执行改进清单，当前版本未经验证）"
+			}
+			s.emit(loopProgressEvent(s.turn, &LoopProgressInfo{
+				Phase: "unknown", Round: round, MaxRounds: maxRounds,
+				Verdict: string(VerifyUnknown), Verified: false, Summary: summary,
+			}))
+			return finishBest("completed", VerifyUnknown, nil), refinedRounds
 		}
 
 		s.emit(loopProgressEvent(s.turn, &LoopProgressInfo{
 			Phase: "revise", Round: round, MaxRounds: maxRounds,
-			Verdict: "REVISE", Summary: review.Summary, Issues: review.Issues,
+			Verdict: "REVISE", Verified: false, Summary: review.Summary, Issues: review.Issues,
 		}))
 
 		if ctx.Err() != nil {
 			s.emit(loopProgressEvent(s.turn, &LoopProgressInfo{
-				Phase: "canceled", Round: round, MaxRounds: maxRounds,
+				Phase: "canceled", Round: round, MaxRounds: maxRounds, Verdict: string(VerifyUnknown),
 				Summary: "已取消，保留上一轮已完成版本",
 			}))
-			return finishBest("canceled"), refinedRounds
+			return finishBest("canceled", VerifyUnknown, nil), refinedRounds
 		}
 		if isLoopTimeout() || now().After(deadline) {
 			s.emit(loopProgressEvent(s.turn, &LoopProgressInfo{
-				Phase: "timeout", Round: round, MaxRounds: maxRounds,
+				Phase: "timeout", Round: round, MaxRounds: maxRounds, Verdict: string(VerifyUnknown),
 				Summary: fmt.Sprintf("已达时长上限 %s，交付当前最佳版本", maxDuration),
 			}))
-			return finishBest("loop-timeout"), refinedRounds
+			return finishBest("loop-timeout", VerifyUnknown, nil), refinedRounds
 		}
 		if s.cost != nil && s.cost.Exceeded() {
-			return finishBest("budget-exceeded"), refinedRounds
+			return finishBest("budget-exceeded", VerifyUnknown, nil), refinedRounds
 		}
 
+		refineStartIdx := len(s.history.Snapshot())
 		refinePrompt := buildRefinePrompt(review, round, maxRounds)
 		refRes := s.Run(loopCtx, refinePrompt)
 		totalIn += refRes.InputTokens
 		totalOut += refRes.OutputTokens
 		totalTurns += refRes.TurnsRun
-
-		if isLoopTimeout() {
-			s.emit(loopProgressEvent(s.turn, &LoopProgressInfo{
-				Phase: "timeout", Round: round, MaxRounds: maxRounds,
-				Summary: fmt.Sprintf("打磨途中已达时长上限 %s，保留上一轮完整答案", maxDuration),
-			}))
-			return finishBest("loop-timeout"), refinedRounds
-		}
 
 		if refRes.Reason == "completed" && strings.TrimSpace(refRes.Final) != "" {
 			bestDraft = refRes.Final
@@ -383,28 +434,61 @@ func (s *Session) RunLoopRefine(ctx context.Context, userText string, lcfg LoopR
 			continue
 		}
 
-		// 打磨中途被取消/超时/中止/出错：完整保留最近一版已完成的 bestDraft，不丢内容（L6）。
+		// 打磨中断：检测本轮打磨期间是否已经执行了修改工作区的工具（R-02）。
+		unrevTools := mutatingToolsSince(s.history.Snapshot(), refineStartIdx)
+		if isLoopTimeout() {
+			s.emit(loopProgressEvent(s.turn, &LoopProgressInfo{
+				Phase: "timeout", Round: round, MaxRounds: maxRounds, Verdict: string(VerifyUnknown),
+				Summary: fmt.Sprintf("打磨途中已达时长上限 %s，保留上一轮文字答案", maxDuration),
+			}))
+			return finishBest("loop-timeout", VerifyUnknown, unrevTools), refinedRounds
+		}
 		if refRes.Reason == "canceled" || ctx.Err() != nil {
 			s.emit(loopProgressEvent(s.turn, &LoopProgressInfo{
-				Phase: "canceled", Round: round, MaxRounds: maxRounds,
-				Summary: "打磨途中已取消，保留上一轮完整答案",
+				Phase: "canceled", Round: round, MaxRounds: maxRounds, Verdict: string(VerifyUnknown),
+				Summary: "打磨途中已取消，保留上一轮文字答案",
 			}))
-			return finishBest("canceled"), refinedRounds
+			return finishBest("canceled", VerifyUnknown, unrevTools), refinedRounds
 		}
 		if refRes.Reason == "budget-exceeded" || refRes.Reason == "turn-timeout" || refRes.Reason == "aborted" {
-			return finishBest(refRes.Reason), refinedRounds
+			return finishBest(refRes.Reason, VerifyUnknown, unrevTools), refinedRounds
 		}
-		// 出错或空响应：保留已有 bestDraft，避免丢失前序轮次成果。
-		res := finishBest(refRes.Reason)
+		// 出错或空响应：保留已有 bestDraft，同时报告未回滚的工作区改动（如有）。
+		res := finishBest(refRes.Reason, VerifyUnknown, unrevTools)
 		res.Err = refRes.Err
 		return res, refinedRounds
 	}
 
+	// R-03：达到轮次上限时，最后一轮刚修改完的版本并未经过 Critic 复审，必须标为 UNKNOWN（未验证）。
 	s.emit(loopProgressEvent(s.turn, &LoopProgressInfo{
 		Phase: "max_rounds", Round: maxRounds, MaxRounds: maxRounds,
-		Summary: fmt.Sprintf("已完成 %d 轮优化，交付当前最佳版本", refinedRounds),
+		Verdict: string(VerifyUnknown), Verified: false,
+		Summary: fmt.Sprintf("已完成 %d 轮优化，但最终修改版本尚未经复审（UNKNOWN）", refinedRounds),
 	}))
-	return finishBest("completed"), refinedRounds
+	return finishBest("completed", VerifyUnknown, nil), refinedRounds
+}
+
+// mutatingToolsSince 返回历史中自 fromIdx 起执行过的可能改动工作区的工具名（去重有序）。
+func mutatingToolsSince(msgs []Message, fromIdx int) []string {
+	if fromIdx < 0 || fromIdx >= len(msgs) {
+		return nil
+	}
+	seen := map[string]bool{}
+	var out []string
+	for _, m := range msgs[fromIdx:] {
+		for _, tc := range m.ToolCalls {
+			switch tc.Name {
+			case "Read", "Glob", "Grep", "Task":
+				continue
+			default:
+				if !seen[tc.Name] {
+					seen[tc.Name] = true
+					out = append(out, tc.Name)
+				}
+			}
+		}
+	}
+	return out
 }
 
 func (s *Session) buildCriticRequest(userText, draft, toolSummary, focus string, round, maxRounds int) ModelRequest {

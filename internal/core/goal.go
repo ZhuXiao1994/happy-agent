@@ -78,6 +78,9 @@ func StripGoalCheck(text string) string {
 	return strings.TrimSpace(text[:i] + text[i+j+len("</goal_check>"):])
 }
 
+// SetSystem 更新当前会话的 system prompt（供 goal 判据动态更新使用，保留全部历史上下文，R-05）。
+func (s *Session) SetSystem(sys string) { s.cfg.System = sys }
+
 // BuildGoalSystem 把判据写入 system prompt。
 func BuildGoalSystem(base, objective string) string {
 	if strings.TrimSpace(objective) == "" {
@@ -135,6 +138,7 @@ func (s *Session) RunGoal(ctx context.Context, userText string, gcfg GoalConfig)
 		goalFinish := func(reason, note string) TurnResult {
 			prev := strings.TrimSpace(lastOutput)
 			res := newTurnResult(reason, outer, goalInTokens, goalOutTokens)
+			res.VerifyStatus = VerifyUnknown
 			switch {
 			case prev != "" && note != "":
 				res.Final = prev + "\n\n" + note
@@ -180,7 +184,9 @@ func (s *Session) RunGoal(ctx context.Context, userText string, gcfg GoalConfig)
 		// no-progress / turn-timeout / empty-response / content-filter / incomplete-stop）
 		// 一律立即停止外层推进，不得忽略终止信号继续执行（R-04）。
 		if res.Reason != "completed" {
-			return withTotals(res), false
+			r := withTotals(res)
+			r.VerifyStatus = VerifyUnknown
+			return r, false
 		}
 
 		// 解析判据
@@ -194,11 +200,15 @@ func (s *Session) RunGoal(ctx context.Context, userText string, gcfg GoalConfig)
 
 		switch status {
 		case "met":
-			return withTotals(res), true
+			r := withTotals(res)
+			r.VerifyStatus = VerifyPass
+			return r, true
 		case "blocked":
-			res.Reason = "blocked"
-			res.Final += "\n\n[goal 报告] 受阻：" + evidence
-			return withTotals(res), false
+			r := withTotals(res)
+			r.Reason = "blocked"
+			r.VerifyStatus = VerifyBlocked
+			r.Final += "\n\n[goal 报告] 受阻：" + evidence
+			return r, false
 		}
 
 		if s.cost != nil && s.cost.Exceeded() {

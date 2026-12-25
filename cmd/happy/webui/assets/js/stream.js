@@ -398,10 +398,17 @@ function onLoopProgress(d) {
       ? t('loop.passRefined', { n: turn.loopRefinedCount })
       : t('loop.passFirst', { r });
     card.statEl.innerHTML = '<span class="ok">✓ PASS</span>';
+  } else if (phase === 'unknown' || phase === 'blocked') {
+    const verdict = d.verdict || phase.toUpperCase();
+    turn.loopSteps.push({ phase, r, m, verdict, summary, issues });
+    card.el.classList.add('done');
+    card.titleEl.textContent = t(phase === 'blocked' ? 'loop.blocked' : 'loop.unknown', { r, m });
+    card.statEl.innerHTML = `<span class="warn">${esc(verdict)}</span>`;
   } else if (phase === 'max_rounds') {
+    turn.loopSteps.push({ phase, r, m, verdict: d.verdict || 'UNKNOWN', summary, issues: [] });
     card.el.classList.add('done');
     card.titleEl.textContent = t('loop.maxRounds', { n: turn.loopRefinedCount || m });
-    card.statEl.innerHTML = `<span class="ok">✓ ${m}/${m}</span>`;
+    card.statEl.innerHTML = `<span class="warn">UNKNOWN ${m}/${m}</span>`;
   } else if (phase === 'timeout' || phase === 'canceled') {
     turn.loopSteps.push({ phase, r, m, verdict: phase.toUpperCase(), summary, issues: [] });
     card.el.classList.add('done');

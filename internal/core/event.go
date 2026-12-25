@@ -65,23 +65,36 @@ type UsageInfo struct {
 	CacheHit     bool
 }
 
+// VerifyStatus 表示结果验证状态，与任务终止原因 Reason 独立记录（R-03）。
+type VerifyStatus string
+
+const (
+	VerifyNone    VerifyStatus = ""        // 非验证型流程
+	VerifyPass    VerifyStatus = "PASS"    // 满足明确验收条件 / 审稿通过
+	VerifyFail    VerifyStatus = "FAIL"    // 有可复现证据表明未满足
+	VerifyUnknown VerifyStatus = "UNKNOWN" // 未验证、审稿失败、无法解析或达上限未复审
+	VerifyBlocked VerifyStatus = "BLOCKED" // 明确外部阻塞
+)
+
 // LoopProgressInfo 描述 loop 模式一轮审稿与打磨的进度（docs/design/23-loop-mode.md）。
 type LoopProgressInfo struct {
-	Phase     string   // "reviewing" | "revise" | "pass" | "max_rounds" | "timeout" | "canceled"
+	Phase     string   // "reviewing" | "revise" | "pass" | "unknown" | "blocked" | "max_rounds" | "timeout" | "canceled"
 	Round     int      // 当前审稿/优化轮次（1-based）
 	MaxRounds int      // 允许的最大优化轮数
-	Verdict   string   // "PASS" | "REVISE" | ""
+	Verdict   string   // "PASS" | "REVISE" | "FAIL" | "UNKNOWN" | "BLOCKED" | ""
+	Verified  bool     // 当前交付候选是否已经过有效审稿验证
 	Summary   string   // 本轮审稿一句话结论
 	Issues    []string // REVISE 时的具体改进清单
 }
 
-// TurnResult 描述一轮结束的原因。
+// TurnResult 描述一轮结束的原因与验证状态。
 type TurnResult struct {
 	Reason string // "completed" | "max-turns" | "no-progress" | "canceled" |
 	// "error" | "aborted" | "budget-exceeded" | "blocked"（docs/02 §4）
-	Final    string
-	Err      error
-	TurnsRun int
+	VerifyStatus VerifyStatus // PASS | FAIL | UNKNOWN | BLOCKED | ""（与 Reason 独立记录）
+	Final        string
+	Err          error
+	TurnsRun     int
 	// InputTokens / OutputTokens 是本轮的 token 用量汇总。
 	//
 	// 里程碑 135：这两个数一直有（CostTracker 在统计），但**从来没有展示过**——
