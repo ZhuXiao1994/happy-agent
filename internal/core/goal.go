@@ -95,6 +95,8 @@ const defaultGoalMaxDuration = 20 * time.Minute
 // RunGoal 以 goal 语义跑一轮：反复推进直到判据满足或触顶。
 // 返回最终结果与完成状态。
 func (s *Session) RunGoal(ctx context.Context, userText string, gcfg GoalConfig) (TurnResult, bool) {
+	s.Ledger().AddAcceptance(gcfg.Objective)
+	s.Ledger().UpdateCheckpoint("goal", 0, 0, s.cost, "")
 	maxTurns := gcfg.MaxTurns
 	if maxTurns <= 0 {
 		maxTurns = 200

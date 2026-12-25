@@ -319,6 +319,13 @@ func (l *liveSession) Run(ctx context.Context, text string) core.TurnResult {
 	if w != nil {
 		w.NoteTurn(text)
 		l.recAppend(w, session.Record{T: "assistant", Text: res.Final, Reason: res.Reason})
+		// 阶段二：将完整任务级证据账本（含本地 diff 与完整测试日志）落盘到会话目录旁侧文件。
+		if l.store != nil && s != nil && s.Ledger().HasEvidence() {
+			if raw, merr := s.Ledger().MarshalJSON(); merr == nil {
+				evPath := filepath.Join(l.store.Dir, "sessions", w.ID()+".evidence.json")
+				_ = os.WriteFile(evPath, raw, 0o600)
+			}
+		}
 		if l.store != nil {
 			if setErr := l.store.SetLast(w.ID()); setErr != nil {
 				l.mu.Lock()
@@ -709,6 +716,7 @@ func (l *liveSession) NewSession() error {
 	}
 	if s != nil {
 		s.History().Reset()
+		s.Ledger().Reset()
 	}
 	return nil
 }
@@ -735,6 +743,7 @@ func (l *liveSession) ClearSession() error {
 	}
 	if s != nil {
 		s.History().Reset()
+		s.Ledger().Reset()
 	}
 
 	l.mu.Lock()
