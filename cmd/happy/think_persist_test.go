@@ -59,3 +59,20 @@ func TestLoadThinkingRejectsInvalid(t *testing.T) {
 		}
 	}
 }
+
+// TestReviewFixtureMaxThinkingAcceptsPersistence 复现并回归验证 P2-01：
+// max 思考档必须在配置校验、持久化写入、重启加载（loadThinking）与 Web/TUI 间保持一致。
+func TestReviewFixtureMaxThinkingAcceptsPersistence(t *testing.T) {
+	home := t.TempDir()
+	setTestHome(t, home)
+
+	if !validThinkingLevels["max"] {
+		t.Fatalf("P2-01 缺陷：validThinkingLevels 未接受 max 思考档")
+	}
+
+	l := &liveSession{}
+	l.SetThinking("max")
+	if got := loadThinking(); got != "max" {
+		t.Fatalf("P2-01 缺陷：重启后 loadThinking() = %q，期望 max", got)
+	}
+}

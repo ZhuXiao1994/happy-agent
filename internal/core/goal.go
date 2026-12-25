@@ -145,6 +145,12 @@ func (s *Session) RunGoal(ctx context.Context, userText string, gcfg GoalConfig)
 			}
 			return res
 		}
+		// withTotals 确保所有直接返回内层 TurnResult 的分支都带上全程累计用量（P1-03）。
+		withTotals := func(r TurnResult) TurnResult {
+			r.InputTokens = goalInTokens
+			r.OutputTokens = goalOutTokens
+			return r
+		}
 		if outer > maxOuter {
 			return goalFinish("max-turns", "（goal 达到外层轮次上限，停止）"), false
 		}
@@ -174,7 +180,7 @@ func (s *Session) RunGoal(ctx context.Context, userText string, gcfg GoalConfig)
 		// no-progress / turn-timeout / empty-response / content-filter / incomplete-stop）
 		// 一律立即停止外层推进，不得忽略终止信号继续执行（R-04）。
 		if res.Reason != "completed" {
-			return res, false
+			return withTotals(res), false
 		}
 
 		// 解析判据
@@ -188,11 +194,11 @@ func (s *Session) RunGoal(ctx context.Context, userText string, gcfg GoalConfig)
 
 		switch status {
 		case "met":
-			return res, true
+			return withTotals(res), true
 		case "blocked":
 			res.Reason = "blocked"
 			res.Final += "\n\n[goal 报告] 受阻：" + evidence
-			return res, false
+			return withTotals(res), false
 		}
 
 		if s.cost != nil && s.cost.Exceeded() {

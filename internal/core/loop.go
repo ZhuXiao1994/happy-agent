@@ -85,7 +85,10 @@ type Session struct {
 	cost        *CostTracker // T5 成本预算（nil 表示不限制）
 	// hideGoalCheck 为 true 时不把 <goal_check> 块流式输出给用户
 	//（它是内部协议，由 RunGoal 解析后从 Final 里剥掉）。
-	hideGoalCheck bool
+	hideGoalCheck       bool
+	pendingCompactIn    int
+	pendingCompactOut   int
+	pendingCompactKnown bool
 }
 
 // NewSession 创建会话。
@@ -180,8 +183,12 @@ func (s *Session) Run(ctx context.Context, userText string) TurnResult {
 		s.turn++
 		turnsRun++
 
-		// 上下文预算检查 + 压缩
+		// 上下文预算检查 + 压缩（并把摘要模型真实用量并入本轮统计，P1-04）
 		msgs, _ := s.ensureBudget(ctx)
+		if ci, co, _ := s.drainCompactUsage(); ci > 0 || co > 0 {
+			turnInTokens += ci
+			turnOutTokens += co
+		}
 
 		specs := s.cfg.Tools.Specs()
 		if s.cfg.PlanMode {

@@ -123,6 +123,10 @@ type CompactResult struct {
 	Changed bool
 	// Summarized 表示是否走了模型摘要（第二级），false 表示只做了无损裁剪。
 	Summarized bool
+	// SummaryUsage 是本次压缩期间摘要模型实际确认消耗的 token（含重试与被丢弃摘要）。
+	SummaryUsage Usage
+	// SummaryUsageKnown 为 true 表示供应商返回了真实 usage；false 表示未知（不静默当零）。
+	SummaryUsageKnown bool
 }
 
 // ForceCompact 手动触发一次上下文压缩（/compact 命令用）。
@@ -179,10 +183,38 @@ func (s *Session) ForceCompact(ctx context.Context) CompactResult {
 	}
 
 	res.After = tokensOf(s.history.Snapshot())
+	inTok, outTok, known := s.drainCompactUsage()
+	res.SummaryUsage = Usage{InputTokens: inTok, OutputTokens: outTok}
+	res.SummaryUsageKnown = known
 	if res.Changed {
 		s.emit(compactedEvent(s.turn, fmt.Sprintf("上下文已压缩：%d → %d token", before, res.After)))
 	}
 	return res
+}
+
+// recordSummaryUsage 将摘要模型消耗记入 CostTracker、会话事件流与待并入本轮的累计量（P1-04）。
+// 无论摘要成功、失败、重试还是因不够小被丢弃，只要有确认用量都必须记账。
+func (s *Session) recordSummaryUsage(u Usage, known bool) {
+	if !known {
+		return
+	}
+	s.pendingCompactKnown = true
+	if u.InputTokens == 0 && u.OutputTokens == 0 {
+		return
+	}
+	s.pendingCompactIn += u.InputTokens
+	s.pendingCompactOut += u.OutputTokens
+	if s.cost != nil {
+		s.cost.Add(u.InputTokens, u.OutputTokens)
+	}
+	s.emit(usageEvent(s.turn, u.InputTokens, u.OutputTokens))
+}
+
+// drainCompactUsage 取出并清空暂存的摘要模型用量。
+func (s *Session) drainCompactUsage() (inTok, outTok int, known bool) {
+	inTok, outTok, known = s.pendingCompactIn, s.pendingCompactOut, s.pendingCompactKnown
+	s.pendingCompactIn, s.pendingCompactOut, s.pendingCompactKnown = 0, 0, false
+	return inTok, outTok, known
 }
 
 // compactWithSummaryChecked 做一次摘要压缩，并施加"摘要必须更小"的约束：
@@ -215,7 +247,9 @@ func (s *Session) trySummarize(ctx context.Context, retain int) (string, bool) {
 	if len(head) == 0 {
 		return "", false
 	}
-	sum, err := sm.Summarize(ctx, s.lastSummary, head)
+	sum, usage, hasUsage, err := sm.SummarizeWithUsage(ctx, s.lastSummary, head)
+	// 先记账再校验：即使失败、重试或因"摘要不够小"被丢弃，实际产生的 token 消耗也必须入账（P1-04）。
+	s.recordSummaryUsage(usage, hasUsage)
 	if err != nil || sum == "" {
 		return "", false
 	}

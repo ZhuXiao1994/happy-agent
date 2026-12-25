@@ -1889,9 +1889,9 @@ func initLang() {
 	}
 }
 
-// validThinkingLevels 是 /think 可接受的取值。
+// validThinkingLevels 是 /think 可接受的取值（与 core.ThinkingLevels 保持单一来源，P2-01）。
 var validThinkingLevels = map[string]bool{
-	"": true, "off": true, "low": true, "medium": true, "high": true,
+	"": true, "off": true, "low": true, "medium": true, "high": true, "max": true,
 }
 
 // loadThinking 读取持久化的思考深度（<HAPPY_HOME>/think）。
@@ -1908,11 +1908,7 @@ func loadThinking() string {
 	if err != nil {
 		return ""
 	}
-	v := strings.TrimSpace(string(b))
-	if !validThinkingLevels[v] {
-		return ""
-	}
-	return v
+	return core.NormalizeThinkingLevel(string(b))
 }
 
 // interactiveTerminal 判断是否有交互终端（非管道）。

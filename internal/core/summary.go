@@ -42,8 +42,16 @@ type Summarizer struct {
 // Summarize 把历史压成交接摘要（第二级压缩）。
 // previous 是上一次的摘要（用于累积，避免信息衰减，docs/04 §3.6）。
 func (s *Summarizer) Summarize(ctx context.Context, previous string, msgs []Message) (string, error) {
+	text, _, _, err := s.SummarizeWithUsage(ctx, previous, msgs)
+	return text, err
+}
+
+// SummarizeWithUsage 执行摘要并返回已确认的模型 token 用量（P1-04）。
+// 即使摘要中途失败或产出为空，只要底层返回过 usage，仍原样带回，确保成本账本不漏记。
+// hasUsage 为 false 表示供应商未提供 usage，调用方应视为未知而非 0。
+func (s *Summarizer) SummarizeWithUsage(ctx context.Context, previous string, msgs []Message) (string, Usage, bool, error) {
 	if s.Model == nil {
-		return "", fmt.Errorf("未配置摘要模型")
+		return "", Usage{}, false, fmt.Errorf("未配置摘要模型")
 	}
 	var b strings.Builder
 	if previous != "" {
@@ -90,32 +98,38 @@ func (s *Summarizer) Summarize(ctx context.Context, previous string, msgs []Mess
 		Temperature: 0,
 	})
 	if err != nil {
-		return "", err
+		return "", Usage{}, false, err
 	}
 	var out strings.Builder
+	var usage Usage
+	hasUsage := false
 	for {
 		select {
 		case d, ok := <-stream:
 			if !ok {
 				goto done
 			}
+			if d.HasUsage {
+				usage = Usage{InputTokens: d.UsageIn, OutputTokens: d.UsageOut}
+				hasUsage = true
+			}
 			if d.Err != nil {
-				return "", d.Err
+				return "", usage, hasUsage, d.Err
 			}
 			out.WriteString(d.Text)
 		case <-ctx.Done():
-			return "", ctx.Err()
+			return "", usage, hasUsage, ctx.Err()
 		}
 	}
 done:
 	if err := ctx.Err(); err != nil {
-		return "", err
+		return "", usage, hasUsage, err
 	}
 	res := strings.TrimSpace(out.String())
 	if res == "" {
-		return "", fmt.Errorf("摘要为空")
+		return "", usage, hasUsage, fmt.Errorf("摘要为空")
 	}
-	return res, nil
+	return res, usage, hasUsage, nil
 }
 
 // clampForSummary 限制单条内容长度，避免摘要请求本身过大。
