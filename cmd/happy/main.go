@@ -185,6 +185,8 @@ func run(args []string) int {
 	var (
 		single      string
 		modeArg     string
+		approvalArg string // --approval read-only|ask|auto（阶段四：显式批准档位覆盖）
+		checkCmdArg string // --check "<cmd>"（阶段四：程序化验证命令）
 		rootArg     string // --workspace 指定的初始工作区（T5：--root 已删除）
 		provArg     string
 		boundaryArg string = "workspace"
@@ -258,6 +260,16 @@ func run(args []string) int {
 			modeArg = args[i]
 		case strings.HasPrefix(a, "--mode="):
 			modeArg = strings.TrimPrefix(a, "--mode=")
+		case a == "--approval" && i+1 < len(args):
+			i++
+			approvalArg = args[i]
+		case strings.HasPrefix(a, "--approval="):
+			approvalArg = strings.TrimPrefix(a, "--approval=")
+		case a == "--check" && i+1 < len(args):
+			i++
+			checkCmdArg = args[i]
+		case strings.HasPrefix(a, "--check="):
+			checkCmdArg = strings.TrimPrefix(a, "--check=")
 		case a == "--workspace" && i+1 < len(args):
 			i++
 			rootArg = args[i]
@@ -403,6 +415,15 @@ func run(args []string) int {
 	if !validBoundary(boundaryArg) {
 		fmt.Fprintf(os.Stderr, "未知边界 %q，可用: workspace | global\n", boundaryArg)
 		return 1
+	}
+	var approvalOverride core.PermissionLevel
+	if approvalArg != "" {
+		lvl, ok := core.ParsePermissionLevel(approvalArg)
+		if !ok {
+			fmt.Fprintf(os.Stderr, "未知批准档位 %q，可用: read-only | ask | auto\n", approvalArg)
+			return 1
+		}
+		approvalOverride = lvl
 	}
 
 	if dumpCfg {
@@ -660,6 +681,9 @@ func run(args []string) int {
 		g, gate, h := wsBundle.Guard, wsBundle.Gate, wsBundle.Hook
 		// 记下当前工作区的判定器，供 /mode 切换时同步模式（里程碑 206）。
 		curGate, curGuard = gate, g
+		if approvalOverride != "" {
+			gate.SetApprovalLevel(perm.ApprovalLevel(approvalOverride))
+		}
 		// undo 索引按工作区隔离，避免在 B 里 /undo 回滚了 A 的改动（里程碑 59）。
 		undoIdxName := "undo-index-" + workspaceKey(abs) + ".json"
 		u := NewUndoStack(snap, filepath.Join(snapDir, undoIdxName))
@@ -904,7 +928,7 @@ func run(args []string) int {
 			JudgeReasoningEffort: judgeRole.Thinking,
 			Guard:                pojiaGuard,
 			SessionID:            sid,
-			PlanMode:             curMode == "plan",
+			PlanMode:             curMode == "plan" || approvalOverride == core.PermReadOnly,
 			OnEvent:              recSink,
 		})
 		restoreHistory(sess, restored)
@@ -922,9 +946,14 @@ func run(args []string) int {
 			fmt.Fprintf(w, "\n%s\n", statusLine(met))
 		} else if cfg.Mode == "loop" {
 			var refined int
+			var checkSpec *core.CheckSpec
+			if strings.TrimSpace(checkCmdArg) != "" {
+				checkSpec = &core.CheckSpec{Command: strings.TrimSpace(checkCmdArg), CWD: wsPath}
+			}
 			res, refined = sess.RunLoopRefine(ctx, single, core.LoopRefineConfig{
 				MaxRounds:   cfg.LoopMaxRounds,
 				MaxDuration: time.Duration(cfg.LoopMaxMinutes) * time.Minute,
+				Check:       checkSpec,
 			})
 			if verbose {
 				fmt.Fprintf(os.Stderr, "[loop] 优化轮数=%d 结束原因=%s\n", refined, res.Reason)

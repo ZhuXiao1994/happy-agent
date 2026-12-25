@@ -7,7 +7,7 @@ import (
 	"time"
 )
 
-// LoopRefineConfig 是 loop 质量迭代模式的配置（docs/design/23-loop-mode.md）。
+// LoopRefineConfig 是 loop 质量迭代模式的配置（docs/design/23-loop-mode.md & 阶段四）。
 type LoopRefineConfig struct {
 	// MaxRounds 是初稿之后最多执行的审稿优化轮数；<=0 默认 3，上限 10。
 	MaxRounds int
@@ -15,6 +15,12 @@ type LoopRefineConfig struct {
 	MaxDuration time.Duration
 	// Focus 是可选的审稿侧重点（如 "重点检查并发与边界条件"）。
 	Focus string
+	// Check 可选：程序化验证命令规格（配置后自动走 check+judge 联动，代码变动必须重跑 check）。
+	Check *CheckSpec
+	// CheckRunner 可选：自定义 check 执行器（nil 时默认用 ToolCheckRunner(s.cfg.Tools)）。
+	CheckRunner CheckRunner
+	// CriticTools 可选：授予 Judge 的受限只读工具集（Read/Glob/Grep），用于核查真实文件。
+	CriticTools ToolRunner
 }
 
 // LoopReview 是干净视角 Critic 的结构化审稿结果。
@@ -258,6 +264,7 @@ func (s *Session) RunLoopRefine(ctx context.Context, userText string, lcfg LoopR
 	}
 
 	bestDraft := draftRes.Final
+	prevDraft := ""
 	origUserMsg := Message{Role: RoleUser, Text: userText, Meta: Meta{Timestamp: now()}}
 	if snap := s.history.Snapshot(); len(snap) > baseLen && snap[baseLen].Role == RoleUser {
 		origUserMsg = snap[baseLen]
@@ -322,6 +329,60 @@ func (s *Session) RunLoopRefine(ctx context.Context, userText string, lcfg LoopR
 			Phase: "reviewing", Round: round, MaxRounds: maxRounds,
 		}))
 
+		// 阶段四（check+judge）：若配置了程序化 check，先按当前代码版本跑验证；
+		// 若 check 失败，直接给出可复现失败证据驱动打磨，绝不放过或冒充通过。
+		var checkRes *CheckResult
+		if lcfg.Check != nil && strings.TrimSpace(lcfg.Check.Command) != "" {
+			cr := s.runProgrammaticCheck(loopCtx, *lcfg.Check, lcfg.CheckRunner)
+			checkRes = &cr
+			if !cr.Passed {
+				passed := false
+				issue := fmt.Sprintf("程序化验证命令 `%s` 失败（exit=%d）：%s", cr.Command, cr.ExitCode, summarizeValidationOutput(cr.Output, true))
+				s.appendReviewRecord(LoopReviewRecord{
+					Round:            round,
+					CandidateVersion: cr.CodeVersion,
+					Verdict:          "FAIL",
+					VerifyStatus:     VerifyFail,
+					Verified:         false,
+					Summary:          "程序化 check 未通过",
+					Issues:           []string{issue},
+					CheckPassed:      &passed,
+					CheckCodeVersion: cr.CodeVersion,
+				})
+				s.emit(loopProgressEvent(s.turn, &LoopProgressInfo{
+					Phase: "revise", Round: round, MaxRounds: maxRounds,
+					Verdict: "FAIL", Verified: false,
+					Summary: "程序化验证未通过，回退修复",
+					Issues:  []string{issue},
+				}))
+				refineStartIdx := len(s.history.Snapshot())
+				refRes := s.Run(loopCtx, buildRefinePrompt(LoopReview{
+					Verdict: "FAIL",
+					Summary: "程序化验证命令未通过",
+					Issues:  []string{issue},
+				}, round, maxRounds))
+				totalIn += refRes.InputTokens
+				totalOut += refRes.OutputTokens
+				totalTurns += refRes.TurnsRun
+				if refRes.Reason == "completed" && strings.TrimSpace(refRes.Final) != "" {
+					prevDraft = bestDraft
+					bestDraft = refRes.Final
+					refinedRounds++
+					continue
+				}
+				unrevTools := mutatingToolsSince(s.history.Snapshot(), refineStartIdx)
+				if isLoopTimeout() {
+					return finishBest("loop-timeout", VerifyFail, unrevTools), refinedRounds
+				}
+				if refRes.Reason == "canceled" || ctx.Err() != nil {
+					return finishBest("canceled", VerifyFail, unrevTools), refinedRounds
+				}
+				res := finishBest(refRes.Reason, VerifyFail, unrevTools)
+				res.Err = refRes.Err
+				return res, refinedRounds
+			}
+		}
+
 		toolSummary := summarizeRecentTools(s.history.Snapshot(), baseLen, criticMaxToolSummary)
 		if ev := s.Ledger().RenderCriticEvidence(4000); ev != "" {
 			if toolSummary != "" {
@@ -330,8 +391,11 @@ func (s *Session) RunLoopRefine(ctx context.Context, userText string, lcfg LoopR
 				toolSummary = ev
 			}
 		}
+		if cmp := buildComparisonSection(prevDraft, bestDraft); cmp != "" {
+			toolSummary = cmp + toolSummary
+		}
 		criticReq := s.buildCriticRequest(userText, bestDraft, toolSummary, lcfg.Focus, round, maxRounds)
-		cRes, cErr := s.callCritic(loopCtx, criticReq)
+		cRes, cErr := s.callCriticWithOptionalTools(loopCtx, criticReq, lcfg.CriticTools)
 		totalIn += cRes.Usage.InputTokens
 		totalOut += cRes.Usage.OutputTokens
 
@@ -369,11 +433,38 @@ func (s *Session) RunLoopRefine(ctx context.Context, userText string, lcfg LoopR
 			}))
 			return finishBest("completed", VerifyUnknown, nil), refinedRounds
 		}
+		curVer := s.Ledger().Snapshot().Checkpoint.CandidateVersion
+		var checkPassedPtr *bool
+		checkVer := ""
+		if checkRes != nil {
+			p := checkRes.Passed
+			checkPassedPtr = &p
+			checkVer = checkRes.CodeVersion
+		}
 		if review.Verdict == "PASS" {
+			// check+judge 强不变量：若启用了 check 且代码版本与最近 check 通过版本不一致，必须复跑 check 才可 PASS！
+			if lcfg.Check != nil && strings.TrimSpace(lcfg.Check.Command) != "" && (checkRes == nil || checkVer != curVer) {
+				cr := s.runProgrammaticCheck(loopCtx, *lcfg.Check, lcfg.CheckRunner)
+				p := cr.Passed
+				checkPassedPtr = &p
+				checkVer = cr.CodeVersion
+				if !cr.Passed {
+					s.appendReviewRecord(LoopReviewRecord{
+						Round: round, CandidateVersion: curVer, Verdict: "FAIL", VerifyStatus: VerifyFail,
+						Summary: "终版复跑程序化 check 失败", CheckPassed: checkPassedPtr, CheckCodeVersion: checkVer,
+					})
+					return finishBest("completed", VerifyFail, nil), refinedRounds
+				}
+			}
 			summary := review.Summary
 			if summary == "" {
 				summary = "审稿通过，无实质短板"
 			}
+			s.appendReviewRecord(LoopReviewRecord{
+				Round: round, CandidateVersion: curVer, Verdict: string(VerifyPass),
+				VerifyStatus: VerifyPass, Verified: true, Summary: summary,
+				CheckPassed: checkPassedPtr, CheckCodeVersion: checkVer,
+			})
 			s.emit(loopProgressEvent(s.turn, &LoopProgressInfo{
 				Phase: "pass", Round: round, MaxRounds: maxRounds,
 				Verdict: string(VerifyPass), Verified: true, Summary: summary,
@@ -385,6 +476,11 @@ func (s *Session) RunLoopRefine(ctx context.Context, userText string, lcfg LoopR
 			if summary == "" {
 				summary = "审稿判定存在外部阻塞"
 			}
+			s.appendReviewRecord(LoopReviewRecord{
+				Round: round, CandidateVersion: curVer, Verdict: string(VerifyBlocked),
+				VerifyStatus: VerifyBlocked, Verified: false, Summary: summary, Issues: review.Issues,
+				CheckPassed: checkPassedPtr, CheckCodeVersion: checkVer,
+			})
 			s.emit(loopProgressEvent(s.turn, &LoopProgressInfo{
 				Phase: "blocked", Round: round, MaxRounds: maxRounds,
 				Verdict: string(VerifyBlocked), Verified: false, Summary: summary, Issues: review.Issues,
@@ -399,6 +495,11 @@ func (s *Session) RunLoopRefine(ctx context.Context, userText string, lcfg LoopR
 			} else {
 				summary += "（未给出可执行改进清单，当前版本未经验证）"
 			}
+			s.appendReviewRecord(LoopReviewRecord{
+				Round: round, CandidateVersion: curVer, Verdict: string(VerifyUnknown),
+				VerifyStatus: VerifyUnknown, Verified: false, Summary: summary,
+				CheckPassed: checkPassedPtr, CheckCodeVersion: checkVer,
+			})
 			s.emit(loopProgressEvent(s.turn, &LoopProgressInfo{
 				Phase: "unknown", Round: round, MaxRounds: maxRounds,
 				Verdict: string(VerifyUnknown), Verified: false, Summary: summary,
@@ -406,6 +507,11 @@ func (s *Session) RunLoopRefine(ctx context.Context, userText string, lcfg LoopR
 			return finishBest("completed", VerifyUnknown, nil), refinedRounds
 		}
 
+		s.appendReviewRecord(LoopReviewRecord{
+			Round: round, CandidateVersion: curVer, Verdict: "REVISE",
+			VerifyStatus: VerifyFail, Verified: false, Summary: review.Summary, Issues: review.Issues,
+			CheckPassed: checkPassedPtr, CheckCodeVersion: checkVer,
+		})
 		s.emit(loopProgressEvent(s.turn, &LoopProgressInfo{
 			Phase: "revise", Round: round, MaxRounds: maxRounds,
 			Verdict: "REVISE", Verified: false, Summary: review.Summary, Issues: review.Issues,
@@ -437,6 +543,7 @@ func (s *Session) RunLoopRefine(ctx context.Context, userText string, lcfg LoopR
 		totalTurns += refRes.TurnsRun
 
 		if refRes.Reason == "completed" && strings.TrimSpace(refRes.Final) != "" {
+			prevDraft = bestDraft
 			bestDraft = refRes.Final
 			refinedRounds++
 			continue
@@ -603,6 +710,29 @@ func (s *Session) callCritic(ctx context.Context, req ModelRequest) (res ChatRes
 				s.cost.Add(d.UsageIn, d.UsageOut)
 			}
 			s.emit(usageEvent(s.turn, d.UsageIn, d.UsageOut))
+		}
+		if d.ToolName != "" || d.ToolArgs != "" || d.ToolID != "" {
+			// 供 callCriticWithOptionalTools 收集 Judge 只读工具调用
+			var tc *ToolCall
+			for i := range res.ToolCalls {
+				if i == d.ToolIndex {
+					tc = &res.ToolCalls[i]
+					break
+				}
+			}
+			for len(res.ToolCalls) <= d.ToolIndex {
+				res.ToolCalls = append(res.ToolCalls, ToolCall{})
+			}
+			tc = &res.ToolCalls[d.ToolIndex]
+			if d.ToolID != "" {
+				tc.ID = d.ToolID
+			}
+			if d.ToolName != "" {
+				tc.Name += d.ToolName
+			}
+			if d.ToolArgs != "" {
+				tc.Args = append(tc.Args, d.ToolArgs...)
+			}
 		}
 		if d.Stop != "" {
 			res.Stop = d.Stop

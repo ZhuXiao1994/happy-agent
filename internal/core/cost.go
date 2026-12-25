@@ -11,8 +11,9 @@ type CostTracker struct {
 	// Budget 是美元上限；<=0 表示不限制。
 	Budget float64
 
-	totalIn  int
-	totalOut int
+	totalIn       int
+	totalOut      int
+	priorSpentUSD float64 // 检查点恢复时继承的既有已消费金额（阶段四，防止重启丢失预算）
 }
 
 // Add 累加一次用量，返回是否已超预算。
@@ -25,9 +26,26 @@ func (c *CostTracker) Add(in, out int) bool {
 	return c.Cost() >= c.Budget
 }
 
+// RestoreSpent 在任务从检查点恢复时还原既往已消费金额与 token（防止重启重置预算，阶段四）。
+func (c *CostTracker) RestoreSpent(spentUSD float64, inTok, outTok int) {
+	if c == nil {
+		return
+	}
+	if spentUSD > 0 {
+		c.priorSpentUSD = spentUSD
+	}
+	if inTok > 0 {
+		c.totalIn = inTok
+	}
+	if outTok > 0 {
+		c.totalOut = outTok
+	}
+}
+
 // Cost 返回累计成本（美元）。
 func (c *CostTracker) Cost() float64 {
-	return float64(c.totalIn)/1e6*c.InputPerMillion +
+	return c.priorSpentUSD +
+		float64(c.totalIn)/1e6*c.InputPerMillion +
 		float64(c.totalOut)/1e6*c.OutputPerMillion
 }
 
