@@ -35,23 +35,35 @@ func (a *modelAdapter) Stream(ctx context.Context, req core.ModelRequest) (<-cha
 	out := make(chan core.ModelDelta)
 	go func() {
 		defer close(out)
-		for d := range src {
-			md := core.ModelDelta{Text: d.Text, Err: d.Err}
-			if d.Usage != nil {
-				md.HasUsage = true
-				md.UsageIn = d.Usage.InputTokens
-				md.UsageOut = d.Usage.OutputTokens
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case d, ok := <-src:
+				if !ok {
+					return
+				}
+				md := core.ModelDelta{Text: d.Text, Err: d.Err}
+				if d.Usage != nil {
+					md.HasUsage = true
+					md.UsageIn = d.Usage.InputTokens
+					md.UsageOut = d.Usage.OutputTokens
+				}
+				if d.StopReason != StopNone {
+					md.Stop = string(d.StopReason)
+				}
+				if d.ToolCall != nil {
+					md.ToolIndex = d.ToolCall.Index
+					md.ToolID = d.ToolCall.ID
+					md.ToolName = d.ToolCall.Name
+					md.ToolArgs = d.ToolCall.Args
+				}
+				select {
+				case out <- md:
+				case <-ctx.Done():
+					return
+				}
 			}
-			if d.StopReason != StopNone {
-				md.Stop = string(d.StopReason)
-			}
-			if d.ToolCall != nil {
-				md.ToolIndex = d.ToolCall.Index
-				md.ToolID = d.ToolCall.ID
-				md.ToolName = d.ToolCall.Name
-				md.ToolArgs = d.ToolCall.Args
-			}
-			out <- md
 		}
 	}()
 	return out, nil

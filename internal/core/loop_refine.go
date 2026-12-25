@@ -208,6 +208,12 @@ func (s *Session) RunLoopRefine(ctx context.Context, userText string, lcfg LoopR
 	if dl, ok := ctx.Deadline(); ok && dl.Before(deadline) {
 		deadline = dl
 	}
+	// 构造全任务统一 deadline，透传到初稿、审稿、打磨全部阶段（R-04）。
+	loopCtx, cancelLoop := context.WithDeadline(ctx, deadline)
+	defer cancelLoop()
+	isLoopTimeout := func() bool {
+		return ctx.Err() == nil && loopCtx.Err() == context.DeadlineExceeded
+	}
 
 	// 记录进入本轮前的历史快照，便于多轮打磨后收拢中间草稿，不污染后续上下文。
 	baseMsgs := s.history.Snapshot()
@@ -217,11 +223,20 @@ func (s *Session) RunLoopRefine(ctx context.Context, userText string, lcfg LoopR
 	refinedRounds := 0
 
 	// 1. 初稿阶段（主会话正常执行，可自由调用工具）
-	draftRes := s.Run(ctx, userText)
+	draftRes := s.Run(loopCtx, userText)
 	totalIn += draftRes.InputTokens
 	totalOut += draftRes.OutputTokens
 	totalTurns += draftRes.TurnsRun
 
+	if isLoopTimeout() {
+		r := newTurnResult("loop-timeout", totalTurns, totalIn, totalOut)
+		r.Final = draftRes.Final
+		s.emit(loopProgressEvent(s.turn, &LoopProgressInfo{
+			Phase: "timeout", Round: 0, MaxRounds: maxRounds,
+			Summary: fmt.Sprintf("初稿阶段已达时长上限 %s", maxDuration),
+		}))
+		return r, 0
+	}
 	if draftRes.Reason != "completed" || strings.TrimSpace(draftRes.Final) == "" {
 		return draftRes, 0
 	}
@@ -264,7 +279,7 @@ func (s *Session) RunLoopRefine(ctx context.Context, userText string, lcfg LoopR
 			}))
 			return finishBest("canceled"), refinedRounds
 		}
-		if now().After(deadline) {
+		if isLoopTimeout() || now().After(deadline) {
 			s.emit(loopProgressEvent(s.turn, &LoopProgressInfo{
 				Phase: "timeout", Round: round, MaxRounds: maxRounds,
 				Summary: fmt.Sprintf("已达时长上限 %s，交付当前最佳版本", maxDuration),
@@ -281,7 +296,7 @@ func (s *Session) RunLoopRefine(ctx context.Context, userText string, lcfg LoopR
 
 		toolSummary := summarizeRecentTools(s.history.Snapshot(), baseLen, criticMaxToolSummary)
 		criticReq := s.buildCriticRequest(userText, bestDraft, toolSummary, lcfg.Focus, round, maxRounds)
-		cRes, cErr := s.callCritic(ctx, criticReq)
+		cRes, cErr := s.callCritic(loopCtx, criticReq)
 		totalIn += cRes.Usage.InputTokens
 		totalOut += cRes.Usage.OutputTokens
 
@@ -292,6 +307,13 @@ func (s *Session) RunLoopRefine(ctx context.Context, userText string, lcfg LoopR
 					Summary: "审稿途中取消，保留当前已完成版本",
 				}))
 				return finishBest("canceled"), refinedRounds
+			}
+			if isLoopTimeout() {
+				s.emit(loopProgressEvent(s.turn, &LoopProgressInfo{
+					Phase: "timeout", Round: round, MaxRounds: maxRounds,
+					Summary: fmt.Sprintf("审稿途中已达时长上限 %s，保留当前已完成版本", maxDuration),
+				}))
+				return finishBest("loop-timeout"), refinedRounds
 			}
 			// Critic 临时失败时保守交付已有的最佳版本，避免把已完成的好答案报废。
 			s.emit(loopProgressEvent(s.turn, &LoopProgressInfo{
@@ -330,7 +352,7 @@ func (s *Session) RunLoopRefine(ctx context.Context, userText string, lcfg LoopR
 			}))
 			return finishBest("canceled"), refinedRounds
 		}
-		if now().After(deadline) {
+		if isLoopTimeout() || now().After(deadline) {
 			s.emit(loopProgressEvent(s.turn, &LoopProgressInfo{
 				Phase: "timeout", Round: round, MaxRounds: maxRounds,
 				Summary: fmt.Sprintf("已达时长上限 %s，交付当前最佳版本", maxDuration),
@@ -342,10 +364,18 @@ func (s *Session) RunLoopRefine(ctx context.Context, userText string, lcfg LoopR
 		}
 
 		refinePrompt := buildRefinePrompt(review, round, maxRounds)
-		refRes := s.Run(ctx, refinePrompt)
+		refRes := s.Run(loopCtx, refinePrompt)
 		totalIn += refRes.InputTokens
 		totalOut += refRes.OutputTokens
 		totalTurns += refRes.TurnsRun
+
+		if isLoopTimeout() {
+			s.emit(loopProgressEvent(s.turn, &LoopProgressInfo{
+				Phase: "timeout", Round: round, MaxRounds: maxRounds,
+				Summary: fmt.Sprintf("打磨途中已达时长上限 %s，保留上一轮完整答案", maxDuration),
+			}))
+			return finishBest("loop-timeout"), refinedRounds
+		}
 
 		if refRes.Reason == "completed" && strings.TrimSpace(refRes.Final) != "" {
 			bestDraft = refRes.Final
@@ -417,7 +447,9 @@ func (s *Session) buildCriticRequest(userText, draft, toolSummary, focus string,
 
 // callCritic 以干净单轮流式调用模型，不发 EvTextDelta（不泄露内部审稿块到正文），仅累计用量。
 func (s *Session) callCritic(ctx context.Context, req ModelRequest) (ChatResult, error) {
-	stream, err := s.cfg.Model.Stream(ctx, req)
+	callCtx, cancelCall := context.WithCancel(ctx)
+	defer cancelCall()
+	stream, err := s.cfg.Model.Stream(callCtx, req)
 	if err != nil {
 		return ChatResult{}, err
 	}

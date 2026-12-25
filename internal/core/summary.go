@@ -80,7 +80,9 @@ func (s *Summarizer) Summarize(ctx context.Context, previous string, msgs []Mess
 	if maxTok <= 0 {
 		maxTok = 2048
 	}
-	stream, err := s.Model.Stream(ctx, ModelRequest{
+	callCtx, cancelCall := context.WithCancel(ctx)
+	defer cancelCall()
+	stream, err := s.Model.Stream(callCtx, ModelRequest{
 		Model:       s.Model.Name(),
 		System:      "You are a precise conversation summarizer. Follow the requested format exactly.",
 		Messages:    []Message{{Role: RoleUser, Text: b.String()}},
@@ -91,11 +93,23 @@ func (s *Summarizer) Summarize(ctx context.Context, previous string, msgs []Mess
 		return "", err
 	}
 	var out strings.Builder
-	for d := range stream {
-		if d.Err != nil {
-			return "", d.Err
+	for {
+		select {
+		case d, ok := <-stream:
+			if !ok {
+				goto done
+			}
+			if d.Err != nil {
+				return "", d.Err
+			}
+			out.WriteString(d.Text)
+		case <-ctx.Done():
+			return "", ctx.Err()
 		}
-		out.WriteString(d.Text)
+	}
+done:
+	if err := ctx.Err(); err != nil {
+		return "", err
 	}
 	res := strings.TrimSpace(out.String())
 	if res == "" {

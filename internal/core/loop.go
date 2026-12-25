@@ -383,7 +383,9 @@ func (s *Session) Run(ctx context.Context, userText string) TurnResult {
 
 // callModel 流式调用并把文本增量转成事件，聚合工具调用。
 func (s *Session) callModel(ctx context.Context, req ModelRequest, turn int) (ChatResult, error) {
-	stream, err := s.cfg.Model.Stream(ctx, req)
+	callCtx, cancelCall := context.WithCancel(ctx)
+	defer cancelCall()
+	stream, err := s.cfg.Model.Stream(callCtx, req)
 	if err != nil {
 		return ChatResult{}, err
 	}
@@ -394,11 +396,7 @@ func (s *Session) callModel(ctx context.Context, req ModelRequest, turn int) (Ch
 	}
 	bufs := map[int]*buf{}
 	var order []int
-	// goal 模式下抑制 <goal_check> 块的流式输出（见 Session.hideGoalCheck）。
 	gc := &goalCheckFilter{}
-	// 首字超时：网关连上却一个 delta 都不吐时，原来会无限等（只靠 30 分钟墙钟兜底，
-	// 用户盯着"请求中"干等到崩溃）。里程碑 205：首字若在 firstTokenTimeout 内没到，
-	// 主动取消并报错。收到第一个事件后停表（之后靠 HTTP 层的流 idle 超时）。
 	firstTokenTimeout := 90 * time.Second
 	firstTimer := time.NewTimer(firstTokenTimeout)
 	defer firstTimer.Stop()
@@ -409,14 +407,14 @@ func (s *Session) callModel(ctx context.Context, req ModelRequest, turn int) (Ch
 		select {
 		case d, ok = <-stream:
 			if !ok {
-				// 流正常关闭。
 				goto streamDone
 			}
+		case <-ctx.Done():
+			return res, ctx.Err()
 		case <-firstTimer.C:
 			if !gotFirst {
 				return res, fmt.Errorf("模型首字超时（%s 内无任何输出）——网关可能挂起或过滤了该请求，可换 provider 重试", firstTokenTimeout)
 			}
-			// 已收到过首字则不该走到这（timer 已停），保险继续等。
 			continue
 		}
 		if !gotFirst {
