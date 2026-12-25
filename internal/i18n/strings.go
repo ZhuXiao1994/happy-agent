@@ -235,6 +235,8 @@ func init() {
 		"ev.stop.looptime":   {ZH: "\n[loop 已达时长上限，停止]", EN: "\n[loop time limit reached, stopped]"},
 		"ev.stop.turnlong":   {ZH: "\n[本轮已运行过久，停止。长任务请用 /mode goal]", EN: "\n[turn ran too long, stopped. use /mode goal for long tasks]"},
 		"ev.stop.budget":     {ZH: "\n[成本预算已用完，停止]", EN: "\n[cost budget exhausted, stopped]"},
+		"ev.stop.filter":     {ZH: "\n[模型输出被内容过滤中断，回答可能不完整]", EN: "\n[model output stopped by content filter; response may be incomplete]"},
+		"ev.stop.incomplete": {ZH: "\n[模型结束原因缺失或未知，回答可能不完整]", EN: "\n[model finish reason missing or unknown; response may be incomplete]"},
 		"ev.error":           {ZH: "[错误: %v]", EN: "[error: %v]"},
 		"ev.partial":         {ZH: "[回答不完整，以下是已收到的部分]", EN: "[incomplete answer, partial content below]"},
 		"ev.line_mode":       {ZH: "[整行模式] stdin 不是交互终端，逐键联想不可用", EN: "[line mode] stdin is not an interactive terminal; per-key completion unavailable"},

@@ -469,7 +469,12 @@ func parseSSE(ctx context.Context, r io.Reader, ch chan<- llm.Delta) {
 			continue
 		}
 		if payload == "[DONE]" {
-			ch <- llm.Delta{StopReason: llm.StopEnd}
+			// [DONE] 是协议层传输结束标记，不是语义层 finish_reason（P1-01）：
+			// - 若已收到明确的 finish_reason，绝不能再补发 StopEnd 覆盖它；
+			// - 若从未收到 finish_reason，发出 StopUnknown 保留不确定状态，而不是强行变成功。
+			if !sawFinish {
+				ch <- llm.Delta{StopReason: llm.StopUnknown}
+			}
 			warnDirty(ch, dirtyLines)
 			return
 		}
@@ -511,6 +516,10 @@ func parseSSE(ctx context.Context, r io.Reader, ch chan<- llm.Delta) {
 		}
 	}
 	if err := sc.Err(); err != nil {
+		if ctx.Err() != nil {
+			ch <- llm.Delta{Err: ctx.Err()}
+			return
+		}
 		// 看门狗主动关掉 body 时会报 "use of closed network connection"，
 		// 那是我们自己的超时，翻译成用户能理解的话。
 		if strings.Contains(err.Error(), "use of closed network connection") ||
@@ -521,6 +530,10 @@ func parseSSE(ctx context.Context, r io.Reader, ch chan<- llm.Delta) {
 			return
 		}
 		ch <- llm.Delta{Err: fmt.Errorf("sse read: %w", err)}
+		return
+	}
+	if ctx.Err() != nil {
+		ch <- llm.Delta{Err: ctx.Err()}
 		return
 	}
 	warnDirty(ch, dirtyLines)
@@ -552,7 +565,10 @@ func mapFinish(s string) llm.StopReason {
 	case "content_filter":
 		return llm.StopContentFilter
 	default:
-		return llm.StopNone
+		if strings.TrimSpace(s) == "" {
+			return llm.StopNone
+		}
+		return llm.StopUnknown
 	}
 }
 

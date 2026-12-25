@@ -44,7 +44,28 @@ const (
 	StopLength        StopReason = "length"     // 触发 max_tokens
 	StopToolCalls     StopReason = "tool_calls" // 有待执行工具
 	StopContentFilter StopReason = "content_filter"
+	StopUnknown       StopReason = "unknown" // 协议层结束但缺失或收到无法识别的 finish_reason
 )
+
+// mergeStopReason 合并同一条流中先后出现的结束原因，防止低优先级/未知标记覆盖明确语义原因。
+func mergeStopReason(prev, next StopReason) StopReason {
+	if next == StopNone {
+		return prev
+	}
+	if prev == StopNone || prev == StopUnknown {
+		return next
+	}
+	if next == StopUnknown {
+		return prev
+	}
+	if prev == StopToolCalls {
+		return StopToolCalls
+	}
+	if (prev == StopLength || prev == StopContentFilter) && next == StopEnd {
+		return prev
+	}
+	return next
+}
 
 // Delta 是一次流式增量。
 type Delta struct {
@@ -100,10 +121,7 @@ func Collect(stream <-chan Delta) ChatResult {
 			res.Usage = *d.Usage
 		}
 		if d.StopReason != StopNone {
-			// tool_calls 优先于后续的 [DONE]/stop，避免被覆盖
-			if res.StopReason != StopToolCalls {
-				res.StopReason = d.StopReason
-			}
+			res.StopReason = mergeStopReason(res.StopReason, d.StopReason)
 		}
 		if d.ToolCall != nil {
 			b := bufs[d.ToolCall.Index]

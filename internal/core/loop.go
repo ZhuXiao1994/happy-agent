@@ -303,7 +303,7 @@ func (s *Session) Run(ctx context.Context, userText string) TurnResult {
 				s.emit(turnFinishedEvent(&r))
 				return r
 			}
-			r := newTurnResult("completed", turnsRun, turnInTokens, turnOutTokens)
+			r := newTurnResult(turnReasonForStop(res.Stop), turnsRun, turnInTokens, turnOutTokens)
 			r.Final = res.Text
 			s.emit(turnFinishedEvent(&r))
 			return r
@@ -445,7 +445,7 @@ func (s *Session) callModel(ctx context.Context, req ModelRequest, turn int) (Ch
 			s.emit(usageEvent(turn, d.UsageIn, d.UsageOut))
 		}
 		if d.Stop != "" {
-			res.Stop = d.Stop
+			res.Stop = mergeCoreStop(res.Stop, d.Stop)
 		}
 		if d.ToolName != "" || d.ToolArgs != "" || d.ToolID != "" {
 			b := bufs[d.ToolIndex]

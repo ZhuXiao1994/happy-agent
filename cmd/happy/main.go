@@ -2239,6 +2239,10 @@ func reasonText(r *core.TurnResult) string {
 		return "成本预算已用完，停止"
 	case "empty-response":
 		return "模型返回了空响应（没有内容），可重试或换模型"
+	case "content-filter":
+		return "模型输出被内容过滤中断，回答可能不完整"
+	case "incomplete-stop":
+		return "模型结束原因缺失或未知，回答可能不完整"
 	case "error":
 		// 错误本身已由 EvError 打印过，这里只补充"内容不完整"的说明，避免重复。
 		if r.Final != "" {
