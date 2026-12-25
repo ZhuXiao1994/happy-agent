@@ -698,6 +698,10 @@ func (r *REPL) EventSink() func(core.Event) {
 						final = " " + e.Finished.Final
 					}
 					r.emitln(style.FG(style.Warn, i18n.T("ev.stop.budget")+final))
+				case "content-filter":
+					r.emitln(style.FG(style.Warn, i18n.T("ev.stop.filter")))
+				case "incomplete-stop":
+					r.emitln(style.FG(style.Warn, i18n.T("ev.stop.incomplete")))
 				case "error":
 					if e.Finished.Final != "" {
 						r.emitf("\n%s\n", style.FG(style.Warn, i18n.T("ev.partial")))
@@ -2238,12 +2242,12 @@ func modeDesc(m string) string {
 	}
 }
 
-// thinkChoices 是 /think 的合法值（顺序即菜单展示顺序）。
-var thinkChoices = []string{"off", "low", "medium", "high", "max"}
+// thinkChoices 是 /think 的合法值（与 core.ThinkingLevels 保持单一来源，P2-01）。
+var thinkChoices = core.ThinkingLevels
 
 // isThinkLevel 判断是否为合法思考深度。
 func isThinkLevel(s string) bool {
-	return s == "off" || s == "low" || s == "medium" || s == "high" || s == "max"
+	return core.IsValidThinkingLevel(s)
 }
 
 // thinkDesc 返回思考深度的一行说明。

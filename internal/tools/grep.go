@@ -19,8 +19,9 @@ type Grep struct {
 	Root string
 }
 
-func (t *Grep) Name() string   { return "Grep" }
-func (t *Grep) Parallel() bool { return true }
+func (t *Grep) Name() string           { return "Grep" }
+func (t *Grep) Parallel() bool         { return true }
+func (t *Grep) Capability() Capability { return Capability{Kind: KindBuiltin, ReadOnly: true} }
 func (t *Grep) Describe() string {
 	return "Search file contents with a regular expression. Returns matching lines with file paths and line numbers. " +
 		"Use this to find where something is defined or used before reading files."
@@ -66,7 +67,7 @@ func (t *Grep) grepRG(ctx context.Context, rg string, a grepArgs) Result {
 	if a.Glob != "" {
 		args = append(args, "--glob", a.Glob)
 	}
-	args = append(args, a.Pattern)
+	args = append(args, "--", a.Pattern)
 	cmd := exec.CommandContext(ctx, rg, args...)
 	if t.Root != "" {
 		cmd.Dir = t.Root
@@ -105,6 +106,9 @@ func (t *Grep) grepBuiltin(ctx context.Context, a grepArgs) Result {
 			if base == ".git" || base == "node_modules" || base == "vendor" || base == ".gocache" || base == ".gotmp" {
 				return filepath.SkipDir
 			}
+			return nil
+		}
+		if d.Type()&os.ModeSymlink != 0 {
 			return nil
 		}
 		if a.Glob != "" {

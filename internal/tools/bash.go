@@ -23,8 +23,9 @@ type Bash struct {
 	Timeout time.Duration // 默认 120s
 }
 
-func (t *Bash) Name() string   { return "Bash" }
-func (t *Bash) Parallel() bool { return false }
+func (t *Bash) Name() string           { return "Bash" }
+func (t *Bash) Parallel() bool         { return false }
+func (t *Bash) Capability() Capability { return Capability{Kind: KindBuiltin, ReadOnly: false} }
 func (t *Bash) Describe() string {
 	return "Executes a shell command and returns its output. On Windows the shell is PowerShell; " +
 		"on Unix it is bash. Commands run in the project root. " +

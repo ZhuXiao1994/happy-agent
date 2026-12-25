@@ -73,9 +73,9 @@ Step "Architecture redline" {
     } else { $true }
 }
 
-# 5. loop.go 行数上限
+# 5. loop.go 行数上限（与 .github/workflows/ci.yml 保持同一物理总行口径，R-07）
 Step "Loop size limit" {
-    $lines = (Get-Content internal/core/loop.go | Measure-Object -Line).Lines
+    $lines = (Get-Content internal/core/loop.go).Count
     Write-Host "    loop.go: $lines 行（上限 500）"
     $lines -lt 500
 }

@@ -260,7 +260,8 @@ func TestLoopRefine_L4_MaxRoundsCap(t *testing.T) {
 	}
 }
 
-// L5：解析容错 —— 无 <loop_review> 或 REVISE 却无 issues，均保守按 PASS 收敛。
+// L5 + R-03：解析容错 —— 无 <loop_review> 或 REVISE 却无 issues 时保留初稿不空转，
+// 但必须明确标为 VerifyUnknown（绝不冒充 PASS）。
 func TestLoopRefine_L5_ParseFallback(t *testing.T) {
 	for name, criticText := range map[string]string{
 		"no-tag":       "总体写得挺好的，可以交付。",
@@ -273,8 +274,9 @@ func TestLoopRefine_L5_ParseFallback(t *testing.T) {
 			}}
 			sess := NewSession(LoopConfig{Model: m, Tools: noopTools{}})
 			res, refined := sess.RunLoopRefine(context.Background(), "问题", LoopRefineConfig{MaxRounds: 3})
-			if res.Reason != "completed" || res.Final != "初稿内容" || refined != 0 {
-				t.Fatalf("期望保守收敛保留初稿，实得 reason=%q final=%q refined=%d", res.Reason, res.Final, refined)
+			if res.Reason != "completed" || res.VerifyStatus != VerifyUnknown || res.Final != "初稿内容" || refined != 0 {
+				t.Fatalf("期望 completed/UNKNOWN 保留初稿，实得 reason=%q verify=%q final=%q refined=%d",
+					res.Reason, res.VerifyStatus, res.Final, refined)
 			}
 			if len(m.reqs) != 2 {
 				t.Fatalf("不应空转多轮，实得调用 %d 次", len(m.reqs))

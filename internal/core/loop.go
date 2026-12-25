@@ -3,7 +3,6 @@ package core
 import (
 	"context"
 	"fmt"
-	"strconv"
 	"strings"
 	"time"
 )
@@ -85,7 +84,10 @@ type Session struct {
 	cost        *CostTracker // T5 成本预算（nil 表示不限制）
 	// hideGoalCheck 为 true 时不把 <goal_check> 块流式输出给用户
 	//（它是内部协议，由 RunGoal 解析后从 Final 里剥掉）。
-	hideGoalCheck bool
+	hideGoalCheck       bool
+	pendingCompactIn    int
+	pendingCompactOut   int
+	pendingCompactKnown bool
 }
 
 // NewSession 创建会话。
@@ -180,8 +182,12 @@ func (s *Session) Run(ctx context.Context, userText string) TurnResult {
 		s.turn++
 		turnsRun++
 
-		// 上下文预算检查 + 压缩
+		// 上下文预算检查 + 压缩（并把摘要模型真实用量并入本轮统计，P1-04）
 		msgs, _ := s.ensureBudget(ctx)
+		if ci, co, _ := s.drainCompactUsage(); ci > 0 || co > 0 {
+			turnInTokens += ci
+			turnOutTokens += co
+		}
 
 		specs := s.cfg.Tools.Specs()
 		if s.cfg.PlanMode {
@@ -303,7 +309,7 @@ func (s *Session) Run(ctx context.Context, userText string) TurnResult {
 				s.emit(turnFinishedEvent(&r))
 				return r
 			}
-			r := newTurnResult("completed", turnsRun, turnInTokens, turnOutTokens)
+			r := newTurnResult(turnReasonForStop(res.Stop), turnsRun, turnInTokens, turnOutTokens)
 			r.Final = res.Text
 			s.emit(turnFinishedEvent(&r))
 			return r
@@ -381,143 +387,10 @@ func (s *Session) Run(ctx context.Context, userText string) TurnResult {
 	}
 }
 
-// callModel 流式调用并把文本增量转成事件，聚合工具调用。
-func (s *Session) callModel(ctx context.Context, req ModelRequest, turn int) (ChatResult, error) {
-	stream, err := s.cfg.Model.Stream(ctx, req)
-	if err != nil {
-		return ChatResult{}, err
-	}
-	var res ChatResult
-	type buf struct {
-		id, name string
-		args     []byte
-	}
-	bufs := map[int]*buf{}
-	var order []int
-	// goal 模式下抑制 <goal_check> 块的流式输出（见 Session.hideGoalCheck）。
-	gc := &goalCheckFilter{}
-	// 首字超时：网关连上却一个 delta 都不吐时，原来会无限等（只靠 30 分钟墙钟兜底，
-	// 用户盯着"请求中"干等到崩溃）。里程碑 205：首字若在 firstTokenTimeout 内没到，
-	// 主动取消并报错。收到第一个事件后停表（之后靠 HTTP 层的流 idle 超时）。
-	firstTokenTimeout := 90 * time.Second
-	firstTimer := time.NewTimer(firstTokenTimeout)
-	defer firstTimer.Stop()
-	gotFirst := false
-	for {
-		var d ModelDelta
-		var ok bool
-		select {
-		case d, ok = <-stream:
-			if !ok {
-				// 流正常关闭。
-				goto streamDone
-			}
-		case <-firstTimer.C:
-			if !gotFirst {
-				return res, fmt.Errorf("模型首字超时（%s 内无任何输出）——网关可能挂起或过滤了该请求，可换 provider 重试", firstTokenTimeout)
-			}
-			// 已收到过首字则不该走到这（timer 已停），保险继续等。
-			continue
-		}
-		if !gotFirst {
-			gotFirst = true
-			firstTimer.Stop()
-		}
-		_ = d
-		if d.Err != nil {
-			return res, d.Err
-		}
-		if d.Text != "" {
-			res.Text += d.Text
-			visible := d.Text
-			if s.hideGoalCheck {
-				visible = gc.filter(d.Text)
-			}
-			if visible != "" {
-				s.emit(textEvent(turn, visible))
-			}
-		}
-		if d.HasUsage {
-			res.Usage = Usage{InputTokens: d.UsageIn, OutputTokens: d.UsageOut}
-			if s.cost != nil {
-				s.cost.Add(d.UsageIn, d.UsageOut)
-			}
-			s.emit(usageEvent(turn, d.UsageIn, d.UsageOut))
-		}
-		if d.Stop != "" {
-			res.Stop = d.Stop
-		}
-		if d.ToolName != "" || d.ToolArgs != "" || d.ToolID != "" {
-			b := bufs[d.ToolIndex]
-			if b == nil {
-				b = &buf{}
-				bufs[d.ToolIndex] = b
-				order = append(order, d.ToolIndex)
-			}
-			if d.ToolID != "" {
-				b.id = d.ToolID
-			}
-			if d.ToolName != "" {
-				b.name += d.ToolName
-			}
-			b.args = append(b.args, d.ToolArgs...)
-		}
-	}
-streamDone:
-	// 流结束：吐出 goal 过滤器的暂扣内容（否则末尾几个字符会丢失）
-	if s.hideGoalCheck {
-		if rest := gc.flush(); rest != "" {
-			s.emit(textEvent(turn, rest))
-		}
-	}
-	for i, idx := range order {
-		b := bufs[idx]
-		if b.name == "" {
-			continue
-		}
-		args := b.args
-		if len(args) == 0 {
-			args = []byte("{}")
-		}
-		id := b.id
-		if id == "" {
-			id = "call_" + strconv.Itoa(i)
-		}
-		res.ToolCalls = append(res.ToolCalls, ToolCall{ID: id, Name: b.name, Args: args})
-	}
-	if res.Text != "" {
-		s.emit(textDoneEvent(turn, res.Text))
-	}
-	// 流关闭后必须回头看 ctx：
-	//
-	// 真实缺陷（里程碑 72）：ctx 到期时 provider 会关掉 channel，
-	// 循环正常结束、拿到空结果，于是被判为 "completed"——
-	// 用户看到"任务完成"，实际是什么都没做。
-	// provider 在取消时不一定发 d.Err，所以只能在这里兜底。
-	if err := ctx.Err(); err != nil {
-		return res, err
-	}
-	return res, nil
-}
-
 func (s *Session) emit(e Event) {
 	if s.cfg.OnEvent != nil {
 		s.cfg.OnEvent(e)
 	}
-}
-
-// ChatResult 是循环内部的聚合结果。
-type ChatResult struct {
-	Text      string
-	ToolCalls []ToolCall
-	Stop      string
-	Usage     Usage
-}
-
-// Usage 是 token 用量。
-type Usage struct {
-	InputTokens  int
-	OutputTokens int
 }
 
 // SetGuard 运行时替换破甲 guard（nil 表示关闭）。

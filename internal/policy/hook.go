@@ -6,17 +6,20 @@ import (
 	"encoding/json"
 	"fmt"
 	"path/filepath"
+	"strings"
 
 	"happy-agent/internal/perm"
 	"happy-agent/internal/session"
 	"happy-agent/internal/tools"
 )
 
-// Hook 实现 tools.Hook：执行前判定权限并保存快照。
+// Hook 实现 tools.Hook 与 tools.CapabilityAwareHook：执行前判定权限并保存快照。
 type Hook struct {
 	Gate *perm.Gate
 	Snap *session.Snapshot
 	Root string
+
+	subagentReadOnly bool // true 时强制将权限收敛为调用方的内置只读子集
 
 	saved    map[string]bool   // 同一文件在本次 turn 只快照一次
 	observer func(path string) // 每次写入前通知（用于 undo 栈，docs/08 §3.4）
@@ -43,8 +46,47 @@ func NewHook(gate *perm.Gate, snap *session.Snapshot, root string) *Hook {
 	return &Hook{Gate: gate, Snap: snap, Root: root, saved: map[string]bool{}}
 }
 
-// Before 在实际执行前判定权限，并对写入类工具保存快照。
+// NewSubagentHook 创建探索子代理专用钩子：
+// 共享调用方的 perm.Gate（实时继承工作区与边界配置），但不持有主 Agent 的快照状态，
+// 并在执行前将权限硬收敛为调用方的内置只读子集（不依赖 Prompt 承诺，也不受自动批准削弱）。
+func NewSubagentHook(gate *perm.Gate, root string) *Hook {
+	return &Hook{
+		Gate:             gate,
+		Root:             root,
+		subagentReadOnly: true,
+		saved:            map[string]bool{},
+	}
+}
+
+// Before 在实际执行前判定权限（兼容直接按工具名调用的场景）。
 func (h *Hook) Before(ctx context.Context, name string, args json.RawMessage) error {
+	return h.BeforeWithCap(ctx, name, fallbackCapability(name), args)
+}
+
+// BeforeWithCap 基于工具显式声明的 Capability 判定权限，并对写入类工具保存快照。
+func (h *Hook) BeforeWithCap(ctx context.Context, name string, cap tools.Capability, args json.RawMessage) error {
+	if h.Gate == nil {
+		return nil
+	}
+
+	// 探索子代理强只读子集边界：
+	// 仅允许内置只读工具（Read/Glob/Grep），拒绝写工具、Bash、嵌套 Task 及外部 MCP 工具，
+	// 即使在 yolo 或自动批准模式下也不可绕过。
+	if h.subagentReadOnly {
+		if cap.Kind != tools.KindBuiltin || !cap.ReadOnly || name == "Task" {
+			return fmt.Errorf("子代理权限拒绝：%s 不在允许的只读工具子集内", name)
+		}
+	}
+
+	// 非内置工具（如 MCP）：以显式 Capability.Kind 为准，不靠名称猜测。
+	if cap.Kind != tools.KindBuiltin {
+		preview := ""
+		if len(args) <= 200 {
+			preview = string(args)
+		}
+		return h.Gate.CheckForeignTool(ctx, name, name, preview)
+	}
+
 	// Bash 没有 path 参数，必须先单独处理，否则会被下面的 extractPath 短路
 	if name == "Bash" {
 		h.bashBefore = nil // 每次调用先清掉上一次的指纹
@@ -72,19 +114,32 @@ func (h *Hook) Before(ctx context.Context, name string, args json.RawMessage) er
 		return nil
 	}
 
-	// 非内置工具（MCP）：一律需要确认（docs/09 §7）。
-	//
-	// 必须放在 extractPath **之前**。
-	// 里程碑 83 的修复被放在函数末尾，结果被上游 `extractPath 失败 → return nil`
-	// 短路掉了：不带 path 参数的 MCP 工具（如 probe__ping）根本走不到那里。
-	// 而当时测试用的 mcp__fs__write_file 恰好带 path，所以没测出来。
-	// 里程碑 97 用真实的 probe server 端到端跑才发现。
-	if isForeignTool(name) {
-		preview := ""
-		if len(args) <= 200 {
-			preview = string(args)
+	// 内置探索子代理 Task：其子工具集已绑定 NewSubagentHook（与主 Agent 共享 Guard 边界
+	// 且强只读），不再误按外部 MCP 触发 CheckForeignTool。
+	if name == "Task" {
+		return nil
+	}
+
+	// Glob / Grep：若显式传入 path 或越界 glob/pattern，同样受 Guard.Read 边界约束。
+	if name == "Glob" || name == "Grep" {
+		if path, err := extractPath(args); err == nil && path != "" {
+			if d := h.Gate.Guard.Read(h.abs(path)); d == perm.Deny {
+				return fmt.Errorf("%s 在工作区外（当前边界为 workspace）", path)
+			}
 		}
-		return h.Gate.CheckForeignTool(ctx, name, name, preview)
+		if h.Gate.Guard != nil && h.Gate.Guard.PolicyBoundary() == perm.BoundaryWorkspace {
+			if name == "Glob" {
+				if pat := extractStringField(args, "pattern"); isEscapingPattern(pat) {
+					return fmt.Errorf("%s 超出工作区边界（当前边界为 workspace）", pat)
+				}
+			}
+			if name == "Grep" {
+				if pat := extractStringField(args, "glob"); isEscapingPattern(pat) {
+					return fmt.Errorf("%s 超出工作区边界（当前边界为 workspace）", pat)
+				}
+			}
+		}
+		return nil
 	}
 
 	path, err := extractPath(args)
@@ -113,17 +168,54 @@ func (h *Hook) Before(ctx context.Context, name string, args json.RawMessage) er
 	return nil
 }
 
-// isForeignTool 判断是否是外部（MCP）工具。
-//
-// 内置工具只有 6 个：Read/Edit/Write/Bash/Glob/Grep。
-// MCP 工具按 <server>__<tool> 命名（bridge.qualify），
-// 但为了不依赖命名约定，这里用**白名单**：不在内置名单里的一律当外部工具。
-func isForeignTool(name string) bool {
+// fallbackCapability 在直接调用 Hook.Before（未通过 Registry 传入 Tool 实例）时
+// 推导工具安全属性；生产执行路径统一通过 BeforeWithCap 读取工具声明的 Capability。
+func fallbackCapability(name string) tools.Capability {
 	switch name {
-	case "Read", "Edit", "Write", "Bash", "Glob", "Grep":
+	case "Read", "Glob", "Grep", "Task":
+		return tools.Capability{Kind: tools.KindBuiltin, ReadOnly: true}
+	case "Edit", "Write", "Bash":
+		return tools.Capability{Kind: tools.KindBuiltin, ReadOnly: false}
+	default:
+		return tools.Capability{Kind: tools.KindExternal, ReadOnly: false}
+	}
+}
+
+// isForeignTool 判断是否是外部（MCP）工具（保留给既有单测与 fallback 路径）。
+func isForeignTool(name string) bool {
+	return fallbackCapability(name).Kind != tools.KindBuiltin
+}
+
+func extractStringField(args json.RawMessage, field string) string {
+	var m map[string]any
+	if err := json.Unmarshal(args, &m); err != nil {
+		return ""
+	}
+	if v, ok := m[field].(string); ok {
+		return v
+	}
+	return ""
+}
+
+// isEscapingPattern 判断 Glob/Grep 模式是否显式包含绝对路径或父目录穿越（..）。
+func isEscapingPattern(pat string) bool {
+	s := strings.TrimSpace(pat)
+	if s == "" {
 		return false
 	}
-	return true
+	norm := strings.ReplaceAll(s, `\`, "/")
+	if strings.HasPrefix(norm, "/") {
+		return true
+	}
+	if len(norm) >= 2 && ((norm[0] >= 'a' && norm[0] <= 'z') || (norm[0] >= 'A' && norm[0] <= 'Z')) && norm[1] == ':' {
+		return true
+	}
+	for _, seg := range strings.Split(norm, "/") {
+		if seg == ".." {
+			return true
+		}
+	}
+	return false
 }
 
 // After 目前无额外处理（快照已在执行前保存）。

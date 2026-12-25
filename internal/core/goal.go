@@ -78,6 +78,9 @@ func StripGoalCheck(text string) string {
 	return strings.TrimSpace(text[:i] + text[i+j+len("</goal_check>"):])
 }
 
+// SetSystem 更新当前会话的 system prompt（供 goal 判据动态更新使用，保留全部历史上下文，R-05）。
+func (s *Session) SetSystem(sys string) { s.cfg.System = sys }
+
 // BuildGoalSystem 把判据写入 system prompt。
 func BuildGoalSystem(base, objective string) string {
 	if strings.TrimSpace(objective) == "" {
@@ -117,11 +120,16 @@ func (s *Session) RunGoal(ctx context.Context, userText string, gcfg GoalConfig)
 	}
 	deadline := time.Now().Add(maxDuration)
 
-	// 同时接受外部取消
+	// 同时接受外部取消，并构造统一任务级 deadline 传给每一轮内层 s.Run（R-04）。
 	if dl, ok := ctx.Deadline(); ok {
 		if dl.Before(deadline) {
 			deadline = dl
 		}
+	}
+	goalCtx, cancelGoal := context.WithDeadline(ctx, deadline)
+	defer cancelGoal()
+	isGoalTimeout := func() bool {
+		return ctx.Err() == nil && goalCtx.Err() == context.DeadlineExceeded
 	}
 
 	for {
@@ -129,13 +137,8 @@ func (s *Session) RunGoal(ctx context.Context, userText string, gcfg GoalConfig)
 		// goalFinish 统一带上最后一轮的产出，避免"跑了很久只拿到一句提示"。
 		goalFinish := func(reason, note string) TurnResult {
 			prev := strings.TrimSpace(lastOutput)
-			// token 要带上（里程碑 136）：goal 模式可能跑几十轮，
-			// 用户更需要知道总用量。
-			//
-			// 缺陷：原来这里构造 TurnResult 时**不带 token**，
-			// 而 `met` / `blocked` 两条路径又是直接返回内部的 res（带 token）——
-			// 于是"跑很久超时了"这种情况用户完全看不到花了多少。
 			res := newTurnResult(reason, outer, goalInTokens, goalOutTokens)
+			res.VerifyStatus = VerifyUnknown
 			switch {
 			case prev != "" && note != "":
 				res.Final = prev + "\n\n" + note
@@ -146,21 +149,44 @@ func (s *Session) RunGoal(ctx context.Context, userText string, gcfg GoalConfig)
 			}
 			return res
 		}
+		// withTotals 确保所有直接返回内层 TurnResult 的分支都带上全程累计用量（P1-03）。
+		withTotals := func(r TurnResult) TurnResult {
+			r.InputTokens = goalInTokens
+			r.OutputTokens = goalOutTokens
+			return r
+		}
 		if outer > maxOuter {
 			return goalFinish("max-turns", "（goal 达到外层轮次上限，停止）"), false
 		}
-		if time.Now().After(deadline) {
+		if ctx.Err() != nil {
+			return goalFinish("canceled", "（已取消）"), false
+		}
+		if isGoalTimeout() || time.Now().After(deadline) {
 			return goalFinish("goal-timeout", fmt.Sprintf(
 				"（goal 已达到时长上限 %s，停止。可以放宽 limits.goal_max_minutes 或拆分目标后重试）",
 				maxDuration)), false
 		}
+		if s.cost != nil && s.cost.Exceeded() {
+			return goalFinish("budget-exceeded", "（成本预算已用完，停止）"), false
+		}
 		s.hideGoalCheck = true
-		res := s.Run(ctx, userText)
+		res := s.Run(goalCtx, userText)
 		s.hideGoalCheck = false
 		goalInTokens += res.InputTokens
 		goalOutTokens += res.OutputTokens
-		if res.Reason == "error" {
-			return res, false
+
+		if isGoalTimeout() {
+			return goalFinish("goal-timeout", fmt.Sprintf(
+				"（goal 已达到时长上限 %s，停止。可以放宽 limits.goal_max_minutes 或拆分目标后重试）",
+				maxDuration)), false
+		}
+		// 非正常完成原因（error / canceled / aborted / budget-exceeded / max-turns /
+		// no-progress / turn-timeout / empty-response / content-filter / incomplete-stop）
+		// 一律立即停止外层推进，不得忽略终止信号继续执行（R-04）。
+		if res.Reason != "completed" {
+			r := withTotals(res)
+			r.VerifyStatus = VerifyUnknown
+			return r, false
 		}
 
 		// 解析判据
@@ -169,22 +195,24 @@ func (s *Session) RunGoal(ctx context.Context, userText string, gcfg GoalConfig)
 		lastOutput = res.Final // 剥掉 goal_check 之后再留存
 
 		// M13：每轮报告进度（docs/14 §4.3）。
-		// 原实现只在最终给「达成/未达成」，中途完全静默——
-		// 长跑时用户不知道进展，只能干等。
 		s.emit(goalProgressEvent(s.turn, fmt.Sprintf("🎯 goal 进度 [turn %d/%d] %s",
 			outer, maxOuter, goalStatusLabel(status, evidence))))
 
 		switch status {
 		case "met":
-			return res, true
+			r := withTotals(res)
+			r.VerifyStatus = VerifyPass
+			return r, true
 		case "blocked":
-			res.Reason = "blocked"
-			res.Final += "\n\n[goal 报告] 受阻：" + evidence
-			return res, false
+			r := withTotals(res)
+			r.Reason = "blocked"
+			r.VerifyStatus = VerifyBlocked
+			r.Final += "\n\n[goal 报告] 受阻：" + evidence
+			return r, false
 		}
 
-		if res.Reason == "max-turns" || res.Reason == "no-progress" || res.Reason == "canceled" {
-			return res, false
+		if s.cost != nil && s.cost.Exceeded() {
+			return goalFinish("budget-exceeded", "（成本预算已用完，停止）"), false
 		}
 
 		if status == "" {

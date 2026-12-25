@@ -19,8 +19,9 @@ type WriteGuard interface {
 	Write(path string) (allowed bool, decision string)
 }
 
-func (t *Edit) Name() string   { return "Edit" }
-func (t *Edit) Parallel() bool { return false }
+func (t *Edit) Name() string           { return "Edit" }
+func (t *Edit) Parallel() bool         { return false }
+func (t *Edit) Capability() Capability { return Capability{Kind: KindBuiltin, ReadOnly: false} }
 func (t *Edit) Describe() string {
 	return "Performs exact string replacement in a file. The old_string must match EXACTLY, " +
 		"including indentation, and must be UNIQUE in the file. Include 2-3 lines of surrounding " +

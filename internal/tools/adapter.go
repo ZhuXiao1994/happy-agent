@@ -18,6 +18,12 @@ type Hook interface {
 	After(ctx context.Context, name string, args json.RawMessage, res Result)
 }
 
+// CapabilityAwareHook 允许钩子基于工具显式声明的 Capability 做权限判定，
+// 不依赖工具名猜测内置工具与外部 MCP 工具。
+type CapabilityAwareHook interface {
+	BeforeWithCap(ctx context.Context, name string, cap Capability, args json.RawMessage) error
+}
+
 // AsRunner 把 Registry 适配成 core.ToolRunner（core 不依赖 tools）。
 func AsRunner(r *Registry) core.ToolRunner {
 	return AsRunnerWithHook(r, nil)
@@ -58,7 +64,13 @@ func (a *runnerAdapter) Exec(ctx context.Context, name string, args []byte) (cor
 
 	// 执行前钩子：权限判定（拒绝时不执行，但必须返回结果，保证消息序列合法）
 	if a.hook != nil {
-		if err := a.hook.Before(ctx, name, raw); err != nil {
+		var err error
+		if ch, ok := a.hook.(CapabilityAwareHook); ok {
+			err = ch.BeforeWithCap(ctx, name, CapabilityOf(t), raw)
+		} else {
+			err = a.hook.Before(ctx, name, raw)
+		}
+		if err != nil {
 			res := Result{IsError: true, Content: "权限拒绝: " + err.Error() + "\n你可以换个方式完成任务，或请求用户授权。"}
 			// T7：用户选择"拒绝并停止"时必须终止整个 turn，而不是让模型换路继续
 			if errors.Is(err, perm.ErrUserStop) {

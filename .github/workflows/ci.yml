@@ -68,3 +68,29 @@ jobs:
       - name: Script hygiene
         shell: pwsh
         run: pwsh -File tools/check-scripts.ps1
+
+  test-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26'
+
+      - name: Build & Vet (Linux)
+        run: |
+          go build ./...
+          go vet ./...
+
+      - name: Cross-platform core race tests (Linux)
+        run: |
+          go test -race -count=1 -timeout=180s \
+            ./internal/config \
+            ./internal/core \
+            ./internal/i18n \
+            ./internal/llm/... \
+            ./internal/policy \
+            ./internal/prompt \
+            ./internal/repomap \
+            ./internal/tui

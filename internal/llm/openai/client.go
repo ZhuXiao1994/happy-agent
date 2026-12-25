@@ -303,7 +303,7 @@ func (c *Client) Stream(ctx context.Context, req llm.Request) (<-chan llm.Delta,
 			resp.StatusCode, core.RedactSecrets(body), hint)
 	}
 
-	ch := make(chan llm.Delta)
+	ch := make(chan llm.Delta, 1)
 	go func() {
 		defer close(ch)
 		defer resp.Body.Close()
@@ -320,6 +320,8 @@ func (c *Client) Stream(ctx context.Context, req llm.Request) (<-chan llm.Delta,
 				case <-watchDone:
 					return
 				case <-ctx.Done():
+					// 取消时立刻关闭响应体，打断阻塞在读流上的 scanner.Scan()，停止后台流量消耗（P1-02）。
+					resp.Body.Close()
 					return
 				case <-tk.C:
 					idle := time.Since(time.Unix(0, lastActive.Load()))
@@ -453,6 +455,24 @@ func (c *Client) doWithRetry(ctx context.Context, req *http.Request) (*http.Resp
 	return nil, fmt.Errorf("重试 %d 次后仍失败", maxAttempts)
 }
 
+// sendDelta 在监听 ctx.Done() 的前提下发送流式增量，防止上层取消退出后 goroutine 泄漏（P1-02）。
+func sendDelta(ctx context.Context, ch chan<- llm.Delta, d llm.Delta) bool {
+	select {
+	case ch <- d:
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
+
+// sendCancelErr 在取消退出时尽量投递一次 ctx.Err()（兼顾阻塞消费方与提前退出消费方）。
+func sendCancelErr(ch chan<- llm.Delta, err error) {
+	select {
+	case ch <- llm.Delta{Err: err}:
+	case <-time.After(20 * time.Millisecond):
+	}
+}
+
 // parseSSE 解析 data: 行并转成 Delta（docs/06 §2.2）。
 func parseSSE(ctx context.Context, r io.Reader, ch chan<- llm.Delta) {
 	sc := bufio.NewScanner(r)
@@ -460,6 +480,10 @@ func parseSSE(ctx context.Context, r io.Reader, ch chan<- llm.Delta) {
 	dirtyLines := 0
 	sawFinish := false
 	for sc.Scan() {
+		if ctx.Err() != nil {
+			sendDelta(context.Background(), ch, llm.Delta{Err: ctx.Err()})
+			return
+		}
 		line := sc.Text()
 		if !strings.HasPrefix(line, "data:") {
 			continue
@@ -469,8 +493,15 @@ func parseSSE(ctx context.Context, r io.Reader, ch chan<- llm.Delta) {
 			continue
 		}
 		if payload == "[DONE]" {
-			ch <- llm.Delta{StopReason: llm.StopEnd}
-			warnDirty(ch, dirtyLines)
+			// [DONE] 是协议层传输结束标记，不是语义层 finish_reason（P1-01）：
+			// - 若已收到明确的 finish_reason，绝不能再补发 StopEnd 覆盖它；
+			// - 若从未收到 finish_reason，发出 StopUnknown 保留不确定状态，而不是强行变成功。
+			if !sawFinish {
+				if !sendDelta(ctx, ch, llm.Delta{StopReason: llm.StopUnknown}) {
+					return
+				}
+			}
+			warnDirty(ctx, ch, dirtyLines)
 			return
 		}
 		var sp wireStreamResp
@@ -483,61 +514,72 @@ func parseSSE(ctx context.Context, r io.Reader, ch chan<- llm.Delta) {
 			continue
 		}
 		if sp.Error != nil {
-			ch <- llm.Delta{Err: fmt.Errorf("provider error: %s (%s)", sp.Error.Message, sp.Error.Type)}
+			sendDelta(ctx, ch, llm.Delta{Err: fmt.Errorf("provider error: %s (%s)", sp.Error.Message, sp.Error.Type)})
 			return
 		}
 		for _, choice := range sp.Choices {
 			if choice.Delta.Content != "" {
-				ch <- llm.Delta{Text: choice.Delta.Content}
+				if !sendDelta(ctx, ch, llm.Delta{Text: choice.Delta.Content}) {
+					return
+				}
 			}
 			for _, tc := range choice.Delta.ToolCalls {
-				ch <- llm.Delta{ToolCall: &llm.ToolCallDelta{
+				if !sendDelta(ctx, ch, llm.Delta{ToolCall: &llm.ToolCallDelta{
 					Index: tc.Index, ID: tc.ID, Name: tc.Function.Name, Args: tc.Function.Arguments,
-				}}
+				}}) {
+					return
+				}
 			}
 			if choice.FinishReason != "" {
 				sawFinish = true
-				ch <- llm.Delta{StopReason: mapFinish(choice.FinishReason)}
+				if !sendDelta(ctx, ch, llm.Delta{StopReason: mapFinish(choice.FinishReason)}) {
+					return
+				}
 			}
 		}
 		if sp.Usage != nil {
-			ch <- llm.Delta{Usage: &llm.Usage{InputTokens: sp.Usage.PromptTokens, OutputTokens: sp.Usage.CompletionTokens}}
+			if !sendDelta(ctx, ch, llm.Delta{Usage: &llm.Usage{InputTokens: sp.Usage.PromptTokens, OutputTokens: sp.Usage.CompletionTokens}}) {
+				return
+			}
 		}
 		select {
 		case <-ctx.Done():
-			ch <- llm.Delta{Err: ctx.Err()}
 			return
 		default:
 		}
 	}
 	if err := sc.Err(); err != nil {
+		if ctx.Err() != nil {
+			sendCancelErr(ch, ctx.Err())
+			return
+		}
 		// 看门狗主动关掉 body 时会报 "use of closed network connection"，
 		// 那是我们自己的超时，翻译成用户能理解的话。
 		if strings.Contains(err.Error(), "use of closed network connection") ||
 			strings.Contains(err.Error(), "connection reset") {
-			ch <- llm.Delta{Err: fmt.Errorf(
+			sendDelta(ctx, ch, llm.Delta{Err: fmt.Errorf(
 				"流式响应中断：服务端超过 %s 没有发送数据（或连接被重置）。可能是网络不稳定或服务端超时",
-				streamIdleTimeout)}
+				streamIdleTimeout)})
 			return
 		}
-		ch <- llm.Delta{Err: fmt.Errorf("sse read: %w", err)}
+		sendDelta(ctx, ch, llm.Delta{Err: fmt.Errorf("sse read: %w", err)})
 		return
 	}
-	warnDirty(ch, dirtyLines)
+	if ctx.Err() != nil {
+		sendCancelErr(ch, ctx.Err())
+		return
+	}
+	warnDirty(ctx, ch, dirtyLines)
 	// 流自然结束但没有 finish_reason：连接在中途断了。
-	//
-	// 真实缺陷：此前这里静默返回，上层把半截模型输出当成"正常完成"，
-	// 用户看到的是被截断的答案却毫无提示。正常结束一定有 finish_reason
-	//（stop / length / tool_calls / content_filter），没有就是中断。
 	if !sawFinish {
-		ch <- llm.Delta{Err: fmt.Errorf("sse: 流在中途结束（未收到 finish_reason），响应可能不完整")}
+		sendDelta(ctx, ch, llm.Delta{Err: fmt.Errorf("sse: 流在中途结束（未收到 finish_reason），响应可能不完整")})
 	}
 }
 
 // warnDirty 在流结束（含 [DONE]）时告警脏行数量，避免静默丢失 finish_reason。
-func warnDirty(ch chan<- llm.Delta, dirty int) {
+func warnDirty(ctx context.Context, ch chan<- llm.Delta, dirty int) {
 	if dirty > 0 {
-		ch <- llm.Delta{Err: fmt.Errorf("sse: 跳过 %d 条无法解析的 data 行（可能丢失 finish_reason）", dirty)}
+		sendDelta(ctx, ch, llm.Delta{Err: fmt.Errorf("sse: 跳过 %d 条无法解析的 data 行（可能丢失 finish_reason）", dirty)})
 	}
 }
 
@@ -552,7 +594,10 @@ func mapFinish(s string) llm.StopReason {
 	case "content_filter":
 		return llm.StopContentFilter
 	default:
-		return llm.StopNone
+		if strings.TrimSpace(s) == "" {
+			return llm.StopNone
+		}
+		return llm.StopUnknown
 	}
 }
 

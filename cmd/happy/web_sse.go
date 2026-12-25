@@ -184,6 +184,7 @@ func webEventFromCore(e core.Event) (webEvent, bool) {
 			"round":     e.Loop.Round,
 			"maxRounds": e.Loop.MaxRounds,
 			"verdict":   e.Loop.Verdict,
+			"verified":  e.Loop.Verified,
 			"summary":   e.Loop.Summary,
 			"issues":    nonNil(e.Loop.Issues),
 		}}, true

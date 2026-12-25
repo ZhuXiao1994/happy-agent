@@ -67,7 +67,7 @@ foreach ($f in Get-ChildItem $scriptDir -Filter *.ps1) {
 # 这里一并检查，让本地门禁和 CI 对齐。
 $archProblems = @()
 
-$loopLines = (Get-Content "internal/core/loop.go" | Measure-Object -Line).Lines
+$loopLines = (Get-Content "internal/core/loop.go").Count
 if ($loopLines -ge 500) {
     $archProblems += "internal/core/loop.go 有 $loopLines 行，超过 500 行约束（docs/01 §?：超了就是职责没拆对）"
 }

@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"happy-agent/internal/core"
 	"happy-agent/internal/notify"
 	"happy-agent/internal/tui"
 )
@@ -51,13 +52,12 @@ func (h *webHost) handleThink(w http.ResponseWriter, r *http.Request) {
 	if !readJSON(w, r, &req) {
 		return
 	}
-	switch req.Level {
-	case "off", "low", "medium", "high", "max":
-	default:
+	level := core.NormalizeThinkingLevel(req.Level)
+	if level == "" {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "未知思考深度"})
 		return
 	}
-	h.live.SetThinking(req.Level)
+	h.live.SetThinking(level)
 	h.pushState()
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }

@@ -12,8 +12,9 @@ type Write struct {
 	Root string
 }
 
-func (t *Write) Name() string   { return "Write" }
-func (t *Write) Parallel() bool { return false }
+func (t *Write) Name() string           { return "Write" }
+func (t *Write) Parallel() bool         { return false }
+func (t *Write) Capability() Capability { return Capability{Kind: KindBuiltin, ReadOnly: false} }
 func (t *Write) Describe() string {
 	return "Writes content to a file, creating it if it does not exist, overwriting if it does. " +
 		"For modifying existing files, prefer Edit. You MUST Read a file before overwriting it."

@@ -24,13 +24,28 @@ const (
 	ChoiceStop      // 拒绝并停止任务
 )
 
+// ApprovalTier 是权限决策的三级分类（R-01）：
+//   - TierAutoApprovable：可自动批准项（auto 档位可静默放行，ask 档位询问）
+//   - TierMustApprove：必须批准项（破坏性 confirmPatterns、含环境变量的写路径、
+//     外部 MCP 工具、非 global 越界写），任何模式（含 yolo/goal/loop）及自动审批器均不得静默越过
+//   - TierHardDeny：硬拒绝项（plan 只读写拦截、危险命令、系统保护目录、workspace 越界），
+//     直接拒绝，不弹窗
+type ApprovalTier int
+
+const (
+	TierAutoApprovable ApprovalTier = iota
+	TierMustApprove
+	TierHardDeny
+)
+
 // ApprovalRequest 是一次确认请求。
 type ApprovalRequest struct {
-	Tool    string
-	Target  string // 路径或命令
-	Reason  string
-	Preview string
-	Risk    string // low | medium | high
+	Tool        string
+	Target      string // 路径或命令
+	Reason      string
+	Preview     string
+	Risk        string // low | medium | high
+	MustApprove bool   // true 表示必须由人工批准，任何模式与自动审批器不得静默放行
 }
 
 // Mode 是运行模式（docs/14 §1）。
@@ -130,7 +145,7 @@ func (g *Gate) CheckWrite(ctx context.Context, tool, path, preview string) error
 		if g.Guard.PolicyBoundary() == BoundaryGlobal {
 			return nil
 		}
-		return g.ask(ctx, tool, path, "工作区外写入", preview, "high")
+		return g.askTier(ctx, TierMustApprove, tool, path, "工作区外写入", preview, "high")
 	}
 	return nil
 }
@@ -188,9 +203,11 @@ func (g *Gate) CheckCommand(ctx context.Context, cmd string) error {
 	if !readOnly {
 		if envPaths := EnvVarPaths(cmd); len(envPaths) > 0 {
 			// 同一条命令命中多个变量路径时合并为一次确认，避免连环弹窗。
+			// 含环境变量的写路径落点无法静态确认，属于 TierMustApprove，
+			// 任何模式（含 yolo/goal/loop）与自动审批器均不得静默越过。
 			target := strings.Join(envPaths, ", ")
-			if err := g.ask(ctx, "Bash", target,
-				"命令含环境变量路径，真实落点无法静态确认，请在确认前核实", cmd, "medium"); err != nil {
+			if err := g.askTier(ctx, TierMustApprove, "Bash", target,
+				"命令含环境变量路径，真实落点无法静态确认，请在确认前核实", cmd, "high"); err != nil {
 				return err
 			}
 		}
@@ -212,7 +229,7 @@ func (g *Gate) CheckCommand(ctx context.Context, cmd string) error {
 		case Ask:
 			if readOnly {
 				// 只读命令的路径不该出现 Ask；出现就按需要确认处理
-				if err := g.ask(ctx, "Bash", p, "路径需要授权", cmd, "medium"); err != nil {
+				if err := g.askTier(ctx, TierMustApprove, "Bash", p, "路径需要授权", cmd, "medium"); err != nil {
 					return err
 				}
 				continue
@@ -224,7 +241,7 @@ func (g *Gate) CheckCommand(ctx context.Context, cmd string) error {
 			if g.Guard.PolicyBoundary() == BoundaryGlobal {
 				continue
 			}
-			if err := g.ask(ctx, "Bash", p, "写入工作区外路径", cmd, "high"); err != nil {
+			if err := g.askTier(ctx, TierMustApprove, "Bash", p, "写入工作区外路径", cmd, "high"); err != nil {
 				return err
 			}
 		}
@@ -237,13 +254,14 @@ func (g *Gate) CheckCommand(ctx context.Context, cmd string) error {
 		//
 		// 这里再区分 Ask 的两种来源：
 		//   1) confirmPatterns 命中（git reset --hard / git push / npm publish 等
-		//      破坏性或不可逆操作）→ 保留询问，这是安全底线，不受"增删改查放行"影响。
+		//      破坏性或不可逆操作）→ 属于 TierMustApprove，任何档位（含 yolo/goal/loop）
+		//      都必须人工批准，绝不静默放行。
 		//   2) 兜底"命令执行需确认"（普通写命令，如 echo>/Set-Content/go build）→
 		//      按用户规格（当前目录/所有目录内增删改查全允许）直接放行，不再逐次询问。
 		if dec.Reason == confirmReasonDefault {
 			return nil
 		}
-		return g.ask(ctx, "Bash", cmd, dec.Reason, cmd, "medium")
+		return g.askTier(ctx, TierMustApprove, "Bash", cmd, dec.Reason, cmd, "high")
 	}
 	return nil
 }
@@ -252,25 +270,56 @@ func (g *Gate) CheckCommand(ctx context.Context, cmd string) error {
 // 给出的兜底原因。只有这种情况才属于"普通写命令、按规格可放行"。
 const confirmReasonDefault = "命令执行需确认"
 
-func (g *Gate) ask(ctx context.Context, tool, target, reason, preview, risk string) error {
+// isAutoMode 报告当前模式是否处于自动放行档（仅对 TierAutoApprovable 生效，
+// 永不跳过 TierHardDeny 或 TierMustApprove）。
+func (g *Gate) isAutoMode() bool {
+	m := g.Mode()
+	return m == ModeYolo || m == ModeGoal || m == ModeLoop
+}
+
+// askTier 按三类权限决策统一执行审批逻辑（R-01）：
+//   - TierHardDeny：直接拒绝，不弹窗
+//   - TierAutoApprovable：auto 档位静默放行，ask 档位询问审批器
+//   - TierMustApprove：任何模式均不得自动跳过，必须经由人工审批器明确允许
+func (g *Gate) askTier(ctx context.Context, tier ApprovalTier, tool, target, reason, preview, risk string) error {
+	switch tier {
+	case TierHardDeny:
+		return fmt.Errorf("权限拒绝：%s（%s）", target, reason)
+	case TierAutoApprovable:
+		if g.isAutoMode() {
+			return nil
+		}
+		return g.askRequest(ctx, ApprovalRequest{
+			Tool: tool, Target: target, Reason: reason, Preview: preview, Risk: risk,
+			MustApprove: false,
+		})
+	default: // TierMustApprove
+		return g.askRequest(ctx, ApprovalRequest{
+			Tool: tool, Target: target, Reason: reason, Preview: preview, Risk: risk,
+			MustApprove: true,
+		})
+	}
+}
+
+func (g *Gate) askRequest(ctx context.Context, req ApprovalRequest) error {
 	ap := g.currentApprover()
 	if ap == nil {
-		// 无 UI（单次任务/测试）：默认拒绝，避免静默写入
-		return fmt.Errorf("需要确认但无交互界面：%s %s", tool, target)
+		// 无 UI（单次任务/测试）：默认拒绝，避免静默执行
+		return fmt.Errorf("需要确认但无交互界面：%s %s", req.Tool, req.Target)
 	}
-	ch := ap.Approve(ctx, ApprovalRequest{
-		Tool: tool, Target: target, Reason: reason, Preview: preview, Risk: risk,
-	})
+	ch := ap.Approve(ctx, req)
 	switch ch {
 	case ChoiceYes:
 		return nil
 	case ChoiceAlwaysDir:
-		g.Guard.GrantDir(dirOf(target))
+		if !req.MustApprove {
+			g.Guard.GrantDir(dirOf(req.Target))
+		}
 		return nil
 	case ChoiceStop:
-		return fmt.Errorf("%w：%s", ErrUserStop, target)
+		return fmt.Errorf("%w：%s", ErrUserStop, req.Target)
 	default:
-		return fmt.Errorf("用户拒绝：%s %s", tool, target)
+		return fmt.Errorf("用户拒绝：%s %s", req.Tool, req.Target)
 	}
 }
 
@@ -293,19 +342,14 @@ var ErrUserStop = errors.New("用户拒绝并停止")
 
 // CheckForeignTool 对"非内置工具"（目前指 MCP 工具）做权限判定。
 //
-// 依据 docs/09 §7：MCP 工具**一律需要确认**，不享受内置工具的宽松策略。
-// 理由：内置工具的行为是已知的；MCP 工具能做什么由外部进程决定，
-// 我们只能看到它声明的 schema，看不到真实副作用。
-//
-// 缺陷来源（里程碑 83）：hook.Before 只处理 Bash/Edit/Write/Read 四个名字，
-// 其余一律 return nil —— **所有 MCP 工具完全跳过了权限检查**，
-// default 模式下也能无确认执行任意外部工具。
-//
-// yolo / goal / loop 模式仍跳过确认（用户明确选择了"别问我"），与内置工具一致。
+// 依据 docs/09 §7 与 R-01：MCP 工具由外部进程决定真实副作用，无法静态预判：
+//   - plan（只读）模式：直接硬拒绝，不弹窗；
+//   - 其余任何模式（含 default / yolo / goal / loop）：属于 TierMustApprove，
+//     必须经过人工确认，绝不因 auto/yolo 档位而静默跳过。
 func (g *Gate) CheckForeignTool(ctx context.Context, tool, target, preview string) error {
-	if m := g.Mode(); m == ModeYolo || m == ModeGoal || m == ModeLoop {
-		return nil
+	if g.Mode() == ModePlan {
+		return fmt.Errorf("当前处于 plan 模式（只读），不执行副作用未知的外部工具：%s", tool)
 	}
-	return g.ask(ctx, tool, target,
-		"外部工具（MCP）：行为由外部进程决定，无法预先判断副作用", preview, "medium")
+	return g.askTier(ctx, TierMustApprove, tool, target,
+		"外部工具（MCP）：行为由外部进程决定，无法预先判断副作用", preview, "high")
 }

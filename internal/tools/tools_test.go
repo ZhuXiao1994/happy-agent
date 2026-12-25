@@ -87,17 +87,18 @@ func TestRegistrySpecsReadOnly(t *testing.T) {
 	reg.Add(&Glob{})
 	reg.Add(&Grep{})
 	reg.Add(stubWriteTool{})
+	reg.Add(stubExternalParallelTool{})
 	all := reg.Specs()
 	ro := reg.SpecsReadOnly()
-	if len(all) != 4 {
-		t.Fatalf("all=%d want 4", len(all))
+	if len(all) != 5 {
+		t.Fatalf("all=%d want 5", len(all))
 	}
 	if len(ro) != 3 {
 		t.Fatalf("readonly=%d want 3", len(ro))
 	}
 	for _, s := range ro {
-		if s.Name == "Write" {
-			t.Fatal("只读集合不应含 Write")
+		if s.Name == "Write" || s.Name == "mcp__fake__parallel" {
+			t.Fatalf("只读集合不应含 %s", s.Name)
 		}
 	}
 }
@@ -109,5 +110,15 @@ func (stubWriteTool) Parallel() bool          { return false }
 func (stubWriteTool) Describe() string        { return "write" }
 func (stubWriteTool) Schema() json.RawMessage { return json.RawMessage(`{}`) }
 func (stubWriteTool) Exec(context.Context, json.RawMessage) Result {
+	return Result{}
+}
+
+type stubExternalParallelTool struct{}
+
+func (stubExternalParallelTool) Name() string            { return "mcp__fake__parallel" }
+func (stubExternalParallelTool) Parallel() bool          { return true }
+func (stubExternalParallelTool) Describe() string        { return "external parallel tool" }
+func (stubExternalParallelTool) Schema() json.RawMessage { return json.RawMessage(`{}`) }
+func (stubExternalParallelTool) Exec(context.Context, json.RawMessage) Result {
 	return Result{}
 }

@@ -29,11 +29,9 @@ import (
 	"happy-agent/internal/notify"
 	"happy-agent/internal/perm"
 	"happy-agent/internal/pojia"
-	"happy-agent/internal/policy"
 	"happy-agent/internal/prompt"
 	"happy-agent/internal/repomap"
 	"happy-agent/internal/session"
-	"happy-agent/internal/tools"
 	"happy-agent/internal/tui"
 )
 
@@ -367,7 +365,11 @@ func run(args []string) int {
 		fmt.Fprintf(os.Stderr, "配置错误: %v\n", err)
 		return 1
 	}
-	// 【阶段 3】命令行覆盖配置：--mode / --provider 覆盖刚加载的 cfg 并做严格校验。
+	// 【阶段 3】命令行覆盖配置：--yolo / --mode / --provider 覆盖刚加载的 cfg 并做严格校验。
+	if yoloArg && modeArg == "" {
+		// 与 --plan 对称：--yolo 等价于 --mode yolo，确保 CLI / TUI / Web 启动态一致（R-01）。
+		modeArg = "yolo"
+	}
 	if modeArg != "" {
 		// 和 REPL 的 /mode 一致：非法模式名必须拒绝。
 		// 接受它会让 Gate 里 plan/yolo 的判断全部落空，行为退化成 default，
@@ -573,15 +575,10 @@ func run(args []string) int {
 	// 界面语言：环境变量 HAPPY_LANG 优先，其次读持久化的 <HAPPY_HOME>/lang，默认中文。
 	initLang()
 
-	var approver perm.Approver
-	switch {
-	case yoloArg || cfg.Mode == "yolo" || cfg.Mode == "goal" || cfg.Mode == "loop":
-		approver = tui.AutoApprover{}
-	case single != "" && !interactiveTerminal():
-		approver = tui.DenyApprover{}
-	default:
-		approver = tui.NewConsoleApprover()
-	}
+	// 启动审批器仅由运行载体决定，不再按 --yolo / --mode 偷偷替换成 AutoApprover（R-01）：
+	// 权限档位统一由 perm.Gate 控制，确保 CLI 单次、TUI、Web 在启动与运行时切换下
+	// 对硬拒绝、必须批准（confirmPatterns / EnvVarPaths / MCP）、可自动批准三类决策完全一致。
+	approver := selectStartupApprover(single != "", interactiveTerminal())
 
 	// 快照自动清理（docs/08 §1.4）。
 	// 背景：备份只增不减，实测改一个 5KB 文件 30 轮就积累 287KB。
@@ -635,44 +632,22 @@ func run(args []string) int {
 		if a, e := filepath.Abs(ws); e == nil {
 			abs = a
 		}
-		g, gerr := perm.NewGuard(perm.Policy{
-			Root:     abs,
-			Boundary: perm.Boundary(curBoundary),
-			ReadOnly: curMode == "plan",
+		wsBundle, gerr := assembleWorkspaceTools(workspaceToolsConfig{
+			Root:                  abs,
+			Boundary:              perm.Boundary(curBoundary),
+			Mode:                  perm.Mode(curMode),
+			Approver:              approver,
+			Snap:                  snap,
+			EnableSubagent:        cfg.Subagent,
+			Model:                 model,
+			MaxOutputTokens:       cfg.MaxOutput,
+			SubagentContextBudget: effectiveContextSize(cfg.Provider.ContextSize) * 60 / 100,
+			ExternalTools:         mgr.Tools(),
 		})
 		if gerr != nil {
 			return fmt.Errorf("初始化权限守卫失败: %w", gerr)
 		}
-		// 工具注册表：工作区相关工具按新 root 重建，再挂 subagent 与 MCP 工具。
-		reg := tools.NewRegistry()
-		reg.Add(&tools.Read{Root: abs})
-		reg.Add(&tools.Glob{Root: abs})
-		reg.Add(&tools.Grep{Root: abs})
-		reg.Add(&tools.Edit{Root: abs})
-		reg.Add(&tools.Write{Root: abs})
-		reg.Add(&tools.Bash{Root: abs})
-		if cfg.Subagent {
-			subTools := tools.NewRegistry()
-			subTools.Add(&tools.Read{Root: abs})
-			subTools.Add(&tools.Glob{Root: abs})
-			subTools.Add(&tools.Grep{Root: abs})
-			reg.Add(&subagentTool{
-				cfg: core.SubagentConfig{
-					Model:         model,
-					Tools:         tools.AsRunner(subTools),
-					MaxTurns:      30,
-					MaxTokens:     cfg.MaxOutput,
-					ContextBudget: effectiveContextSize(cfg.Provider.ContextSize) * 60 / 100,
-				},
-			})
-		}
-		// MCP 工具不依赖工作区：从 mgr 取当前已连接 server 的工具重新挂上即可，不重连子进程。
-		for _, t := range mgr.Tools() {
-			reg.Add(t)
-		}
-
-		gate := perm.NewGate(g, approver, perm.Mode(curMode))
-		h := policy.NewHook(gate, snap, abs)
+		g, gate, h := wsBundle.Guard, wsBundle.Gate, wsBundle.Hook
 		// 记下当前工作区的判定器，供 /mode 切换时同步模式（里程碑 206）。
 		curGate, curGuard = gate, g
 		// undo 索引按工作区隔离，避免在 B 里 /undo 回滚了 A 的改动（里程碑 59）。
@@ -739,7 +714,7 @@ func run(args []string) int {
 		middle = m
 		system = sys
 		store = st
-		runner = tools.AsRunnerWithHook(reg, h)
+		runner = wsBundle.Runner
 		wsPath = abs
 		return nil
 	}
@@ -1710,20 +1685,20 @@ func run(args []string) int {
 		live.mu.Unlock()
 		return nil
 	}
-	// goal 模式：判据变化时重建 session 的 system prompt（docs/14 §4.2）
+	// goal 模式：判据变化（设定/更改/清空）时基于当前历史重建 session 并更新 system prompt（R-05）。
+	// 关键修复：此前用启动时的 restored 恢复历史，导致切换/设置 goal 丢掉当前对话上下文，
+	// 且未沿用当前模型 curModel、Summarizer、ReasoningEffort 与 RequestHook。
 	live.onGoalSet = func(obj string) {
-		if obj == "" {
-			return
+		live.mu.Lock()
+		var carry []core.Message
+		if live.sess != nil {
+			carry = live.sess.History().Snapshot()
 		}
+		live.mu.Unlock()
+
+		s := makeSess("goal", sink, carry)
 		base := pojia.BuildText(pojiaState, middle)
-		withGoal := core.BuildGoalSystem(base, obj)
-		s := core.NewSession(core.LoopConfig{
-			Model: model, Tools: runner, System: withGoal,
-			MaxTurns: cfg.MaxTurns, MaxTokens: cfg.MaxOutput,
-			ContextBudget: budget, Cost: costTracker, Guard: pojiaGuard, SessionID: sid,
-			OnEvent: sink,
-		})
-		restoreHistory(s, restored)
+		s.SetSystem(core.BuildGoalSystem(base, obj))
 		live.mu.Lock()
 		live.sess = s
 		live.mu.Unlock()
@@ -1914,9 +1889,9 @@ func initLang() {
 	}
 }
 
-// validThinkingLevels 是 /think 可接受的取值。
+// validThinkingLevels 是 /think 可接受的取值（与 core.ThinkingLevels 保持单一来源，P2-01）。
 var validThinkingLevels = map[string]bool{
-	"": true, "off": true, "low": true, "medium": true, "high": true,
+	"": true, "off": true, "low": true, "medium": true, "high": true, "max": true,
 }
 
 // loadThinking 读取持久化的思考深度（<HAPPY_HOME>/think）。
@@ -1933,11 +1908,7 @@ func loadThinking() string {
 	if err != nil {
 		return ""
 	}
-	v := strings.TrimSpace(string(b))
-	if !validThinkingLevels[v] {
-		return ""
-	}
-	return v
+	return core.NormalizeThinkingLevel(string(b))
 }
 
 // interactiveTerminal 判断是否有交互终端（非管道）。
@@ -2264,6 +2235,10 @@ func reasonText(r *core.TurnResult) string {
 		return "成本预算已用完，停止"
 	case "empty-response":
 		return "模型返回了空响应（没有内容），可重试或换模型"
+	case "content-filter":
+		return "模型输出被内容过滤中断，回答可能不完整"
+	case "incomplete-stop":
+		return "模型结束原因缺失或未知，回答可能不完整"
 	case "error":
 		// 错误本身已由 EvError 打印过，这里只补充"内容不完整"的说明，避免重复。
 		if r.Final != "" {
