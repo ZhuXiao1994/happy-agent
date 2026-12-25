@@ -18,15 +18,17 @@ type ToolRunner interface {
 
 // ToolOutcome 是工具执行结果。
 type ToolOutcome struct {
-	Content     string
-	IsError     bool
-	Summary     string // UI 用一句话摘要
-	Stop        bool   // Stop 为 true 表示应终止整个 turn（用户主动中止，docs/02 T7）
-	Status      ToolExecStatus
-	Executed    bool
-	ExitCode    int
-	HasExitCode bool
-	CWD         string
+	Content          string
+	IsError          bool
+	Summary          string // UI 用一句话摘要
+	Stop             bool   // Stop 为 true 表示应终止整个 turn（用户主动中止，docs/02 T7）
+	Status           ToolExecStatus
+	Executed         bool
+	ExitCode         int
+	HasExitCode      bool
+	CWD              string
+	WorkspaceChanged bool
+	WorkspaceUnknown bool
 }
 
 // LoopConfig 是主循环的配置。
@@ -68,6 +70,7 @@ type LoopConfig struct {
 	PricingFor           func(provider, model string) ModelPricing // 按 provider/model 解析独立费率
 	JudgeModel           Model                                     // 可选：Loop 独立评审模型（nil 时复用 Model）
 	JudgeReasoningEffort string                                    // 可选：独立评审推理强度
+	WorkspaceRoot        string                                    // 可选：真实工作区根目录（绑定后用于磁盘指纹与验证失效判定）
 }
 
 // Guard 是 core 依赖的破甲接口（由 pojia.Guard 实现）。
@@ -115,12 +118,16 @@ func NewSession(cfg LoopConfig) *Session {
 	if ul == nil {
 		ul = NewUsageLedger()
 	}
+	ledger := NewEvidenceLedger()
+	if cfg.WorkspaceRoot != "" {
+		ledger.BindWorkspace(cfg.WorkspaceRoot)
+	}
 	return &Session{
 		cfg:         cfg,
 		history:     NewHistory(),
 		compactor:   NewCompactor(),
 		cost:        cfg.Cost,
-		ledger:      NewEvidenceLedger(),
+		ledger:      ledger,
 		usageLedger: ul,
 	}
 }

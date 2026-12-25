@@ -532,12 +532,13 @@ func run(args []string) int {
 	// 设计要点：这些变量在 REPL 闭包里被**动态读取**（每次 makeSess 都读当前值），
 	// 所以切换工作区后重建一次即可全部生效，不用改闭包本身。
 	var (
-		runner core.ToolRunner
-		undo   *undoStack
-		middle string // prompt 中间块（含 repo map）
-		system string // 完整 system prompt（破甲组装后）
-		store  *session.Store
-		wsPath string // 当前工作区绝对路径（对外叫 workspace）
+		runner       core.ToolRunner
+		undo         *undoStack
+		middle       string // prompt 中间块（含 repo map）
+		system       string // 完整 system prompt（破甲组装后）
+		store        *session.Store
+		wsPath       string // 当前工作区绝对路径（对外叫 workspace）
+		activeLedger func() *core.EvidenceLedger
 	)
 	// bashChanges 在 builder 之前声明：hook 的 bash 变更观察者要往它追加，
 	// 而 builder 会重新挂钩子（切换工作区时），所以要用指针共享同一个切片。
@@ -709,6 +710,24 @@ func run(args []string) int {
 			if omitted > 0 {
 				bashChanges = append(bashChanges, fmt.Sprintf("…另有 %d 个文件未列出", omitted))
 			}
+		})
+		// 将 Hook 观测到的 Bash 变更或扫描超限 UNKNOWN 同步至当前证据账本（V113-P1-01）。
+		h.SetWorkspaceChangeSink(func(added, removed, modified []string, unknown bool, why string) {
+			if activeLedger == nil {
+				return
+			}
+			led := activeLedger()
+			if led == nil {
+				return
+			}
+			relAll := func(paths []string) []string {
+				out := make([]string, 0, len(paths))
+				for _, p := range paths {
+					out = append(out, filepath.ToSlash(relTo(abs, p)))
+				}
+				return out
+			}
+			led.RecordWorkspaceChanges(0, "bash", relAll(added), relAll(removed), relAll(modified), unknown, why)
 		})
 
 		m := prompt.Build(prompt.Env{
@@ -936,11 +955,13 @@ func run(args []string) int {
 			PricingFor:           pricingFn,
 			JudgeModel:           judgeRole.Model,
 			JudgeReasoningEffort: judgeRole.Thinking,
+			WorkspaceRoot:        wsPath,
 			Guard:                pojiaGuard,
 			SessionID:            sid,
 			PlanMode:             curMode == "plan" || approvalOverride == core.PermReadOnly,
 			OnEvent:              recSink,
 		})
+		activeLedger = func() *core.EvidenceLedger { return sess.Ledger() }
 		restoreHistory(sess, restored)
 
 		var res core.TurnResult
@@ -1034,6 +1055,14 @@ func run(args []string) int {
 		// `--last` 恢复的历史不在本次新建的会话文件里：/export 要从内存历史取。
 		restoredHistory: len(restored) > 0,
 	}
+	activeLedger = func() *core.EvidenceLedger {
+		live.mu.Lock()
+		defer live.mu.Unlock()
+		if live.sess != nil {
+			return live.sess.Ledger()
+		}
+		return nil
+	}
 
 	// session 工厂：模式切换时重建，但必须**继承当前对话历史**，
 	// 否则切换模式会丢失上下文（真实 bug：切 /mode plan 后模型忘记之前说过的话）。
@@ -1064,6 +1093,7 @@ func run(args []string) int {
 			PricingFor:           pricingFn,
 			JudgeModel:           judgeRole.Model,
 			JudgeReasoningEffort: judgeRole.Thinking,
+			WorkspaceRoot:        wsPath,
 			Guard:                pojiaGuard,
 			SessionID:            sid,
 			PlanMode:             mode == "plan",

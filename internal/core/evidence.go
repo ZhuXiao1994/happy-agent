@@ -47,15 +47,19 @@ type FileEvidence struct {
 
 // ValidationEvidence 记录测试/构建/检查命令的真实验证结果及对应代码版本。
 type ValidationEvidence struct {
-	Command     string    `json:"command"`
-	CWD         string    `json:"cwd,omitempty"`
-	ExitCode    int       `json:"exit_code"`
-	Passed      bool      `json:"passed"`
-	Summary     string    `json:"summary"`
-	CodeVersion string    `json:"code_version"`
-	LogRef      string    `json:"log_ref,omitempty"`
-	Turn        int       `json:"turn"`
-	RecordedAt  time.Time `json:"recorded_at"`
+	Command              string    `json:"command"`
+	CWD                  string    `json:"cwd,omitempty"`
+	ExitCode             int       `json:"exit_code"`
+	Passed               bool      `json:"passed"`
+	ExplicitCheck        bool      `json:"explicit_check,omitempty"`
+	Summary              string    `json:"summary"`
+	CodeVersion          string    `json:"code_version"`
+	WorkspaceFingerprint string    `json:"workspace_fingerprint,omitempty"`
+	LogRef               string    `json:"log_ref,omitempty"`
+	Turn                 int       `json:"turn"`
+	StartedAt            time.Time `json:"started_at,omitempty"`
+	FinishedAt           time.Time `json:"finished_at,omitempty"`
+	RecordedAt           time.Time `json:"recorded_at"`
 }
 
 // DecisionEvidence 记录已确定的设计取舍、原因与不可破坏的兼容约束。
@@ -77,13 +81,16 @@ type PendingWorkItem struct {
 
 // TaskCheckpoint 记录任务阶段、当前代码版本指纹、预算状态与恢复方法。
 type TaskCheckpoint struct {
-	Phase            string  `json:"phase"`
-	CandidateVersion string  `json:"candidate_version"`
-	TokensIn         int     `json:"tokens_in"`
-	TokensOut        int     `json:"tokens_out"`
-	CostUSD          float64 `json:"cost_usd,omitempty"`
-	BudgetUSD        float64 `json:"budget_usd,omitempty"`
-	RecoveryHint     string  `json:"recovery_hint,omitempty"`
+	Phase                string  `json:"phase"`
+	CandidateVersion     string  `json:"candidate_version"`
+	WorkspaceFingerprint string  `json:"workspace_fingerprint,omitempty"`
+	WorkspaceUnknown     bool    `json:"workspace_unknown,omitempty"`
+	WorkspaceUnknownWhy  string  `json:"workspace_unknown_why,omitempty"`
+	TokensIn             int     `json:"tokens_in"`
+	TokensOut            int     `json:"tokens_out"`
+	CostUSD              float64 `json:"cost_usd,omitempty"`
+	BudgetUSD            float64 `json:"budget_usd,omitempty"`
+	RecoveryHint         string  `json:"recovery_hint,omitempty"`
 }
 
 // EvidenceSnapshot 是可序列化落盘的完整账本快照。
@@ -99,18 +106,22 @@ type EvidenceSnapshot struct {
 
 // EvidenceLedger 是并发安全的轻量任务级证据账本。
 type EvidenceLedger struct {
-	mu          sync.RWMutex
-	spec        TaskSpec
-	files       map[string]*FileEvidence
-	fileOrder   []string
-	validations []ValidationEvidence
-	decisions   []DecisionEvidence
-	pending     []PendingWorkItem
-	checkpoint  TaskCheckpoint
-	logs        map[string]string
-	logOrder    []string
-	logSeq      int
-	codeRevSeq  int
+	mu            sync.RWMutex
+	spec          TaskSpec
+	files         map[string]*FileEvidence
+	fileOrder     []string
+	validations   []ValidationEvidence
+	decisions     []DecisionEvidence
+	pending       []PendingWorkItem
+	checkpoint    TaskCheckpoint
+	logs          map[string]string
+	logOrder      []string
+	logSeq        int
+	codeRevSeq    int
+	mutationSeq   int
+	workspaceRoot string
+	lastWS        WorkspaceSnapshot
+	hasWSBaseline bool
 }
 
 // NewEvidenceLedger 创建空账本。
@@ -143,11 +154,269 @@ func (l *EvidenceLedger) Reset() {
 	l.logOrder = nil
 	l.logSeq = 0
 	l.codeRevSeq = 0
+	l.mutationSeq = 0
 	l.checkpoint = TaskCheckpoint{
 		Phase:            "init",
 		CandidateVersion: "v0",
 		RecoveryHint:     "可按文件列表与 log_ref 复核最新状态并重跑验证命令",
 	}
+	if l.workspaceRoot != "" {
+		l.bindWorkspaceLocked(l.workspaceRoot)
+	}
+}
+
+// BindWorkspace 绑定真实工作区根目录并建立初始磁盘指纹基线。
+func (l *EvidenceLedger) BindWorkspace(root string) {
+	if l == nil || strings.TrimSpace(root) == "" {
+		return
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.bindWorkspaceLocked(root)
+}
+
+func (l *EvidenceLedger) bindWorkspaceLocked(root string) {
+	l.workspaceRoot = strings.TrimSpace(root)
+	snap := SnapshotWorkspace(l.workspaceRoot)
+	if snap.Unknown {
+		l.hasWSBaseline = false
+		l.lastWS = snap
+		l.checkpoint.WorkspaceUnknown = true
+		l.checkpoint.WorkspaceUnknownWhy = snap.UnknownWhy
+		l.checkpoint.WorkspaceFingerprint = ""
+		return
+	}
+	l.lastWS = snap
+	l.hasWSBaseline = true
+	l.checkpoint.WorkspaceUnknown = false
+	l.checkpoint.WorkspaceUnknownWhy = ""
+	l.checkpoint.WorkspaceFingerprint = snap.Fingerprint
+}
+
+// WorkspaceRoot 返回当前绑定的工作区根目录。
+func (l *EvidenceLedger) WorkspaceRoot() string {
+	if l == nil {
+		return ""
+	}
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	return l.workspaceRoot
+}
+
+// SyncWorkspace 扫描真实工作区磁盘并与上次快照比对；
+// 任何相关文件的新增/修改/删除均会推进 CandidateVersion 使旧验证标 STALE；
+// 若扫描失败或超限则标 UNKNOWN 并使旧验证失效，绝不假装未变更。
+func (l *EvidenceLedger) SyncWorkspace(turn int, source string) WorkspaceDiff {
+	if l == nil {
+		return WorkspaceDiff{}
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.syncWorkspaceLocked(turn, source)
+}
+
+func (l *EvidenceLedger) syncWorkspaceLocked(turn int, source string) WorkspaceDiff {
+	if l.workspaceRoot == "" {
+		return WorkspaceDiff{}
+	}
+	cur := SnapshotWorkspace(l.workspaceRoot)
+	if cur.Unknown {
+		l.markWorkspaceUnknownLocked(cur.UnknownWhy)
+		return WorkspaceDiff{Unknown: true, Why: cur.UnknownWhy}
+	}
+	if !l.hasWSBaseline {
+		wasUnknown := l.checkpoint.WorkspaceUnknown
+		l.lastWS = cur
+		l.hasWSBaseline = true
+		l.checkpoint.WorkspaceUnknown = false
+		l.checkpoint.WorkspaceUnknownWhy = ""
+		l.checkpoint.WorkspaceFingerprint = cur.Fingerprint
+		if wasUnknown {
+			l.codeRevSeq++
+			l.checkpoint.CandidateVersion = fmt.Sprintf("v%d-%s", l.codeRevSeq, cur.Fingerprint[:8])
+		}
+		return WorkspaceDiff{}
+	}
+
+	diff := DiffWorkspaceSnapshots(l.lastWS, cur)
+	if diff.Unknown {
+		l.markWorkspaceUnknownLocked(diff.Why)
+		return diff
+	}
+	if !diff.HasChanges() && !l.checkpoint.WorkspaceUnknown {
+		l.lastWS = cur
+		l.checkpoint.WorkspaceFingerprint = cur.Fingerprint
+		return diff
+	}
+
+	src := strings.TrimSpace(source)
+	if src == "" {
+		src = "external"
+	}
+	for _, p := range diff.Added {
+		fe := l.upsertFileLocked(p)
+		if src == "write" || src == "edit" {
+			fe.Action = src
+		} else {
+			fe.Action = src + "-add"
+		}
+		fe.Version++
+		fe.ContentHash = cur.Files[p]
+		fe.Purpose = "disk-added (" + src + ")"
+		fe.Turn = turn
+		fe.UpdatedAt = now()
+	}
+	for _, p := range diff.Modified {
+		fe := l.upsertFileLocked(p)
+		if src == "write" || src == "edit" {
+			fe.Action = src
+		} else {
+			fe.Action = src + "-edit"
+		}
+		fe.Version++
+		fe.ContentHash = cur.Files[p]
+		if fe.Purpose == "" || (src != "write" && src != "edit") {
+			fe.Purpose = "disk-modified (" + src + ")"
+		}
+		fe.Turn = turn
+		fe.UpdatedAt = now()
+	}
+	for _, p := range diff.Removed {
+		fe := l.upsertFileLocked(p)
+		fe.Action = src + "-delete"
+		fe.Version++
+		fe.ContentHash = "DELETED"
+		fe.Purpose = "disk-removed (" + src + ")"
+		fe.Turn = turn
+		fe.UpdatedAt = now()
+	}
+
+	l.lastWS = cur
+	l.checkpoint.WorkspaceUnknown = false
+	l.checkpoint.WorkspaceUnknownWhy = ""
+	l.checkpoint.WorkspaceFingerprint = cur.Fingerprint
+	l.codeRevSeq++
+	l.checkpoint.CandidateVersion = fmt.Sprintf("v%d-%s", l.codeRevSeq, cur.Fingerprint[:8])
+	return diff
+}
+
+// MarkWorkspaceUnknown 将工作区标记为无法确认是否变化，立即使所有旧验证标 UNKNOWN。
+func (l *EvidenceLedger) MarkWorkspaceUnknown(why string) {
+	if l == nil {
+		return
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.markWorkspaceUnknownLocked(why)
+}
+
+func (l *EvidenceLedger) markWorkspaceUnknownLocked(why string) {
+	l.checkpoint.WorkspaceUnknown = true
+	l.checkpoint.WorkspaceUnknownWhy = strings.TrimSpace(why)
+	l.checkpoint.WorkspaceFingerprint = ""
+	l.codeRevSeq++
+	l.checkpoint.CandidateVersion = fmt.Sprintf("v%d-unknown", l.codeRevSeq)
+}
+
+// RecordWorkspaceChanges 接收 Hook 或外部观测器上报的工作区变更事件。
+// 若已绑定真实工作区根目录，则以真实磁盘快照为准；若上报 unknown=true，立即标 UNKNOWN。
+func (l *EvidenceLedger) RecordWorkspaceChanges(turn int, source string, added, removed, modified []string, unknown bool, unknownWhy string) {
+	if l == nil {
+		return
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if unknown {
+		l.markWorkspaceUnknownLocked(unknownWhy)
+		return
+	}
+	if l.workspaceRoot != "" {
+		_ = l.syncWorkspaceLocked(turn, source)
+		return
+	}
+	if len(added) == 0 && len(removed) == 0 && len(modified) == 0 {
+		return
+	}
+	src := strings.TrimSpace(source)
+	if src == "" {
+		src = "bash"
+	}
+	for _, p := range added {
+		fe := l.upsertFileLocked(p)
+		fe.Action = src + "-add"
+		fe.Version++
+		fe.Turn = turn
+		fe.UpdatedAt = now()
+	}
+	for _, p := range modified {
+		fe := l.upsertFileLocked(p)
+		fe.Action = src + "-edit"
+		fe.Version++
+		fe.Turn = turn
+		fe.UpdatedAt = now()
+	}
+	for _, p := range removed {
+		fe := l.upsertFileLocked(p)
+		fe.Action = src + "-delete"
+		fe.Version++
+		fe.ContentHash = "DELETED"
+		fe.Turn = turn
+		fe.UpdatedAt = now()
+	}
+	l.mutationSeq++
+	l.advanceCodeVersionLocked()
+}
+
+// RecordValidation 记录一条显式程序化验证证据（绑定真实工作区指纹、命令、CWD、退出码、日志引用与起止时间）。
+func (l *EvidenceLedger) RecordValidation(v ValidationEvidence, rawLog string) ValidationEvidence {
+	if l == nil {
+		return v
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if v.RecordedAt.IsZero() {
+		v.RecordedAt = now()
+	}
+	if v.LogRef == "" {
+		v.LogRef = l.storeLogLocked("log", fmt.Sprintf("$ %s\n%s", v.Command, rawLog))
+	}
+	if v.CodeVersion == "" {
+		v.CodeVersion = l.checkpoint.CandidateVersion
+	}
+	if v.WorkspaceFingerprint == "" {
+		v.WorkspaceFingerprint = l.checkpoint.WorkspaceFingerprint
+	}
+	l.validations = append(l.validations, v)
+	if len(l.validations) > 20 {
+		l.validations = l.validations[len(l.validations)-20:]
+	}
+	return v
+}
+
+// ValidationFreshness 判定一条验证记录相对于当前工作区状态是否仍然有效：
+//   - "UNKNOWN"：工作区状态未知，无法证明未变化；
+//   - "STALE"：验证之后已有代码/工作区文件变更；
+//   - "CURRENT"：验证与当前候选版本及工作区指纹一致。
+func (l *EvidenceLedger) ValidationFreshness(v ValidationEvidence) string {
+	if l == nil {
+		return "UNKNOWN"
+	}
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	return validationFreshnessFor(l.checkpoint, v)
+}
+
+func validationFreshnessFor(cp TaskCheckpoint, v ValidationEvidence) string {
+	if cp.WorkspaceUnknown || v.CodeVersion == "" || strings.Contains(v.CodeVersion, "unknown") {
+		return "UNKNOWN"
+	}
+	if cp.CandidateVersion != "" && v.CodeVersion != cp.CandidateVersion {
+		return "STALE"
+	}
+	if cp.WorkspaceFingerprint != "" && v.WorkspaceFingerprint != "" && v.WorkspaceFingerprint != cp.WorkspaceFingerprint {
+		return "STALE"
+	}
+	return "CURRENT"
 }
 
 // SetTaskSpec 显式设置任务规格（原始目标、验收项与不可变约束）。
@@ -325,13 +594,65 @@ func (l *EvidenceLedger) RecordTool(turn int, call ToolCall, out ToolOutcome) {
 		fe.DiffRef = l.storeLogLocked("diff", diffPayload)
 		fe.Turn = turn
 		fe.UpdatedAt = now()
-		l.advanceCodeVersionLocked()
+		if l.workspaceRoot != "" {
+			prevVer := l.checkpoint.CandidateVersion
+			_ = l.syncWorkspaceLocked(turn, strings.ToLower(call.Name))
+			if l.checkpoint.CandidateVersion == prevVer {
+				l.advanceCodeVersionLocked()
+			}
+		} else {
+			l.advanceCodeVersionLocked()
+		}
 
 	case "Bash":
 		cmd := strings.TrimSpace(strArg(args, "command"))
 		if cmd == "" {
 			return
 		}
+		// 拒停、用户拒绝、取消、超时、权限拒绝或无法启动均未完成有效验收：
+		// 若已绑定真实工作区仍需同步磁盘以捕获中途部分写入，但绝不记作 ValidationEvidence。
+		nonExecuted := out.Stop ||
+			out.Status == ToolStatusAborted ||
+			out.Status == ToolStatusRefused ||
+			out.Status == ToolStatusCanceled ||
+			out.Status == ToolStatusTimedOut ||
+			out.Status == ToolStatusDenied ||
+			out.Status == ToolStatusStartFailed
+		if nonExecuted {
+			if l.workspaceRoot != "" {
+				_ = l.syncWorkspaceLocked(turn, "bash")
+			}
+			return
+		}
+
+		preVer := l.checkpoint.CandidateVersion
+		preFP := l.checkpoint.WorkspaceFingerprint
+		mutated := false
+		unknown := false
+
+		switch {
+		case out.WorkspaceUnknown:
+			l.markWorkspaceUnknownLocked("Bash 执行后无法确认工作区是否变化")
+			unknown = true
+		case l.workspaceRoot != "":
+			diff := l.syncWorkspaceLocked(turn, "bash")
+			mutated = diff.HasChanges()
+			unknown = diff.Unknown
+		default:
+			// 无真实工作区目录（合成单测）：仅非只读且非纯验证命令才视作潜在工作区变更。
+			if out.WorkspaceChanged || (!isReadOnlyQueryCommand(cmd) && !isValidationBashCommand(cmd)) {
+				l.mutationSeq++
+				l.advanceCodeVersionLocked()
+				mutated = true
+			}
+		}
+
+		// 区分普通 Bash 操作（文件写入、只读查询等）与明确验证命令：
+		// 普通 Bash 执行成功并不代表项目通过验收，不得记入 ValidationEvidence。
+		if !isValidationBashCommand(cmd) {
+			return
+		}
+
 		ref := l.storeLogLocked("log", fmt.Sprintf("$ %s\n%s", cmd, out.Content))
 		exitCode := 0
 		if out.HasExitCode {
@@ -339,15 +660,25 @@ func (l *EvidenceLedger) RecordTool(turn int, call ToolCall, out ToolOutcome) {
 		} else if out.IsError {
 			exitCode = 1
 		}
+		ver := l.checkpoint.CandidateVersion
+		fp := l.checkpoint.WorkspaceFingerprint
+		if mutated || unknown {
+			// 校验命令本身引发了工作区变化或状态未知：绑定校验前版本，使其立刻标 STALE/UNKNOWN，
+			// 不得宣称该次命令验证了变更后的最终版本。
+			ver = preVer
+			fp = preFP
+		}
 		ve := ValidationEvidence{
-			Command:     clampInline(cmd, 160),
-			ExitCode:    exitCode,
-			Passed:      !out.IsError,
-			Summary:     summarizeValidationOutput(out.Content, out.IsError),
-			CodeVersion: l.checkpoint.CandidateVersion,
-			LogRef:      ref,
-			Turn:        turn,
-			RecordedAt:  now(),
+			Command:              clampInline(cmd, 160),
+			CWD:                  out.CWD,
+			ExitCode:             exitCode,
+			Passed:               !out.IsError,
+			Summary:              summarizeValidationOutput(out.Content, out.IsError),
+			CodeVersion:          ver,
+			WorkspaceFingerprint: fp,
+			LogRef:               ref,
+			Turn:                 turn,
+			RecordedAt:           now(),
 		}
 		l.validations = append(l.validations, ve)
 		if len(l.validations) > 20 {
@@ -547,17 +878,19 @@ func (l *EvidenceLedger) RenderBrief(maxBytes int) string {
 	}
 	if len(snap.Validations) > 0 {
 		rest.WriteString("\n## ValidationEvidence\n")
-		curVer := snap.Checkpoint.CandidateVersion
 		for _, v := range snap.Validations {
 			st := "PASS"
 			if !v.Passed {
 				st = fmt.Sprintf("FAIL(exit=%d)", v.ExitCode)
 			}
-			stale := ""
-			if curVer != "" && v.CodeVersion != "" && v.CodeVersion != curVer {
-				stale = " [STALE: 后续已有新代码修改]"
+			fresh := ""
+			switch validationFreshnessFor(snap.Checkpoint, v) {
+			case "STALE":
+				fresh = " [STALE: 后续已有新代码修改]"
+			case "UNKNOWN":
+				fresh = " [UNKNOWN: 无法确认工作区是否变化，需重新验证]"
 			}
-			line := fmt.Sprintf("- `%s` => %s (ver=%s%s)", v.Command, st, v.CodeVersion, stale)
+			line := fmt.Sprintf("- `%s` => %s (ver=%s%s)", v.Command, st, v.CodeVersion, fresh)
 			if v.Summary != "" {
 				line += " | " + v.Summary
 			}
@@ -655,11 +988,11 @@ func (l *EvidenceLedger) upsertFileLocked(path string) *FileEvidence {
 func (l *EvidenceLedger) advanceCodeVersionLocked() {
 	l.codeRevSeq++
 	h := sha256.New()
-	fmt.Fprintf(h, "rev=%d;", l.codeRevSeq)
+	fmt.Fprintf(h, "rev=%d;mut=%d;", l.codeRevSeq, l.mutationSeq)
 	for _, p := range l.fileOrder {
 		fe := l.files[p]
-		if fe != nil && (fe.Action == "edit" || fe.Action == "write") {
-			fmt.Fprintf(h, "%s:%d:%s;", fe.Path, fe.Version, fe.ContentHash)
+		if fe != nil && fe.Action != "" && fe.Action != "read" {
+			fmt.Fprintf(h, "%s:%s:%d:%s;", fe.Path, fe.Action, fe.Version, fe.ContentHash)
 		}
 	}
 	l.checkpoint.CandidateVersion = fmt.Sprintf("v%d-%s", l.codeRevSeq, hex.EncodeToString(h.Sum(nil))[:8])

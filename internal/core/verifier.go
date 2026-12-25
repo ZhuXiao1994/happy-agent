@@ -51,21 +51,28 @@ type CheckSpec struct {
 	Timeout time.Duration `json:"timeout,omitempty"`
 }
 
-// CheckResult 是单次程序化 check 的结构化执行结果，严格绑定当前代码版本指纹。
+// CheckResult 是单次程序化 check 的结构化执行结果，严格绑定真实工作区指纹、命令、CWD、退出码、日志引用与起止时间。
 type CheckResult struct {
-	Command     string      `json:"command"`
-	CWD         string      `json:"cwd,omitempty"`
-	ExitCode    int         `json:"exit_code"`
-	Passed      bool        `json:"passed"`
-	Executed    bool        `json:"executed"`
-	Status      CheckStatus `json:"status,omitempty"`
-	Stop        bool        `json:"stop,omitempty"`
-	Canceled    bool        `json:"canceled,omitempty"`
-	TimedOut    bool        `json:"timed_out,omitempty"`
-	Output      string      `json:"output,omitempty"`
-	CodeVersion string      `json:"code_version,omitempty"`
-	LogRef      string      `json:"log_ref,omitempty"`
-	Err         string      `json:"err,omitempty"`
+	Command                     string      `json:"command"`
+	CWD                         string      `json:"cwd,omitempty"`
+	ExitCode                    int         `json:"exit_code"`
+	Passed                      bool        `json:"passed"`
+	Executed                    bool        `json:"executed"`
+	Status                      CheckStatus `json:"status,omitempty"`
+	Stop                        bool        `json:"stop,omitempty"`
+	Canceled                    bool        `json:"canceled,omitempty"`
+	TimedOut                    bool        `json:"timed_out,omitempty"`
+	Output                      string      `json:"output,omitempty"`
+	CodeVersion                 string      `json:"code_version,omitempty"`
+	WorkspaceFingerprint        string      `json:"workspace_fingerprint,omitempty"`
+	BeforeFingerprint           string      `json:"before_fingerprint,omitempty"`
+	AfterFingerprint            string      `json:"after_fingerprint,omitempty"`
+	WorkspaceChangedDuringCheck bool        `json:"workspace_changed_during_check,omitempty"`
+	WorkspaceUnknown            bool        `json:"workspace_unknown,omitempty"`
+	LogRef                      string      `json:"log_ref,omitempty"`
+	StartedAt                   time.Time   `json:"started_at,omitempty"`
+	FinishedAt                  time.Time   `json:"finished_at,omitempty"`
+	Err                         string      `json:"err,omitempty"`
 }
 
 // CheckRunner 执行一条程序化验证命令；生产路径通过统一 ToolRunner(Bash) 经过完整权限检查。
@@ -335,35 +342,133 @@ func classifyNonExecutedCheck(cr CheckResult, isLoopTimeout bool) (stopLoop bool
 	}
 }
 
-// runProgrammaticCheck 执行一次程序化验证，将结果绑定当前代码版本指纹；
-// 仅在命令实际执行（PASS / FAIL）时写入 EvidenceLedger.Validations，避免把拒停/拒绝/取消/超时/阻塞冒充为测试结果。
+// runProgrammaticCheck 执行一次程序化验证，绑定真实工作区指纹、命令、实际 cwd、退出码、日志引用与起止时间；
+// 校验前先同步工作区以捕获外部变更；校验后再次同步：
+//   - 若工作区状态无法确认（Unknown），标 CheckUnknown 并拒绝宣称 PASS；
+//   - 若校验期间工作区相关文件发生变化（前后版本不一致），标 CheckUnknown 且将本次结果绑定到旧版本（自动 STALE），
+//     绝不宣称测试验证的是最终版本；
+//   - 仅当命令实际执行过时才写入 EvidenceLedger.Validations，避免把拒停/拒绝/取消/超时/阻塞冒充为测试结果。
 func (s *Session) runProgrammaticCheck(ctx context.Context, spec CheckSpec, runner CheckRunner) CheckResult {
 	if runner == nil {
 		runner = ToolCheckRunner(s.cfg.Tools)
 	}
-	res := normalizeCheckResult(runner(ctx, spec), ctx.Err())
-	snap := s.Ledger().Snapshot()
-	res.CodeVersion = snap.Checkpoint.CandidateVersion
-	if res.Executed {
-		args, _ := json.Marshal(map[string]string{"command": spec.Command})
-		s.Ledger().RecordTool(s.turn, ToolCall{
-			ID:   fmt.Sprintf("check_%d", s.turn),
-			Name: "Bash",
-			Args: args,
-		}, ToolOutcome{
-			Content:     res.Output,
-			IsError:     !res.Passed,
-			Summary:     summarizeValidationOutput(res.Output, !res.Passed),
-			Executed:    true,
-			ExitCode:    res.ExitCode,
-			HasExitCode: true,
-			CWD:         res.CWD,
-		})
-		afterSnap := s.Ledger().Snapshot()
-		if len(afterSnap.Validations) > 0 {
-			res.LogRef = afterSnap.Validations[len(afterSnap.Validations)-1].LogRef
+	root := s.Ledger().WorkspaceRoot()
+	if root == "" {
+		root = strings.TrimSpace(s.cfg.WorkspaceRoot)
+		if root == "" {
+			root = strings.TrimSpace(spec.CWD)
+		}
+		if root != "" {
+			s.Ledger().BindWorkspace(root)
 		}
 	}
+	if root != "" {
+		_ = s.Ledger().SyncWorkspace(s.turn, "pre-check")
+	}
+	beforeSnap := s.Ledger().Snapshot()
+	beforeVer := beforeSnap.Checkpoint.CandidateVersion
+	beforeFP := beforeSnap.Checkpoint.WorkspaceFingerprint
+	beforeUnknown := beforeSnap.Checkpoint.WorkspaceUnknown
+
+	startedAt := now()
+	res := normalizeCheckResult(runner(ctx, spec), ctx.Err())
+	finishedAt := now()
+	if res.StartedAt.IsZero() {
+		res.StartedAt = startedAt
+	}
+	if res.FinishedAt.IsZero() {
+		res.FinishedAt = finishedAt
+	}
+	if strings.TrimSpace(res.CWD) == "" && root != "" {
+		res.CWD = root
+	}
+
+	var afterDiff WorkspaceDiff
+	if root != "" {
+		afterDiff = s.Ledger().SyncWorkspace(s.turn, "post-check")
+	}
+	afterSnap := s.Ledger().Snapshot()
+	afterVer := afterSnap.Checkpoint.CandidateVersion
+	afterFP := afterSnap.Checkpoint.WorkspaceFingerprint
+	afterUnknown := afterSnap.Checkpoint.WorkspaceUnknown
+
+	res.BeforeFingerprint = beforeFP
+	res.AfterFingerprint = afterFP
+	res.WorkspaceFingerprint = afterFP
+	res.CodeVersion = afterVer
+
+	if !res.Executed {
+		return res
+	}
+
+	// 工作区状态未知：无法证明验证针对的是可控/未变代码，不得宣称 PASS。
+	if beforeUnknown || afterUnknown || afterDiff.Unknown {
+		res.WorkspaceUnknown = true
+		res.Passed = false
+		res.Status = CheckUnknown
+		why := firstNonEmptyText(afterDiff.Why, afterSnap.Checkpoint.WorkspaceUnknownWhy, beforeSnap.Checkpoint.WorkspaceUnknownWhy)
+		res.Err = "无法确认工作区是否发生变化，验证状态为 UNKNOWN，需要重新验证"
+		if why != "" {
+			res.Err += "（" + why + "）"
+		}
+		ve := s.Ledger().RecordValidation(ValidationEvidence{
+			Command:              clampInline(spec.Command, 160),
+			CWD:                  res.CWD,
+			ExitCode:             res.ExitCode,
+			Passed:               false,
+			ExplicitCheck:        true,
+			Summary:              res.Err,
+			CodeVersion:          afterVer,
+			WorkspaceFingerprint: "",
+			Turn:                 s.turn,
+			StartedAt:            res.StartedAt,
+			FinishedAt:           res.FinishedAt,
+			RecordedAt:           finishedAt,
+		}, res.Output)
+		res.LogRef = ve.LogRef
+		return res
+	}
+
+	// 校验前后工作区版本不一致（校验期间发生文件修改/外部变动）：
+	// 将本次结果绑定到校验前版本（使其自动 STALE），并拒绝宣称测试验证了最终版本。
+	if (beforeFP != "" && afterFP != "" && beforeFP != afterFP) || (beforeVer != "" && afterVer != "" && beforeVer != afterVer) {
+		res.WorkspaceChangedDuringCheck = true
+		res.Passed = false
+		res.Status = CheckUnknown
+		res.Err = "校验前后工作区版本不一致（校验期间发生相关文件变更），不能宣称测试验证的是最终版本，请重新验证"
+		ve := s.Ledger().RecordValidation(ValidationEvidence{
+			Command:              clampInline(spec.Command, 160),
+			CWD:                  res.CWD,
+			ExitCode:             res.ExitCode,
+			Passed:               res.ExitCode == 0,
+			ExplicitCheck:        true,
+			Summary:              summarizeValidationOutput(res.Output, res.ExitCode != 0) + "（校验期间工作区变化，已失效）",
+			CodeVersion:          beforeVer,
+			WorkspaceFingerprint: beforeFP,
+			Turn:                 s.turn,
+			StartedAt:            res.StartedAt,
+			FinishedAt:           res.FinishedAt,
+			RecordedAt:           finishedAt,
+		}, res.Output)
+		res.LogRef = ve.LogRef
+		return res
+	}
+
+	ve := s.Ledger().RecordValidation(ValidationEvidence{
+		Command:              clampInline(spec.Command, 160),
+		CWD:                  res.CWD,
+		ExitCode:             res.ExitCode,
+		Passed:               res.Passed,
+		ExplicitCheck:        true,
+		Summary:              summarizeValidationOutput(res.Output, !res.Passed),
+		CodeVersion:          afterVer,
+		WorkspaceFingerprint: afterFP,
+		Turn:                 s.turn,
+		StartedAt:            res.StartedAt,
+		FinishedAt:           res.FinishedAt,
+		RecordedAt:           finishedAt,
+	}, res.Output)
+	res.LogRef = ve.LogRef
 	return res
 }
 

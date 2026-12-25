@@ -472,8 +472,31 @@ func (s *Session) RunLoopRefine(ctx context.Context, userText string, lcfg LoopR
 			checkVer = checkRes.CodeVersion
 		}
 		if review.Verdict == "PASS" {
-			// check+judge 强不变量：若启用了 check 且代码版本与最近 check 通过版本不一致，必须复跑 check 才可 PASS！
-			if lcfg.Check != nil && strings.TrimSpace(lcfg.Check.Command) != "" && (checkRes == nil || checkVer != curVer) {
+			// 先同步真实工作区磁盘状态，捕获审稿期间的外部修改/删除/新增文件。
+			_ = s.Ledger().SyncWorkspace(s.turn, "pre-pass")
+			postSnap := s.Ledger().Snapshot()
+			curVer = postSnap.Checkpoint.CandidateVersion
+			curFP := postSnap.Checkpoint.WorkspaceFingerprint
+			if postSnap.Checkpoint.WorkspaceUnknown {
+				summary := "无法确认工作区是否变化（UNKNOWN），不得宣称审稿通过，需重新验证"
+				if postSnap.Checkpoint.WorkspaceUnknownWhy != "" {
+					summary += "：" + postSnap.Checkpoint.WorkspaceUnknownWhy
+				}
+				s.appendReviewRecord(LoopReviewRecord{
+					Round: round, CandidateVersion: curVer, Verdict: string(VerifyUnknown),
+					VerifyStatus: VerifyUnknown, Verified: false, Summary: summary,
+					CheckPassed: nil, CheckCodeVersion: checkVer,
+				})
+				s.emit(loopProgressEvent(s.turn, &LoopProgressInfo{
+					Phase: "unknown", Round: round, MaxRounds: maxRounds,
+					Verdict: string(VerifyUnknown), Verified: false, Summary: summary,
+				}))
+				return finishBest("completed", VerifyUnknown, nil), refinedRounds
+			}
+			// check+judge 强不变量：若启用了 check 且代码版本或真实工作区指纹与最近 check 通过版本不一致，必须复跑 check 才可 PASS！
+			needRecheck := checkRes == nil || checkVer != curVer ||
+				(curFP != "" && checkRes.WorkspaceFingerprint != "" && checkRes.WorkspaceFingerprint != curFP)
+			if lcfg.Check != nil && strings.TrimSpace(lcfg.Check.Command) != "" && needRecheck {
 				cr := s.runProgrammaticCheck(loopCtx, *lcfg.Check, lcfg.CheckRunner)
 				checkVer = cr.CodeVersion
 				if !cr.Passed {

@@ -485,6 +485,54 @@ func (s *Session) RunResumableTask(ctx context.Context, cfg ResumableTaskConfig)
 				return r, cp, nil
 			}
 			if rev.Verdict == "PASS" {
+				_ = s.Ledger().SyncWorkspace(s.turn, "pre-pass")
+				postSnap := s.Ledger().Snapshot()
+				curVer = postSnap.Checkpoint.CandidateVersion
+				curFP := postSnap.Checkpoint.WorkspaceFingerprint
+				if postSnap.Checkpoint.WorkspaceUnknown {
+					s.appendReviewRecord(LoopReviewRecord{
+						Round: round, CandidateVersion: curVer, Verdict: "UNKNOWN", VerifyStatus: VerifyUnknown,
+						Summary: "无法确认工作区是否变化（UNKNOWN），需重新验证",
+					})
+					_ = persist(StageCompleted, "completed", VerifyUnknown)
+					r := newTurnResult("completed", totalTurns, cp.TokensIn, cp.TokensOut)
+					r.VerifyStatus = VerifyUnknown
+					r.Final = cp.BestCandidate
+					return r, cp, nil
+				}
+				if needCheck && (checkRes == nil || checkRes.CodeVersion != curVer ||
+					(curFP != "" && checkRes.WorkspaceFingerprint != "" && checkRes.WorkspaceFingerprint != curFP)) {
+					cr := s.runProgrammaticCheck(taskCtx, *cp.Check, cfg.CheckRunner)
+					checkRes = &cr
+					if !cr.Passed {
+						isTaskTimeout := ctx.Err() == nil && errors.Is(taskCtx.Err(), context.DeadlineExceeded)
+						if stopLoop, reason, vs, _, verdict, summary := classifyNonExecutedCheck(cr, isTaskTimeout); stopLoop {
+							s.appendReviewRecord(LoopReviewRecord{
+								Round: round, CandidateVersion: curVer, Verdict: verdict, VerifyStatus: vs,
+								Summary: summary, CheckPassed: nil, CheckCodeVersion: cr.CodeVersion,
+							})
+							st := StageInterrupted
+							if reason == "completed" || reason == "blocked" {
+								st = StageCompleted
+							}
+							_ = persist(st, reason, vs)
+							r := newTurnResult(reason, totalTurns, cp.TokensIn, cp.TokensOut)
+							r.VerifyStatus = vs
+							r.Final = cp.BestCandidate
+							return r, cp, nil
+						}
+						p := false
+						s.appendReviewRecord(LoopReviewRecord{
+							Round: round, CandidateVersion: curVer, Verdict: "FAIL", VerifyStatus: VerifyFail,
+							Summary: "终版复跑 check 失败", CheckPassed: &p, CheckCodeVersion: cr.CodeVersion,
+						})
+						_ = persist(StageCompleted, "completed", VerifyFail)
+						r := newTurnResult("completed", totalTurns, cp.TokensIn, cp.TokensOut)
+						r.VerifyStatus = VerifyFail
+						r.Final = cp.BestCandidate
+						return r, cp, nil
+					}
+				}
 				var cpBool *bool
 				checkVer := ""
 				if checkRes != nil {
