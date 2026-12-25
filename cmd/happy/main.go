@@ -29,11 +29,9 @@ import (
 	"happy-agent/internal/notify"
 	"happy-agent/internal/perm"
 	"happy-agent/internal/pojia"
-	"happy-agent/internal/policy"
 	"happy-agent/internal/prompt"
 	"happy-agent/internal/repomap"
 	"happy-agent/internal/session"
-	"happy-agent/internal/tools"
 	"happy-agent/internal/tui"
 )
 
@@ -635,44 +633,22 @@ func run(args []string) int {
 		if a, e := filepath.Abs(ws); e == nil {
 			abs = a
 		}
-		g, gerr := perm.NewGuard(perm.Policy{
-			Root:     abs,
-			Boundary: perm.Boundary(curBoundary),
-			ReadOnly: curMode == "plan",
+		wsBundle, gerr := assembleWorkspaceTools(workspaceToolsConfig{
+			Root:                  abs,
+			Boundary:              perm.Boundary(curBoundary),
+			Mode:                  perm.Mode(curMode),
+			Approver:              approver,
+			Snap:                  snap,
+			EnableSubagent:        cfg.Subagent,
+			Model:                 model,
+			MaxOutputTokens:       cfg.MaxOutput,
+			SubagentContextBudget: effectiveContextSize(cfg.Provider.ContextSize) * 60 / 100,
+			ExternalTools:         mgr.Tools(),
 		})
 		if gerr != nil {
 			return fmt.Errorf("初始化权限守卫失败: %w", gerr)
 		}
-		// 工具注册表：工作区相关工具按新 root 重建，再挂 subagent 与 MCP 工具。
-		reg := tools.NewRegistry()
-		reg.Add(&tools.Read{Root: abs})
-		reg.Add(&tools.Glob{Root: abs})
-		reg.Add(&tools.Grep{Root: abs})
-		reg.Add(&tools.Edit{Root: abs})
-		reg.Add(&tools.Write{Root: abs})
-		reg.Add(&tools.Bash{Root: abs})
-		if cfg.Subagent {
-			subTools := tools.NewRegistry()
-			subTools.Add(&tools.Read{Root: abs})
-			subTools.Add(&tools.Glob{Root: abs})
-			subTools.Add(&tools.Grep{Root: abs})
-			reg.Add(&subagentTool{
-				cfg: core.SubagentConfig{
-					Model:         model,
-					Tools:         tools.AsRunner(subTools),
-					MaxTurns:      30,
-					MaxTokens:     cfg.MaxOutput,
-					ContextBudget: effectiveContextSize(cfg.Provider.ContextSize) * 60 / 100,
-				},
-			})
-		}
-		// MCP 工具不依赖工作区：从 mgr 取当前已连接 server 的工具重新挂上即可，不重连子进程。
-		for _, t := range mgr.Tools() {
-			reg.Add(t)
-		}
-
-		gate := perm.NewGate(g, approver, perm.Mode(curMode))
-		h := policy.NewHook(gate, snap, abs)
+		g, gate, h := wsBundle.Guard, wsBundle.Gate, wsBundle.Hook
 		// 记下当前工作区的判定器，供 /mode 切换时同步模式（里程碑 206）。
 		curGate, curGuard = gate, g
 		// undo 索引按工作区隔离，避免在 B 里 /undo 回滚了 A 的改动（里程碑 59）。
@@ -739,7 +715,7 @@ func run(args []string) int {
 		middle = m
 		system = sys
 		store = st
-		runner = tools.AsRunnerWithHook(reg, h)
+		runner = wsBundle.Runner
 		wsPath = abs
 		return nil
 	}

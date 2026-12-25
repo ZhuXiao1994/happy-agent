@@ -17,8 +17,9 @@ type Read struct {
 	Root string // 工作区根；空表示不限
 }
 
-func (t *Read) Name() string   { return "Read" }
-func (t *Read) Parallel() bool { return true }
+func (t *Read) Name() string           { return "Read" }
+func (t *Read) Parallel() bool         { return true }
+func (t *Read) Capability() Capability { return Capability{Kind: KindBuiltin, ReadOnly: true} }
 func (t *Read) Describe() string {
 	return "Read a file from the filesystem. You MUST read a file before editing it. " +
 		"Returns content with line numbers prefixed. By default reads 200 lines; use offset to read further. " +

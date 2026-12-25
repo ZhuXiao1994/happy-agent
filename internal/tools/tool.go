@@ -7,6 +7,35 @@ import (
 	"sort"
 )
 
+// ToolKind 区分工具来源，不以工具名猜测内置工具还是外部 MCP 工具。
+type ToolKind int
+
+const (
+	// KindExternal 表示来自外部进程或未声明来源的工具（默认保守策略）。
+	KindExternal ToolKind = iota
+	// KindBuiltin 表示进程内受控的内置工具。
+	KindBuiltin
+)
+
+// Capability 显式声明工具的安全属性，避免以名称或 Parallel() 代替安全判定。
+type Capability struct {
+	Kind     ToolKind
+	ReadOnly bool // 工具本身不产生文件写入或命令执行副作用
+}
+
+// CapabilityProvider 由工具实现以显式声明其安全属性。
+type CapabilityProvider interface {
+	Capability() Capability
+}
+
+// CapabilityOf 返回工具的安全属性；未显式声明时保守按外部非只读处理。
+func CapabilityOf(t Tool) Capability {
+	if cp, ok := t.(CapabilityProvider); ok {
+		return cp.Capability()
+	}
+	return Capability{Kind: KindExternal, ReadOnly: false}
+}
+
 // Tool 是一个可被模型调用的工具。
 type Tool interface {
 	Name() string
@@ -78,7 +107,8 @@ func (r *Registry) SpecsReadOnly() []ToolSpec {
 	out := make([]ToolSpec, 0, len(names))
 	for _, n := range names {
 		t := r.tools[n]
-		if t.Parallel() || n == "Bash" {
+		cap := CapabilityOf(t)
+		if cap.Kind == KindBuiltin && (cap.ReadOnly || n == "Bash") {
 			out = append(out, ToolSpec{Name: t.Name(), Description: t.Describe(), Parameters: t.Schema()})
 		}
 	}

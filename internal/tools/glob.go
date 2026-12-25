@@ -17,8 +17,9 @@ type Glob struct {
 	Root string
 }
 
-func (t *Glob) Name() string   { return "Glob" }
-func (t *Glob) Parallel() bool { return true }
+func (t *Glob) Name() string           { return "Glob" }
+func (t *Glob) Parallel() bool         { return true }
+func (t *Glob) Capability() Capability { return Capability{Kind: KindBuiltin, ReadOnly: true} }
 func (t *Glob) Describe() string {
 	return "Find files matching a glob pattern (e.g. \"**/*.go\", \"src/**/*.ts\"). " +
 		"Returns paths sorted by modification time, newest first."

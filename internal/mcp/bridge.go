@@ -89,6 +89,10 @@ func (t *bridgedTool) Parallel() bool {
 	return false
 }
 
+func (t *bridgedTool) Capability() tools.Capability {
+	return tools.Capability{Kind: tools.KindExternal, ReadOnly: false}
+}
+
 func (t *bridgedTool) Describe() string {
 	// 降级模式：只给 name + 首句（docs/09 §5 第 2 步）。名字已在 ToolSpec.Name 里，
 	// 这里仍带一行极短描述，让模型知道它大概干什么，但不占上下文。
