@@ -12,9 +12,9 @@
 | 维度 | 事实（以当前源码为准） |
 |---|---|
 | 启动入口 | `happy --web`、`happy web`、`happy --web=<port>`、`happy web <port>`、`happy --gui=web`，可选 `--no-browser` |
-| 监听与安全 | 强制 `127.0.0.1`、**免授权直连** `http://127.0.0.1:<port>/`；保留回环 `Host` 与非 GET `Origin` 校验防跨站误触；Windows 下经 `explorer.exe` 脱离进程组打开新标签页，绝不关闭或影响用户现有浏览器 |
+| 监听与安全 | 强制 `127.0.0.1`、**免授权直连** `http://127.0.0.1:<port>/`；保留回环 `Host`、非 GET `Origin` 校验与严格 `Content-Security-Policy`（`script-src 'self'`）；Windows 下经 `explorer.exe` 脱离进程组打开新标签页，绝不关闭或影响用户现有浏览器 |
 | 内核边界 | `internal/core` **零改动**；Web 只是 `core.Event` 的第三条渲染路径（`webHost.eventSink`）+ `liveSession` 的 HTTP 调用者 |
-| 外部依赖 | **0**（`net/http` + SSE + `encoding/json` + `go:embed`；前端零框架、零构建步骤、完全离线可用） |
+| 外部依赖 | **Go 零外部依赖**（`net/http` + SSE + `encoding/json` + `go:embed`）；前端零构建链（原生 ES Modules），仅在 `webui/vendor/` 离线内置 3 个锁定版本单文件（`marked` / `DOMPurify` / `KaTeX`，附 `VERSIONS.md` SHA-256 单测校验） |
 | 构建产物 | `go build -o build/happy.exe ./cmd/happy`（前端静态资源自动打进单二进制） |
 | 定向测试 | `$env:GOCACHE="$PWD\.gocache"; $env:GOTMPDIR="$PWD\.gotmp"; go test -v ./cmd/happy -run "TestWeb\|TestClipWeb\|TestParseWeb\|TestLazySession"` |
 
@@ -23,15 +23,21 @@
 | 文件 | 职责 | 关键符号 / 区域 |
 |---|---|---|
 | `cmd/happy/main.go` | CLI 参数解析 + 模型缓存接线 + 阶段 6 分流（单次 / TUI / Web） | `--web`/`web`/`--no-browser`、`modelCache`、`newWebHost(live)`、`web.Serve` |
-| `cmd/happy/web.go` | Web 宿主：HTTP 路由、同源保护、SSE 事件流与重放、异步 `perm.Approver`、`tok/s` 计量、项目树、提问/回复级上下文管理、供应商管理与语言同步 | `webHost`、`webRound`、`webEventFromCore`、`startTurn`、`Approve`、`handler` |
+| `cmd/happy/web_host.go` | Web 宿主骨架：`webHost`、路由总表、回环 Host / Origin / CSP 中间件、`.mjs`/`.woff2` MIME 注册、状态快照与 HTTP 工具 | `webHost`、`handler`、`guardHost`、`state`、`Serve` |
+| `cmd/happy/web_sse.go` | SSE 事件总线、增量合并、吞吐率（`tok/s`）计量与 `core.Event` 翻译 | `handleEvents`、`publish`、`eventSink`、`webEventFromCore` |
+| `cmd/happy/web_rounds.go` | 提问/回复级上下文管理、发送/停止/历史/压缩/撤销/导出 | `webRound`、`syncRoundsFromSession`、`applyRoundsToSession`、`startTurn` |
+| `cmd/happy/web_providers.go` | 供应商 CRUD、模型缓存读取/刷新、对话控制（`mode`/`think`/`lang`/`pojia`/`boundary`）、通知设置与 MCP 开关 | `handleProviders`、`handleModels`、`handleNotify*`、`handleMCP` |
+| `cmd/happy/web_projects.go` | 项目树、跨项目会话切换/新建/删除、**30 天回收站（对话与项目）**、工作区浏览与附件上传 | `handleProjects`、`handleProjectDelete`、`handleTrash*`、`handleUpload` |
+| `cmd/happy/web_approval.go` | `perm.Approver` 实现与待审批队列处理 | `Approve`、`handleApprove` |
 | `cmd/happy/openbrowser_*.go` | 跨平台打开浏览器（Windows 用 `explorer.exe` + 脱离进程组，避免关闭/影响现有浏览器） | `openBrowser` |
 | `internal/config/modelcache.go` | Web + TUI 共用模型列表本地缓存（`~/.happy/models-cache.json`，按供应商 + `base_url` 校验与原子写盘） | `LoadModelCache`、`SaveModelCache`、`Get`/`Set`/`Delete` |
-| `cmd/happy/web_test.go` | 13 项单元/集成测试（11 种事件覆盖、免鉴权直连/CSRF/Host、审批往返、SSE、项目树、`tok/s`、提问/回复独立上下文、懒建会话、供应商设置、缓存模型切换、语言同步） | `TestWeb*`、`TestLazySession*` |
-| `cmd/happy/webui/index.html` | 单页骨架：左侧项目树 + 右侧内嵌圆角画布（顶栏、欢迎页/消息流、双层工作台输入框） | `#sidebar`、`#stage`、`#topbar`、`#project-tree`、`#composer` |
-| `cmd/happy/webui/assets/style.css` | 三套现代主题 CSS 变量（`light` 暖白 / `dark` 曜石 / `slate` 星夜）+ 响应式样式 | `[data-theme="light\|dark\|slate"]` |
-| `cmd/happy/webui/assets/app.js` | `bridge` 宿主桥、SSE 消费、16ms rAF 流式批量渲染、120 节点 DOM 上限、项目树/斜杠命令/弹窗交互 | `bridge`、`handleEvent`、`toggleMsgContext`、`refreshProjects` |
-| `cmd/happy/webui/assets/i18n.js` | 中/英双语词典与 DOM 国际化切换（与 TUI 共用 `~/.happy/lang` 持久化） | `window.I18N = { getLang, setLang, t, applyDOM }` |
-| `cmd/happy/webui/assets/md.js` | 离线 Markdown 渲染器 + 多语言代码与 Diff 语法高亮（先转义后拼 HTML，防 XSS） | `window.MD = { render, highlight, esc }` |
+| `cmd/happy/web_test.go` | 14 项单元/集成测试（11 种事件覆盖、直连/CSRF/Host、审批、SSE、项目树、`tok/s`、独立上下文、供应商、模型缓存、语言、通知去重、会话/项目回收站、vendor SHA-256 与 CSP） | `TestWeb*`、`TestLazySession*` |
+| `cmd/happy/webui/index.html` | 单页骨架：左侧项目树 + 回收站入口 + 右侧内嵌圆角画布（顶栏、欢迎页/消息流、双层工作台输入框） | `#sidebar`、`#stage`、`#topbar`、`#project-tree`、`#btn-trash`、`#composer` |
+| `cmd/happy/webui/assets/css/*.css` | 6 个分模块样式：`tokens.css`（暖白/曜石/星夜三主题）、`layout.css`、`chat.css`、`markdown.css`、`composer.css`、`modals.css` | `[data-theme="light\|dark\|slate"]` |
+| `cmd/happy/webui/assets/js/*.js` | 11 个原生 ES Modules（零构建链）：`main.js`、`state.js`、`bridge.js`、`notify.js`、`stream.js`、`sidebar.js`、`composer.js`、`modals.js`、`modal-model.js`、`modal-settings.js`、`modal-trash.js` | `bridge`、`handleEvent`、`openTrashModal`、`openSettingsModal` |
+| `cmd/happy/webui/assets/js/markdown/*.js` | 模块化离线 Markdown 引擎：`renderer.js`（`marked` + `DOMPurify` + `KaTeX` + 块级流式增量冻结）、`highlight.js`（含 JSON/YAML/HTML/CSS/Diff）、`enhancers.js`（代码块复制/换行/折叠、表格复制、安全灯箱） | `render`、`renderStreaming`、`sealStreaming`、`bindMarkdownEnhancers` |
+| `cmd/happy/webui/assets/i18n.js` | ESM 版中/英双语词典（与 TUI 共用 `~/.happy/lang` 持久化） | `export { getLang, setLang, t, applyDOM }` |
+| `cmd/happy/webui/vendor/` | 离线锁定单文件：`marked.esm.js`、`purify.es.mjs`、`katex/{katex.min.js,katex.min.css,fonts/*.woff2}` + `VERSIONS.md`（SHA-256 清单） | `TestWebVendorIntegrityAndCSP` 校验 |
 
 ---
 
@@ -42,16 +48,16 @@ flowchart TB
     CORE["internal/core (零改动)\nSession / History / Event"] --> SINK
     LIVE["cmd/happy/live.go\nliveSession (~50 导出方法)"] --> WEB
     SINK["webHost.eventSink\n11 种 core.Event → webEvent"] --> SSE["GET /api/events (SSE)\n断线重连 + 当轮 turnBuf 重放"]
-    WEB["cmd/happy/web.go\nwebHost (HTTP + perm.Approver)"] --> REST["REST JSON APIs\n/api/*"]
-    SSE --> BRIDGE["webui/assets/app.js\nbridge 宿主桥"]
+    WEB["cmd/happy/web_*.go\nwebHost (HTTP + perm.Approver)"] --> REST["REST JSON APIs\n/api/*"]
+    SSE --> BRIDGE["webui/assets/js/bridge.js\nbridge 宿主桥"]
     REST --> BRIDGE
-    BRIDGE --> UI["webui/ (HTML/CSS/JS)\n暖白 / 曜石 / 星夜"]
+    BRIDGE --> UI["webui/ (HTML + css/ + js/ + vendor/)\n暖白 / 曜石 / 星夜"]
 ```
 
 > **三条独立渲染路径（改事件展示时须同步检查）**：
 > ① 单次任务 `cmd/happy/main.go:renderEvent`；
 > ② TUI REPL `internal/tui/repl.go:EventSink`；
-> ③ Web 宿主 `cmd/happy/web.go:webEventFromCore`（由 `TestWebEventFromCoreCoversAll11Kinds` 锁定覆盖全部 11 种 `core.EventKind`）。
+> ③ Web 宿主 `cmd/happy/web_sse.go:webEventFromCore`（由 `TestWebEventFromCoreCoversAll11Kinds` 锁定覆盖全部 11 种 `core.EventKind`）。
 
 ---
 
@@ -64,7 +70,7 @@ flowchart TB
 | 方法与路径 | 约束 | 请求体 / 参数 | 响应 / 作用 |
 |---|---|---|---|
 | `GET /` | 回环 Host | — | 直接返回 `webui/index.html`（无需授权参数） |
-| `GET /assets/*` | 回环 Host | — | 嵌入式静态文件（`style.css` / `app.js` / `md.js`） |
+| `GET /assets/*` & `GET /vendor/*` | 回环 Host | — | 嵌入式静态文件（`css/`、`js/`、`js/markdown/`、`vendor/`，附严格 CSP 与 `.mjs`/`.woff2` MIME） |
 | `GET /api/events` | `auth` | — | SSE 流：首帧 `hello{running, approvals}` → 重放本轮 `turnBuf` → 实时推送事件 + 20s 心跳 |
 | `GET /api/state` | `auth` | — | 返回 `webState`（工作区、分支、模型、模式、边界、思考深度、破甲、token、`tokPerSec`、统计等） |
 | `GET /api/history` | `auth` | — | 返回 `rounds: [{id, user, assistant, userInContext, assistantInContext}]` + 兼容 `lines` |
@@ -81,6 +87,7 @@ flowchart TB
 | `POST /api/boundary` | `auth` + `idle` | `{"boundary":"workspace\|global"}` | `SetBoundary`（权限范围：当前目录 / 所有目录） |
 | `POST /api/think` | `auth` | `{"level":"off\|low\|medium\|high\|max"}` | `SetThinking`（下轮生效，持久化） |
 | `POST /api/lang` | `auth` | `{"lang":"zh\|en"}` | `SetLang`（与 TUI 共用 `~/.happy/lang` 持久化，实时切换中/英文） |
+| `POST /api/notify` / `/api/notify/test` / `/api/notify/client` | `auth` | `notify.Settings` / `{}` / `{"ready":bool}` | 跨平台通知配置保存、测试发送、Web Notification 去重状态上报 |
 | `POST /api/pojia` | `auth` + `idle` | `{"on":true\|false}` | `SetPojia` |
 | `GET /api/providers` | `auth` | — | `ProviderList`（含 `keyEnv`/`hasKey` 及本地缓存 `models`/`modelsCached`，**严格脱敏，绝不下发 `APIKey`**） |
 | `POST /api/provider` | `auth` + `idle` | `{"name":"..."}` | `SwitchModel` |
@@ -99,10 +106,12 @@ flowchart TB
 |---|---|---|---|
 | `GET /api/projects` | `auth` | — | 扫描 `~/.happy/projects` + 当前工作区，返回项目树与会话列表（过滤历史遗留的 0 轮无标题空会话；新对话均在首轮实际交流时由 `liveSession.ensureWriter` 懒落盘） |
 | `POST /api/project/new` | `auth` + `idle` | `{"workspace":"..."}` | 在指定项目下新建对话（跨项目走 `SwitchWorkspace`，同项目走 `NewSession`） |
+| `POST /api/project/delete` | `auth` + `idle` | `{"workspace":"..."}` | 软删除项目历史（仅移走 `~/.happy/projects/<hash>` 入 30 天回收站，绝不删本地源码目录） |
 | `POST /api/session/switch` | `auth` + `idle` | `{"workspace":"...","id":"..."}` | 跨项目/同项目切换并恢复指定对话（`live.SwitchSession`，追加打开原 JSONL） |
 | `GET /api/sessions` | `auth` | — | 当前工作区会话列表 |
 | `POST /api/new` / `/api/resume` | `auth` + `idle` | `{}` / `{"id":"..."}` | 新建 / 恢复当前工作区会话 |
-| `POST /api/sessions/delete` | `auth` + `idle` | `{"workspace":"...","id":"..."}` | 删除指定项目下的非当前会话 |
+| `POST /api/sessions/delete` | `auth` + `idle` | `{"workspace":"...","id":"..."}` | 软删除指定项目下的非当前会话（移入 30 天回收站） |
+| `GET /api/trash` & `POST /api/trash/{restore,purge,empty}` | `auth` (+ `idle`) | `{"kind":"session\|project","workspace?","id"}` | 统一回收站：列出 / 恢复 / 彻底删除 / 清空已删对话与项目（到期自动清理） |
 | `GET /api/workspaces` / `POST /api/workspace` | `auth` (+ `idle`) | `{"path":"..."}` | 列举子目录与最近项目 / 打开新项目目录 |
 | `GET /api/changes` / `POST /api/undo` | `auth` (+ `idle`) | `{"n":1}` | 查看快照栈 / 回滚最近 N 轮改动 |
 | `POST /api/compact` | `auth` + `idle` | `{}` | 先按已勾选轮次同步历史，再执行上下文压缩 |
@@ -205,7 +214,7 @@ flowchart TB
 
 仅在 Web 版充分验证后按需推进，架构约束不变：
 - **依赖边界**：仅 UI 层引入 `wailsapp/wails/v2`，`internal/core` 永不 import UI/第三方包。
-- **前端零重写**：替换 `app.js` 顶部的 `bridge` 对象（`runtime.EventsOn` + Wails `Bind` 方法）即可跑进 WebView2 独立窗口。
+- **前端零重写**：替换 `assets/js/bridge.js` 中的 `bridge` 对象（`runtime.EventsOn` + Wails `Bind` 方法）即可跑进 WebView2 独立窗口。
 - **桌面壳内存硬约束（防长会话拖垮系统）**：
   1. 消息流 DOM 封顶 / 虚拟滚动；
   2. WebView2 JS 堆硬上限（`--max-old-space-size=512`）；

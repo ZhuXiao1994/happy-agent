@@ -33,7 +33,8 @@ func IsReadOnlyCommand(cmd string) bool {
 	return true
 }
 
-// hasRedirect 检测输出重定向（> 和 >>）。
+// hasRedirect 检测输出重定向（> 和 >>），但放行不写磁盘的流丢弃/合并重定向
+// （如 2>&1、*>&1、2>$null、2>/dev/null、2>NUL）。
 //
 // 注意排除 PowerShell 的比较运算符 -gt / -ge 等（它们含 'g' 后跟 't'，
 // 本身没有 '>'），以及字符串里的 '>'。
@@ -57,10 +58,53 @@ func hasRedirect(cmd string) bool {
 			continue
 		}
 		if c == '>' {
+			// >> 追加重定向一律视为写文件
+			if i+1 < len(cmd) && cmd[i+1] == '>' {
+				return true
+			}
+			// 仅放行显式 stderr 抑制/合并（2>&1 / 2>$null / 2>/dev/null / 2>NUL）；
+			// stdout 重定向（哪怕 `> $null`）保持保守拒绝（见 TestReadOnly_TrickyWrites）。
+			if i > 0 && cmd[i-1] == '2' && (i == 1 || isRedirectBoundary(cmd[i-2])) {
+				if skip, ok := harmlessRedirectLen(cmd[i+1:]); ok {
+					i += skip
+					continue
+				}
+			}
 			return true
 		}
 	}
 	return false
+}
+
+// harmlessRedirectLen 判断 `>` 之后是否是不写磁盘的流合并或丢弃目标。
+func harmlessRedirectLen(after string) (int, bool) {
+	// 跳过可选空白（如 `2> $null`）
+	k := 0
+	for k < len(after) && (after[k] == ' ' || after[k] == '\t') {
+		k++
+	}
+	rest := after[k:]
+	// 1) 流合并：>&1 / >&2 等（单数字句柄，紧跟空白/分隔符/结尾）
+	if len(rest) >= 2 && rest[0] == '&' && rest[1] >= '0' && rest[1] <= '9' {
+		if len(rest) == 2 || isRedirectBoundary(rest[2]) {
+			return k + 2, true
+		}
+	}
+	// 2) 丢弃目标：$null / /dev/null / NUL
+	low := toLowerASCII(rest)
+	for _, sink := range []string{"$null", "/dev/null", "nul"} {
+		if strings.HasPrefix(low, sink) {
+			n := len(sink)
+			if len(rest) == n || isRedirectBoundary(rest[n]) {
+				return k + n, true
+			}
+		}
+	}
+	return 0, false
+}
+
+func isRedirectBoundary(b byte) bool {
+	return b == ' ' || b == '\t' || b == '\r' || b == '\n' || b == '|' || b == ';' || b == '&' || b == ')' || b == '}'
 }
 
 // hasScriptBlockWrite 检测花括号脚本块里是否藏了写操作。

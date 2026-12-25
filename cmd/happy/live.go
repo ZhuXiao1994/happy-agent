@@ -13,6 +13,8 @@ import (
 	"happy-agent/internal/attachments"
 	"happy-agent/internal/core"
 	"happy-agent/internal/i18n"
+	"happy-agent/internal/notify"
+	"happy-agent/internal/perm"
 	"happy-agent/internal/pojia"
 	"happy-agent/internal/session"
 	"happy-agent/internal/tui"
@@ -114,6 +116,10 @@ type liveSession struct {
 	//   switchSession  切到指定工作区的指定会话（按需重建工作区，接着写同一个会话文件）。
 	recentSessions func(limit int) ([]tui.RecentSessionInfo, error)
 	switchSession  func(workspace, id string) error
+
+	// 跨平台消息通知（docs/design/22 §一）
+	notifier   *notify.Notifier
+	saveNotify func(notify.Settings) error
 
 	// MCP 运行时管理（T4）：/mcp 命令用。
 	// 由 main 注入，内部委托 mcpManager：
@@ -310,7 +316,16 @@ func (l *liveSession) Run(ctx context.Context, text string) core.TurnResult {
 	// 记录本轮步数，供 finishTurnStats（defer）累计。
 	l.mu.Lock()
 	l.pendingSteps = res.TurnsRun
+	turnStart := l.turnWallStart
 	l.mu.Unlock()
+	// 用户主动 Ctrl+C 取消的不发完成/错误通知，避免打扰。
+	if !errors.Is(context.Cause(turnCtx), errUserCancel) {
+		dur := time.Duration(0)
+		if !turnStart.IsZero() {
+			dur = time.Since(turnStart)
+		}
+		l.notifyTurnFinished(dur, res)
+	}
 	return res
 }
 
@@ -560,7 +575,7 @@ func (l *liveSession) MCPSetEnabled(server string, enabled bool) error {
 	return fn(server, enabled)
 }
 
-// DeleteSessions 删除若干历史会话（按 id 前缀），转发到 store。
+// DeleteSessions 删除若干历史会话（按 id 前缀），移入 30 天回收站。
 func (l *liveSession) DeleteSessions(prefixes []string) ([]string, error) {
 	l.mu.Lock()
 	store := l.store
@@ -569,6 +584,68 @@ func (l *liveSession) DeleteSessions(prefixes []string) ([]string, error) {
 		return nil, fmt.Errorf("会话存储不可用")
 	}
 	return store.DeleteSessions(prefixes)
+}
+
+// TrashSessions 列出当前工作区回收站中的会话（先静默清理到期条目）。
+func (l *liveSession) TrashSessions() []tui.TrashSessionInfo {
+	l.mu.Lock()
+	store := l.store
+	l.mu.Unlock()
+	if store == nil {
+		return nil
+	}
+	now := time.Now()
+	_, _, _ = store.PurgeExpiredTrash(now)
+	entries, err := store.TrashList()
+	if err != nil {
+		return nil
+	}
+	out := make([]tui.TrashSessionInfo, 0, len(entries))
+	for _, e := range entries {
+		out = append(out, tui.TrashSessionInfo{
+			ID:            e.ID,
+			Title:         e.Title,
+			Turns:         e.Turns,
+			Model:         e.Model,
+			DeletedAt:     e.DeletedAt,
+			ExpiresAt:     e.ExpiresAt,
+			RemainingDays: e.RemainingDays(now),
+		})
+	}
+	return out
+}
+
+// RestoreTrash 按 id 前缀从当前工作区回收站恢复会话。
+func (l *liveSession) RestoreTrash(prefixes []string) ([]string, error) {
+	l.mu.Lock()
+	store := l.store
+	l.mu.Unlock()
+	if store == nil {
+		return nil, fmt.Errorf("会话存储不可用")
+	}
+	return store.RestoreTrash(prefixes)
+}
+
+// PurgeTrash 按 id 前缀彻底永久删除当前工作区回收站里的指定会话。
+func (l *liveSession) PurgeTrash(prefixes []string) ([]string, error) {
+	l.mu.Lock()
+	store := l.store
+	l.mu.Unlock()
+	if store == nil {
+		return nil, fmt.Errorf("会话存储不可用")
+	}
+	return store.PurgeTrash(prefixes)
+}
+
+// EmptyTrash 永久清空当前工作区的回收站。
+func (l *liveSession) EmptyTrash() (int, error) {
+	l.mu.Lock()
+	store := l.store
+	l.mu.Unlock()
+	if store == nil {
+		return 0, fmt.Errorf("会话存储不可用")
+	}
+	return store.EmptyTrash()
 }
 
 // NewSession 清空当前对话，就地开一段全新对话（/new 命令）。
@@ -1347,6 +1424,11 @@ func (l *liveSession) CleanSnapshots() (int, int64) {
 			files += n
 			freed += b
 		}
+		tn, tb, terr := l.store.PurgeExpiredTrash(time.Now())
+		if terr == nil {
+			files += tn
+			freed += tb
+		}
 	}
 	return files, freed
 }
@@ -1378,4 +1460,113 @@ func (l *liveSession) RecordError() error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return l.recErr
+}
+
+// NotifySettings 返回当前通知设置。
+func (l *liveSession) NotifySettings() notify.Settings {
+	l.mu.Lock()
+	n := l.notifier
+	l.mu.Unlock()
+	if n == nil {
+		return notify.DefaultSettings()
+	}
+	return n.Settings()
+}
+
+// SetNotifySettings 更新通知设置并持久化到配置文件。
+func (l *liveSession) SetNotifySettings(s notify.Settings) error {
+	s = s.Normalize()
+	l.mu.Lock()
+	n := l.notifier
+	save := l.saveNotify
+	l.mu.Unlock()
+	if save != nil {
+		if err := save(s); err != nil {
+			return err
+		}
+	}
+	if n != nil {
+		n.Update(s)
+	}
+	return nil
+}
+
+// TestNotify 同步触发一次测试通知，返回实际命中的通道名。
+func (l *liveSession) TestNotify(ctx context.Context) (string, error) {
+	l.mu.Lock()
+	n := l.notifier
+	l.mu.Unlock()
+	if n == nil {
+		return "", fmt.Errorf("notifier not configured")
+	}
+	return n.NotifySync(ctx, notify.Event{
+		Kind:  notify.KindTest,
+		Title: i18n.T("notify.test_title"),
+		Body:  i18n.T("notify.test_body"),
+		Force: true,
+	})
+}
+
+// NotifyApproval 在等待权限审批时立即触发通知（不受最短耗时阈值限制）。
+func (l *liveSession) NotifyApproval(req perm.ApprovalRequest) {
+	l.mu.Lock()
+	n := l.notifier
+	l.mu.Unlock()
+	if n == nil {
+		return
+	}
+	body := req.Tool
+	if req.Target != "" {
+		body += ": " + req.Target
+	}
+	if req.Reason != "" {
+		body += " (" + req.Reason + ")"
+	}
+	n.Notify(notify.Event{
+		Kind:  notify.KindApproval,
+		Title: i18n.T("notify.appr_title"),
+		Body:  body,
+	})
+}
+
+func (l *liveSession) notifyTurnFinished(dur time.Duration, res core.TurnResult) {
+	l.mu.Lock()
+	n := l.notifier
+	l.mu.Unlock()
+	if n == nil {
+		return
+	}
+	kind := notify.KindDone
+	title := i18n.T("notify.done_title")
+	if res.Reason == "error" || res.Reason == "budget_exceeded" || res.Reason == "max_turns" {
+		kind = notify.KindError
+		title = i18n.T("notify.err_title")
+	}
+	body := fmt.Sprintf("%.0fs", dur.Seconds())
+	if first := firstLinePreview(res.Final, 120); first != "" {
+		body += " · " + first
+	} else if res.Reason != "" {
+		body += " · " + res.Reason
+	}
+	n.Notify(notify.Event{
+		Kind:     kind,
+		Title:    title,
+		Body:     body,
+		Duration: dur,
+	})
+}
+
+func firstLinePreview(s string, maxRunes int) string {
+	for _, ln := range strings.Split(strings.ReplaceAll(s, "\r\n", "\n"), "\n") {
+		ln = strings.TrimSpace(ln)
+		if ln == "" {
+			continue
+		}
+		r := []rune(ln)
+		if len(r) > maxRunes {
+			return string(r[:maxRunes-1]) + "…"
+		}
+		return ln
+	}
+	return ""
 }

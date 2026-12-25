@@ -30,7 +30,7 @@
 | `logx` | 结构化 JSON 文件日志、滚动、`HAPPY_LOG` 级别 | `logx.go`、`sleep.go` |
 | `tui` | 自写 REPL + 备用屏渲染 + 逐键读行（非 Bubble Tea） | 见 §2 |
 
-> 装配与宿主层在 `cmd/happy/`：`main.go`（启动装配）、`live.go`（`liveSession` 边界）、`mcpmanager.go`、`export.go`、`undo.go`、`doctor.go`，以及 **Web 宿主** `web.go` + `webui/`（`go:embed`，零依赖，详查 `docs/design/20-gui-options.md`）。
+> 装配与宿主层在 `cmd/happy/`：`main.go`（启动装配）、`live.go`（`liveSession` 边界）、`mcpmanager.go`、`export.go`、`undo.go`、`doctor.go`，以及 **Web 宿主** `web_{host,sse,rounds,providers,projects,approval}.go` + `webui/`（`go:embed`，零 Go 外部依赖，详查 `docs/design/20-gui-options.md`）。
 
 > `01-architecture.md §3` 里列出的 `planner.go`、`lenient.go`、`registry.go`、
 > `discover.go`、`session/dir.go`、`tui/app.go`/`update.go`/`view.go`、`comp/*`
@@ -109,7 +109,7 @@ run(args)  [cmd/happy/main.go]  ← 总装配入口，分 6 个阶段（详见�
 | 打断 | Ctrl+C 直接退出 | 一次取消当前 turn，两次退出 | 前端停止按钮 / `Esc` / 终端 Ctrl+C（两次优雅退出） |
 | 会话记录 | 手动 recSink 即时落盘 | `liveSession` + `session.Writer` | 同 REPL（退出经 `web.Shutdown()` 正常走 `defer Close()`） |
 
-> **三条渲染路径是独立的**：改事件展示时，`renderEvent`（单次）、`repl.EventSink`（TUI）与 `webEventFromCore`（Web，见 `cmd/happy/web.go`）
+> **三条渲染路径是独立的**：改事件展示时，`renderEvent`（单次）、`repl.EventSink`（TUI）与 `webEventFromCore`（Web，见 `cmd/happy/web_sse.go`）
 > 都要检查——测试 `rendercov_test.go` 与 `web_test.go:TestWebEventFromCoreCoversAll11Kinds` 分别守卫单次与 Web 覆盖。
 
 ---
@@ -207,7 +207,7 @@ type Session interface { Run(ctx, text) core.TurnResult; Mode() string; Boundary
 | 改权限规则 | `internal/perm/guard.go`（路径）、`command.go`（命令）、`pipeline.go`（管道/重定向） |
 | 改配置项 | `internal/config/config.go`（加载/合并）+ `save.go`（原子写、provider 增删） |
 | 改 TUI 渲染 | `internal/tui/screen.go`（备用屏）/ `repl.go`（主屏、命令流） |
-| 改 Web 后端 / API / 上下文勾选 | `cmd/happy/web.go`（路由、SSE、审批、项目树、`tok/s`、`webRound`）+ `cmd/happy/web_test.go` |
-| 改 Web 前端页面 / 样式 / 主题 | `cmd/happy/webui/{index.html,assets/style.css,assets/app.js,assets/md.js}`（详见 `docs/design/20-gui-options.md`） |
+| 改 Web 后端 / API / 上下文勾选 / 回收站 | `cmd/happy/web_{host,sse,rounds,providers,projects,approval}.go` + `cmd/happy/web_test.go` |
+| 改 Web 前端页面 / 样式 / Markdown / 主题 | `cmd/happy/webui/{index.html,assets/css/*.css,assets/js/*.js,assets/js/markdown/*.js,vendor/}`（详见 `docs/design/20-gui-options.md`） |
 | 改日志 | `internal/logx/`；事件→日志在 `cmd/happy/main.go logEvent` + `tui/repl.go logEvent`（两处！） |
 | 改 provider 协议 | `internal/llm/openai/client.go`（SSE/重试/超时）、`models.go`（拉模型列表/能力探测） |

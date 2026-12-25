@@ -6,7 +6,13 @@
   <meta name="color-scheme" content="light dark">
   <title>happy</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%2318181b'/%3E%3Cpath d='M9 9v14M9 16c0-2.5 2-4 4.5-4S18 13.5 18 16v7' fill='none' stroke='%23fafafa' stroke-width='2.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3Ccircle cx='23.5' cy='21.5' r='2' fill='%23d97757'/%3E%3C/svg%3E">
-  <link rel="stylesheet" href="/assets/style.css">
+  <link rel="stylesheet" href="/vendor/katex/katex.min.css">
+  <link rel="stylesheet" href="/assets/css/tokens.css">
+  <link rel="stylesheet" href="/assets/css/layout.css">
+  <link rel="stylesheet" href="/assets/css/chat.css">
+  <link rel="stylesheet" href="/assets/css/markdown.css">
+  <link rel="stylesheet" href="/assets/css/composer.css">
+  <link rel="stylesheet" href="/assets/css/modals.css">
 </head>
 <body>
 <div id="app">
@@ -44,6 +50,11 @@
         </button>
       </div>
       <div class="project-tree" id="project-tree"></div>
+      <button class="sb-trash-btn" id="btn-trash" data-i18n-title="sb.trashTip" title="回收站：已删除的对话保留 30 天，可随时恢复">
+        <svg viewBox="0 0 24 24"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 12a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2l1-12M9 7V4h6v3"/></svg>
+        <span data-i18n="sb.trash">回收站</span>
+        <span class="sb-trash-badge hidden" id="trash-badge">0</span>
+      </button>
     </div>
 
     <div class="sb-foot">
@@ -260,8 +271,7 @@
 <div id="modal-root"></div>
 <div id="toasts" class="toasts"></div>
 
-<script src="/assets/i18n.js"></script>
-<script src="/assets/md.js"></script>
-<script src="/assets/app.js"></script>
+<script src="/vendor/katex/katex.min.js"></script>
+<script type="module" src="/assets/js/main.js"></script>
 </body>
 </html>

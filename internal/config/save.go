@@ -71,6 +71,35 @@ func RemoveProvider(path string, name string) (bool, error) {
 	return true, writeFileAtomic(path, strings.Join(out, "\n"))
 }
 
+// SaveNotify 将 [notify] 段写入全局配置文件，保留其它所有段落与注释。
+func SaveNotify(path string, n NotifyConfig) error {
+	orig, err := os.ReadFile(path)
+	if err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	lines := splitLines(string(orig))
+	ch := strings.ToLower(strings.TrimSpace(n.Channel))
+	if ch == "" {
+		ch = "auto"
+	}
+	minSec := n.MinSeconds
+	if minSec < 0 {
+		minSec = 0
+	}
+	block := []string{
+		"[notify]",
+		fmt.Sprintf("enabled = %t", n.Enabled),
+		fmt.Sprintf("min_seconds = %d", minSec),
+		fmt.Sprintf("on_done = %t", n.OnDone),
+		fmt.Sprintf("on_approval = %t", n.OnApproval),
+		fmt.Sprintf("on_error = %t", n.OnError),
+		fmt.Sprintf("sound = %t", n.Sound),
+		`channel = "` + ch + `"`,
+	}
+	lines = replaceOrAppendSection(lines, "notify", block)
+	return writeFileAtomic(path, strings.Join(lines, "\n"))
+}
+
 // splitLines 按 \n 切分，去掉可能的 \r（兼容 CRLF 输入）。
 func splitLines(s string) []string {
 	if s == "" {

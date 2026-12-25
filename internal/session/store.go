@@ -334,9 +334,10 @@ func (s *Store) List() ([]IndexEntry, error) {
 // indexMu 串行化同进程内的索引写入。
 var indexMu sync.Mutex
 
-// DeleteSessions 删除若干会话（按 id 前缀匹配）：从索引移除条目 + 删除对应 .jsonl 文件。
-// 返回实际删除的会话 id 列表。id 用前缀匹配（与 /resume 一致），空列表/无匹配返回空。
-// 若删除的会话正好是 meta.LastSession，会把它清空，避免 /last 指向已删文件。
+// DeleteSessions 删除若干会话（按 id 前缀匹配）：从活跃索引移除条目，并将 .jsonl 与附件
+// 移入项目回收站（trash/），默认保留 30 天后自动彻底删除，期间可恢复。
+// 返回实际移入回收站的会话 id 列表。id 用前缀匹配（与 /resume 一致），空列表/无匹配返回空。
+// 若删除的会话正好是 meta.LastSession，会把它清空，避免 /last 指向回收站里的文件。
 func (s *Store) DeleteSessions(prefixes []string) ([]string, error) {
 	if len(prefixes) == 0 {
 		return nil, nil
@@ -348,7 +349,7 @@ func (s *Store) DeleteSessions(prefixes []string) ([]string, error) {
 		return nil, err
 	}
 
-	// 前缀 → 命中的条目（可能一个前缀命中多条，全删）。
+	// 前缀 → 命中的条目（可能一个前缀命中多条，全移入回收站）。
 	matched := map[string]bool{}
 	var victims []IndexEntry
 	for _, e := range entries {
@@ -366,7 +367,7 @@ func (s *Store) DeleteSessions(prefixes []string) ([]string, error) {
 		return nil, nil
 	}
 
-	// 1) 重写索引，剔除被删条目（复用 upsert 的原子写 + 回读校验思路）。
+	// 1) 重写活跃索引，剔除被删条目。
 	indexMu.Lock()
 	var remaining []IndexEntry
 	for _, e := range entries {
@@ -380,29 +381,48 @@ func (s *Store) DeleteSessions(prefixes []string) ([]string, error) {
 		return nil, werr
 	}
 
-	// 2) 删文件（单个失败不阻断其余，返回首个错误）。
+	// 2) 将文件与附件目录移入回收站（单个失败不阻断其余，返回首个错误）。
+	now := time.Now()
 	var deleted []string
+	var trashed []TrashEntry
 	var firstErr error
 	for _, e := range victims {
-		if err := os.Remove(filepath.Join(s.sessionsDir(), e.File)); err != nil && !os.IsNotExist(err) {
+		te, merr := s.moveToTrash(e, now)
+		if merr != nil {
 			if firstErr == nil {
-				firstErr = err
+				firstErr = merr
 			}
-			continue
-		}
-		// 连带删除该会话的附件目录（T7 图片/文本上传落盘）。
-		// 命名约定：attachments/<会话id>/（live.go UploadAttachments 用 w.ID() 作为目录名，
-		// 与会话文件 id 一致），因此这里按 e.ID 精确删，避免残留孤儿附件。
-		// 删除附件失败不改变"会话已删"这一事实（会话文件已删），只记错误。
-		if err := os.RemoveAll(s.attachmentsDir(e.ID)); err != nil {
-			if firstErr == nil {
-				firstErr = err
+			// 若会话文件本身未能移动，跳过入回收站索引。
+			if te.ID == "" {
+				continue
 			}
 		}
+		trashed = append(trashed, te)
 		deleted = append(deleted, e.ID)
 	}
 
-	// 3) 若 LastSession 被删，清空它。
+	// 3) 写入回收站索引（去重同 id，最新删除时间在前）。
+	if len(trashed) > 0 {
+		indexMu.Lock()
+		existing, _ := s.readTrashLocked()
+		seen := map[string]bool{}
+		merged := make([]TrashEntry, 0, len(trashed)+len(existing))
+		for _, t := range trashed {
+			seen[t.ID] = true
+			merged = append(merged, t)
+		}
+		for _, t := range existing {
+			if !seen[t.ID] {
+				merged = append(merged, t)
+			}
+		}
+		if twerr := s.writeTrashLocked(merged); twerr != nil && firstErr == nil {
+			firstErr = twerr
+		}
+		indexMu.Unlock()
+	}
+
+	// 4) 若 LastSession 被删，清空它。
 	if m := s.ReadMeta(); m.LastSession != "" && matched[m.LastSession] {
 		m.LastSession = ""
 		_ = s.writeMeta(m)

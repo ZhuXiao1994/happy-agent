@@ -51,6 +51,8 @@ docs/
 | [18-attachments.md](design/18-attachments.md) | 外部文件上传（`/upload`）：类型判定、落盘、文本注入、越界读设计 |
 | [20-gui-options.md](design/20-gui-options.md) | **Web 前端与 GUI 架构手册（阶段 1 `--web` 已实现）**：文件地图、HTTP/SSE 契约、项目树、`tok/s`、提问/回复独立上下文勾选、Wails 路线 |
 | [21-continuation-plan.md](design/21-continuation-plan.md) | 冻结期之后的候选路线 |
+| [22-notify-and-web-polish.md](design/22-notify-and-web-polish.md) | **跨平台消息通知与 Web 代码拆分 / Markdown 升级规划**（已定稿） |
+| [23-loop-mode.md](design/23-loop-mode.md) | **`loop` 高质量迭代打磨模式规划**（Draft → 干净视角 Critic → Refine，排期 v1.7） |
 
 ### pojia/ — 破甲
 

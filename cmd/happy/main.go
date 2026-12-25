@@ -26,6 +26,7 @@ import (
 	"happy-agent/internal/llm"
 	"happy-agent/internal/llm/openai"
 	"happy-agent/internal/logx"
+	"happy-agent/internal/notify"
 	"happy-agent/internal/perm"
 	"happy-agent/internal/pojia"
 	"happy-agent/internal/policy"
@@ -813,6 +814,8 @@ func run(args []string) int {
 
 	// 会话保留策略（docs/08 §1.4）：30 天或最近 50 个，两者叠加才算可删。静默执行。
 	_, _, _ = store.CleanSessions(session.DefaultSessionRetention())
+	// 回收站自动清理：删除超过 30 天（约一个月）的会话彻底清除。静默执行。
+	_, _, _ = session.PurgeAllExpiredTrash(happyHome(), time.Now())
 	sid := fmt.Sprintf("s%d", time.Now().UnixNano())
 
 	var restored []session.Record
@@ -1036,10 +1039,19 @@ func run(args []string) int {
 	// 交互式 REPL 接管权限审批（里程碑 207）：备用屏模式下确认框画在屏幕里，
 	// 答完立即清除；非备用屏/管道场景自动回退到 ConsoleApprover 直写。
 	// 同时更新 buildWorkspace 闭包读到的那份 approver，工作区重建后仍然生效。
+	notifier := notify.New(notifyFromConfig(cfg.Notify))
+	if web == nil && interactiveTerminal() {
+		notifier.SetTerminalWriter(os.Stderr)
+	}
+	live.notifier = notifier
+	live.saveNotify = func(s notify.Settings) error {
+		return config.SaveNotify(config.DefaultConfigPath(), configFromNotify(s))
+	}
 	if web != nil {
-		approver = web
+		notifier.SetWebSuppressed(web.isWebNotifySuppressed)
+		approver = &notifyApprover{inner: web, live: live}
 	} else {
-		approver = repl
+		approver = &notifyApprover{inner: repl, live: live}
 	}
 	if curGate != nil {
 		curGate.SetApprover(approver)
@@ -2429,4 +2441,42 @@ func relTo(root, p string) string {
 		return r
 	}
 	return p
+}
+
+// notifyApprover 在阻塞等待用户权限确认前先发出异步通知（不受最短耗时阈值限制）。
+type notifyApprover struct {
+	inner perm.Approver
+	live  *liveSession
+}
+
+func (n *notifyApprover) Approve(ctx context.Context, req perm.ApprovalRequest) perm.Choice {
+	if n.live != nil {
+		n.live.NotifyApproval(req)
+	}
+	return n.inner.Approve(ctx, req)
+}
+
+func notifyFromConfig(c config.NotifyConfig) notify.Settings {
+	return notify.Settings{
+		Enabled:    c.Enabled,
+		MinSeconds: c.MinSeconds,
+		OnDone:     c.OnDone,
+		OnApproval: c.OnApproval,
+		OnError:    c.OnError,
+		Sound:      c.Sound,
+		Channel:    c.Channel,
+	}.Normalize()
+}
+
+func configFromNotify(s notify.Settings) config.NotifyConfig {
+	s = s.Normalize()
+	return config.NotifyConfig{
+		Enabled:    s.Enabled,
+		MinSeconds: s.MinSeconds,
+		OnDone:     s.OnDone,
+		OnApproval: s.OnApproval,
+		OnError:    s.OnError,
+		Sound:      s.Sound,
+		Channel:    s.Channel,
+	}
 }
