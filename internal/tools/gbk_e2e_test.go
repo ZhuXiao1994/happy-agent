@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"runtime"
 	"testing"
 )
 
@@ -13,6 +14,9 @@ import (
 // 构造方式：用 cmd.exe 的 chcp 936 切到 GBK 代码页，再用 cmd 的 echo 输出
 // 一个 GBK 中文串。这条路径强烈倾向输出 ANSI/GBK 而非 UTF-8。
 func TestBash_RealGBKOutput(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("GBK chcp 936 仅适用于 Windows cmd.exe")
+	}
 	b := &Bash{}
 	// cmd 里 "中文" 的 GBK 字节是 D6 D0 CE C4。这里直接让它 echo 这两个字。
 	// 注意：命令文本本身就是 Unicode，cmd 在 936 代码页下会按 GBK 输出。

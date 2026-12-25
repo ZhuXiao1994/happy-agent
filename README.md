@@ -58,7 +58,7 @@ enabled = false
 | `happy "任务"` | 单次任务后退出 |
 | `--mode <m>` | `plan` / `default` / `yolo` / `goal` / `loop`（非法值会被拒绝） |
 | `--plan` | 等价于 `--mode plan` |
-| `--yolo` | 跳过权限确认（危险命令与越界写仍拦截） |
+| `--yolo` | 等价于 `--mode yolo`（硬拒绝与破坏性命令/环境变量写路径/MCP 等必须批准项仍生效） |
 | `--workspace <path>` | 指定工作区根（不存在会立即报错） |
 | `--last` | 恢复上次活跃会话 |
 | `--pojia` / `--no-pojia` | 开启 / 关闭破甲 |
