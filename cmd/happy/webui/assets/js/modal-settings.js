@@ -6,6 +6,7 @@ import { mountModal } from './modals.js';
 
 export async function openSettingsModal(initialTab = 'providers', { applyLangUI, refreshMcpDot } = {}) {
   let curTab = initialTab || 'providers';
+  let usageScope = 'session'; // session | today | month
   let formMode = null; // null | 'add' | 'edit'
   let editingProv = null;
   let probedModels = [];
@@ -319,7 +320,7 @@ export async function openSettingsModal(initialTab = 'providers', { applyLangUI,
         const [rRes, pRes, uRes] = await Promise.all([
           bridge.get('/api/roles'),
           bridge.get('/api/providers'),
-          bridge.get('/api/usage'),
+          bridge.get('/api/usage?scope=' + encodeURIComponent(usageScope)),
         ]);
         rolesData = (rRes && rRes.roles) || {};
         providers = (pRes && pRes.items) || [];
@@ -396,8 +397,9 @@ export async function openSettingsModal(initialTab = 'providers', { applyLangUI,
         </form>`;
       }).join('');
 
-      // UsageLedger section
+      // UsageLedger section (session / today / month)
       const calls = usage ? Number(usage.calls) || 0 : 0;
+      const sessionsCnt = usage ? Number(usage.sessions_count) || 0 : 0;
       const inTok = usage ? Number(usage.input_tokens) || 0 : 0;
       const outTok = usage ? Number(usage.output_tokens) || 0 : 0;
       const cacheTok = usage ? Number(usage.cache_read_tokens) || 0 : 0;
@@ -407,11 +409,23 @@ export async function openSettingsModal(initialTab = 'providers', { applyLangUI,
       const modelErr = usage ? Number(usage.model_failures) || 0 : 0;
       const costMain = (calls > 0 && unkCost === calls) ? t('usage.costUnknown') : formatUSD(actualCost);
       const costSub = unkCost > 0 && unkCost < calls ? t('usage.costPartial', { n: unkCost }) : '';
+      const scopeHint = usageScope === 'session'
+        ? t('usage.scopeHintSession')
+        : t('usage.scopeHintMulti', { n: sessionsCnt });
+      const emptyMsg = t('usage.empty.' + usageScope);
 
       html += `<div class="set-bar" style="margin-top:8px">
         <div class="pref-section-title" style="margin:0">${esc(t('usage.secTitle'))}</div>
-        <button type="button" class="btn sm" id="btn-usage-refresh">${esc(t('usage.refresh'))}</button>
+        <div class="pref-controls">
+          <div class="mode-seg" data-usage-scope>
+            <button type="button" data-scope="session" class="${usageScope === 'session' ? 'active' : ''}">${esc(t('usage.scope.session'))}</button>
+            <button type="button" data-scope="today" class="${usageScope === 'today' ? 'active' : ''}">${esc(t('usage.scope.today'))}</button>
+            <button type="button" data-scope="month" class="${usageScope === 'month' ? 'active' : ''}">${esc(t('usage.scope.month'))}</button>
+          </div>
+          <button type="button" class="btn sm" id="btn-usage-refresh">${esc(t('usage.refresh'))}</button>
+        </div>
       </div>
+      <div class="set-bar"><p>${esc(scopeHint)}</p></div>
       <div class="usage-kpis">
         <div class="usage-kpi"><span>${esc(t('usage.calls'))}</span><strong>${calls}</strong></div>
         <div class="usage-kpi"><span>${esc(t('usage.tokens'))}</span><strong>${formatNum(inTok)} / ${formatNum(outTok)}</strong>${cacheTok > 0 ? `<small>${esc(t('usage.cache', { n: formatNum(cacheTok) }))}</small>` : ''}</div>
@@ -449,11 +463,19 @@ export async function openSettingsModal(initialTab = 'providers', { applyLangUI,
           <tbody>${rows}</tbody>
         </table>`;
       } else {
-        html += `<div class="modal-empty" style="padding:14px">${esc(t('usage.empty'))}</div>`;
+        html += `<div class="modal-empty" style="padding:14px">${esc(emptyMsg)}</div>`;
       }
 
       body.innerHTML = html;
 
+      $$('[data-usage-scope] button', body).forEach((b) => {
+        b.onclick = () => {
+          const next = b.dataset.scope || 'session';
+          if (next === usageScope) return;
+          usageScope = next;
+          renderRoles();
+        };
+      });
       const refBtn = $('#btn-usage-refresh', body);
       if (refBtn) refBtn.onclick = () => renderRoles();
 

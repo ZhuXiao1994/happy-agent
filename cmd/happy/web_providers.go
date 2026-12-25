@@ -484,5 +484,15 @@ func (h *webHost) handleRoleSave(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *webHost) handleUsage(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, h.live.UsageSummary())
+	scope := normalizeUsageScope(r.URL.Query().Get("scope"))
+	sum, sessionsCount := h.live.UsageSummaryByScope(h.homeDir(), scope)
+	writeJSON(w, http.StatusOK, struct {
+		core.TaskUsageSummary
+		Scope         string `json:"scope"`
+		SessionsCount int    `json:"sessions_count"`
+	}{
+		TaskUsageSummary: sum,
+		Scope:            scope,
+		SessionsCount:    sessionsCount,
+	})
 }

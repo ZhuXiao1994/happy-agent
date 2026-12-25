@@ -100,7 +100,7 @@ flowchart TB
 | `GET /api/models` | `auth` | `?provider=<name>&refresh=0\|1` | 默认只读 `~/.happy/models-cache.json`（零网络延迟）；传 `refresh=1` 才向网关刷新并更新缓存 |
 | `POST /api/model` | `auth` + `idle` | `{"provider?":"...","model":"..."}` | `SwitchModel`（若跨供应商）+ `SetModel`（支持在模型弹窗内点供应商预览缓存、点模型一步切换） |
 | `GET /api/roles` / `POST /api/roles` | `auth` (+ `idle`) | `{"role":"explore\|summarizer\|judge","provider","model","thinking"}` | 读取 / 保存 `[roles.*]` 按角色模型路由（留空恢复跟随主模型），立即生效 |
-| `GET /api/usage` | `auth` | — | 返回 `UsageLedger.TaskSummary("")`（全阶段总调用、输入/输出/缓存命中、确认费用、按角色分栏与错误分栏） |
+| `GET /api/usage` | `auth` | `?scope=session\|today\|month` | 返回 `UsageLedger` 汇总（`session` 为当前对话且按 `<id>.usage.json` 持久化隔离；`today`/`month` 跨项目汇总当日/当月已落盘与活跃对话） |
 
 ### 3.3 项目树、会话与工具
 

@@ -847,6 +847,9 @@ func run(args []string) int {
 			return 2
 		}
 		restored = rec
+		if urecs, uerr := loadSessionUsage(store.Dir, entry.ID); uerr == nil && len(urecs) > 0 {
+			usageLedger.ReplaceRecords(urecs)
+		}
 		if verbose {
 			fmt.Fprintf(os.Stderr, "[session] 恢复 %s（%d 条记录）\n", entry.ID, len(rec))
 		}
@@ -994,6 +997,7 @@ func run(args []string) int {
 			if err := writer.Close(); err != nil && recFailed == nil {
 				recFailed = err
 			}
+			_ = saveSessionUsage(store.Dir, writer.ID(), usageLedger)
 			if err := store.SetLast(writer.ID()); err != nil && recFailed == nil {
 				recFailed = err
 			}
@@ -1018,6 +1022,7 @@ func run(args []string) int {
 		loopMaxRounds: cfg.LoopMaxRounds, loopMaxMinutes: cfg.LoopMaxMinutes,
 		loopCheckCmd:   strings.TrimSpace(checkCmdArg),
 		pojiaGuardImpl: pojiaGuardImpl, sessionID: sid, snapDir: snapDir,
+		usageLedger: usageLedger,
 		thinking:    loadThinking(), // /think 跨重启记忆
 		bashChanges: &bashChanges,
 		wsRoot:      wsPath,
@@ -1171,6 +1176,7 @@ func run(args []string) int {
 		live.goalObjective = ""
 		live.restoredHistory = false // 新工作区从零开始，writer 与新历史一致
 		live.mu.Unlock()
+		usageLedger.Reset()
 		// 7) 记日志便于确认切换。
 		logger.Info("切换工作区", "新", abs)
 		return nil
@@ -1278,6 +1284,7 @@ func run(args []string) int {
 		if oldW != nil && oldW != nw {
 			_ = oldW.Close()
 		}
+		live.loadUsageLedgerFor(store.Dir, entry.ID)
 		_ = store.SetLast(nw.ID())
 		logger.Info("切换到会话", "会话", entry.ID, "工作区", abs)
 		return nil
