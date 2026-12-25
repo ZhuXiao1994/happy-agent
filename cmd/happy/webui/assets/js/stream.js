@@ -2,7 +2,7 @@
 import {
   $, $$, esc, MD, ICONS, I18N, MAX_DOM_MSGS, store, el, t,
   thinkLabel, permLabel, toolKind, estimateTokens, formatNum,
-  toast, copyText, renderSpeed, updateContextPill, setBusy,
+  toast, copyText, renderSpeed, updateCostPill, updateContextPill, setBusy,
 } from './state.js';
 import { bridge } from './bridge.js';
 import { reportWebNotifyReady, notifyBrowser } from './notify.js';
@@ -67,11 +67,22 @@ export function applyState(s) {
   $$('button[data-mode]', el.modeSeg).forEach((b) => {
     b.classList.toggle('active', b.dataset.mode === store.appState.mode);
   });
-  if (el.loopRoundsBtn) {
+  if (el.loopAnchor && el.loopRoundsBtn) {
     const isLoop = store.appState.mode === 'loop';
     const rounds = Number(store.appState.loopRounds) || 3;
-    el.loopRoundsBtn.textContent = '×' + rounds;
-    el.loopRoundsBtn.classList.toggle('hidden', !isLoop);
+    const chk = String(store.appState.loopCheck || '').trim();
+    el.loopAnchor.classList.toggle('hidden', !isLoop);
+    el.loopRoundsBtn.textContent = chk ? `×${rounds}·✓` : `×${rounds}`;
+    el.loopRoundsBtn.classList.toggle('has-check', !!chk);
+    if (el.loopRoundsSeg) {
+      $$('button[data-loop-rounds]', el.loopRoundsSeg).forEach((b) => {
+        b.classList.toggle('active', Number(b.dataset.loopRounds) === rounds);
+      });
+    }
+    if (el.loopCheckInput && document.activeElement !== el.loopCheckInput) {
+      el.loopCheckInput.value = chk;
+    }
+    if (!isLoop && el.loopMenu) el.loopMenu.classList.add('hidden');
   }
 
   const th = s.thinking || 'off';
@@ -88,6 +99,7 @@ export function applyState(s) {
     renderSpeed(s.tokPerSec, false);
   }
 
+  updateCostPill(store.appState.usage);
   updateContextPill(s.contextTokens, s.contextSize);
 
   if (s.snapshotErr && s.snapshotErr !== store.lastSnapErr) {

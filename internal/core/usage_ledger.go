@@ -189,19 +189,77 @@ func (l *UsageLedger) Records() []UsageRecord {
 	return out
 }
 
+// Len 返回当前账本中的调用记录条数。
+func (l *UsageLedger) Len() int {
+	if l == nil {
+		return 0
+	}
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	return len(l.records)
+}
+
+// Reset 清空当前账本记录（新建会话、清空会话、切换工作区时调用）。
+func (l *UsageLedger) Reset() {
+	if l == nil {
+		return
+	}
+	l.mu.Lock()
+	l.records = nil
+	l.mu.Unlock()
+}
+
+// ReplaceRecords 用指定记录集合替换当前账本内容（恢复或切换历史会话时调用）。
+func (l *UsageLedger) ReplaceRecords(recs []UsageRecord) {
+	if l == nil {
+		return
+	}
+	cp := make([]UsageRecord, len(recs))
+	copy(cp, recs)
+	l.mu.Lock()
+	l.records = cp
+	l.mu.Unlock()
+}
+
+// LoadUsageRecords 反序列化持久化的用量记录列表。
+func LoadUsageRecords(data []byte) ([]UsageRecord, error) {
+	if len(strings.TrimSpace(string(data))) == 0 {
+		return nil, nil
+	}
+	var recs []UsageRecord
+	if err := json.Unmarshal(data, &recs); err != nil {
+		return nil, err
+	}
+	return recs, nil
+}
+
 // TaskSummary 汇总指定 taskID 的全部模型调用消耗（taskID 为空时汇总全部记录）。
 func (l *UsageLedger) TaskSummary(taskID string) TaskUsageSummary {
+	if l == nil {
+		return TaskUsageSummary{
+			TaskID:  taskID,
+			ByStage: map[ModelRole]StageUsageSummary{},
+		}
+	}
+	l.mu.RLock()
+	snap := make([]UsageRecord, len(l.records))
+	copy(snap, l.records)
+	l.mu.RUnlock()
+	return SummarizeUsageRecords(snap, taskID, time.Time{})
+}
+
+// SummarizeUsageRecords 对任意一组 UsageRecord 按 taskID 与起始时间过滤并汇总。
+// taskID 为空表示不过滤任务；since 为零值表示不过滤时间。
+func SummarizeUsageRecords(records []UsageRecord, taskID string, since time.Time) TaskUsageSummary {
 	sum := TaskUsageSummary{
 		TaskID:  taskID,
 		ByStage: map[ModelRole]StageUsageSummary{},
 	}
-	if l == nil {
-		return sum
-	}
-	l.mu.RLock()
-	defer l.mu.RUnlock()
-	for _, r := range l.records {
+	for _, r := range records {
 		if taskID != "" && r.TaskID != taskID {
+			continue
+		}
+		if !since.IsZero() && (r.RecordedAt.IsZero() || r.RecordedAt.Before(since)) {
 			continue
 		}
 		sum.Calls++

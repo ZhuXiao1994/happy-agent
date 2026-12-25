@@ -34,6 +34,7 @@ function bindGlobalEvents() {
   el.btnChanges.onclick = openChangesModal;
   if (el.btnTrash) el.btnTrash.onclick = () => openTrashModal(refreshProjects);
   el.modelChip.onclick = openModelModal;
+  if (el.costPill) el.costPill.onclick = () => openSettings('roles');
   el.ctxRing.onclick = () => runSlashCommand('/compact').catch((e) => toast(e.message, 'err'));
   el.btnExport.onclick = triggerExport;
   el.boundaryBtn.onclick = () => setPermBoundary('').catch((e) => toast(e.message, 'err'));
@@ -66,7 +67,7 @@ function bindGlobalEvents() {
       }
     }
     if (e.key === 'Escape') {
-      if (!el.thinkMenu.classList.contains('hidden') || !el.permMenu.classList.contains('hidden')) {
+      if (!el.thinkMenu.classList.contains('hidden') || !el.permMenu.classList.contains('hidden') || (el.loopMenu && !el.loopMenu.classList.contains('hidden'))) {
         closeAllPopMenus();
         return;
       }

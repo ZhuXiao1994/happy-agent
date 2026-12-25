@@ -21,6 +21,8 @@ export const store = {
   appState: {
     mode: 'default',
     loopRounds: 3,
+    loopCheck: '',
+    usage: null,
     boundary: 'workspace',
     thinking: 'off',
     lang: 'zh',
@@ -77,6 +79,8 @@ export const el = {
   boundaryLabel: $('#boundary-label'),
   speedPill: $('#speed-pill'),
   speedText: $('#speed-text'),
+  costPill: $('#cost-pill'),
+  costText: $('#cost-text'),
   ctxRing: $('#ctx-ring'),
   ctxFill: $('#ctx-fill'),
   ctxText: $('#ctx-text'),
@@ -96,7 +100,12 @@ export const el = {
   modelProvider: $('#model-provider'),
   modelName: $('#model-name'),
   modeSeg: $('#mode-seg'),
+  loopAnchor: $('#loop-anchor'),
   loopRoundsBtn: $('#loop-rounds-btn'),
+  loopMenu: $('#loop-menu'),
+  loopRoundsSeg: $('#loop-rounds-seg'),
+  loopCheckInput: $('#loop-check-input'),
+  loopCheckSave: $('#loop-check-save'),
   permBtn: $('#perm-btn'),
   permLabel: $('#perm-label'),
   permMenu: $('#perm-menu'),
@@ -158,6 +167,40 @@ export function formatNum(n) {
   if (n >= 1000000) return (n / 1000000).toFixed(1) + 'M';
   if (n >= 1000) return (n / 1000).toFixed(1) + 'k';
   return String(n);
+}
+
+export function formatUSD(v) {
+  const n = Number(v) || 0;
+  if (n === 0) return '$0.00';
+  if (n < 0.01) return '$' + n.toFixed(4);
+  if (n < 1) return '$' + n.toFixed(3);
+  return '$' + n.toFixed(2);
+}
+
+export function updateCostPill(usage) {
+  if (!el.costPill || !el.costText) return;
+  const calls = usage ? Number(usage.calls) || 0 : 0;
+  if (calls <= 0) {
+    el.costPill.classList.add('hidden');
+    return;
+  }
+  el.costPill.classList.remove('hidden');
+  const actual = Number(usage.actual_cost_usd) || 0;
+  const unkCost = Number(usage.unknown_cost_calls) || 0;
+  const hasKnownCost = actual > 0 || unkCost < calls;
+  el.costPill.classList.toggle('known', hasKnownCost && unkCost === 0);
+  if (hasKnownCost) {
+    el.costText.textContent = formatUSD(actual) + (unkCost > 0 ? '+' : '');
+  } else {
+    el.costText.textContent = t('tb.costUnknown', { n: calls });
+  }
+  const detail = t('tb.costDetail', {
+    calls,
+    in: formatNum(usage.input_tokens || 0),
+    out: formatNum(usage.output_tokens || 0),
+    cache: formatNum(usage.cache_read_tokens || 0),
+  });
+  el.costPill.title = detail + ' · ' + t('tb.costTip');
 }
 
 export function toast(text, level = 'info', ms = 3200, action = null) {
@@ -272,4 +315,5 @@ export function setBusy(running) {
 export function closeAllPopMenus() {
   el.thinkMenu.classList.add('hidden');
   el.permMenu.classList.add('hidden');
+  if (el.loopMenu) el.loopMenu.classList.add('hidden');
 }

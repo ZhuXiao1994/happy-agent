@@ -405,6 +405,25 @@ body.busy .live-dot { background: var(--accent); opacity: 1; animation: pulse 1.
 .speed-pill.live { border-color: color-mix(in srgb, var(--accent) 45%, var(--border)); color: var(--text); }
 .speed-pill.live svg { color: var(--accent); }
 
+.cost-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 28px;
+  padding: 0 9px;
+  border-radius: 7px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  font-size: 11.5px;
+  font-family: var(--mono);
+  color: var(--text-dim);
+  white-space: nowrap;
+  transition: border-color .14s, background .14s, color .14s;
+}
+.cost-pill:hover { border-color: var(--border-strong); color: var(--text); }
+.cost-pill.known { color: var(--ok); }
+.cost-pill.hidden { display: none; }
+
 .ctx-pill {
   display: inline-flex;
   align-items: center;

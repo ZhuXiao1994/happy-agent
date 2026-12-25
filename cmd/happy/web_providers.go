@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"happy-agent/internal/config"
 	"happy-agent/internal/core"
 	"happy-agent/internal/notify"
 	"happy-agent/internal/tui"
@@ -20,6 +21,7 @@ func (h *webHost) handleMode(w http.ResponseWriter, r *http.Request) {
 		Mode       string  `json:"mode"`
 		LoopRounds int     `json:"loopRounds"`
 		LoopFocus  *string `json:"loopFocus"`
+		LoopCheck  *string `json:"loopCheck"`
 	}
 	if !readJSON(w, r, &req) {
 		return
@@ -37,11 +39,15 @@ func (h *webHost) handleMode(w http.ResponseWriter, r *http.Request) {
 	if req.LoopFocus != nil {
 		h.live.SetLoopFocus(*req.LoopFocus)
 	}
+	if req.LoopCheck != nil {
+		h.live.SetLoopCheckCmd(*req.LoopCheck)
+	}
 	h.pushState()
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":         true,
 		"mode":       h.live.Mode(),
 		"loopRounds": h.live.LoopRounds(),
+		"loopCheck":  h.live.LoopCheckCmd(),
 	})
 }
 
@@ -161,10 +167,11 @@ func (h *webHost) handleProviders(w http.ResponseWriter, r *http.Request) {
 				cached = true
 			}
 		}
-		// 绝不把明文 APIKey 推给前端；仅返回环境变量名、HasKey 与已缓存的模型列表。
+		// 绝不把明文 APIKey 推给前端；仅返回环境变量名、HasKey、独立费率与已缓存的模型列表。
 		out = append(out, map[string]any{
 			"name": p.Name, "model": p.Model, "baseURL": p.BaseURL, "keyEnv": p.KeyEnv,
 			"hasKey": p.HasKey, "current": p.Current, "disabled": p.Disabled, "contextSize": p.ContextSize,
+			"priceInPerM": p.PriceInPerM, "priceOutPerM": p.PriceOutPerM, "priceCacheReadPerM": p.PriceCacheReadPerM,
 			"models": nonNil(models), "modelsCached": cached,
 		})
 	}
@@ -188,25 +195,35 @@ func (h *webHost) handleProvider(w http.ResponseWriter, r *http.Request) {
 
 func (h *webHost) handleProviderAdd(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Name        string   `json:"name"`
-		BaseURL     string   `json:"baseURL"`
-		Model       string   `json:"model"`
-		APIKey      string   `json:"apiKey"`
-		KeyEnv      string   `json:"keyEnv"`
-		ContextSize int      `json:"contextSize"`
-		Models      []string `json:"models"`
+		Name               string   `json:"name"`
+		BaseURL            string   `json:"baseURL"`
+		Model              string   `json:"model"`
+		APIKey             string   `json:"apiKey"`
+		KeyEnv             string   `json:"keyEnv"`
+		ContextSize        int      `json:"contextSize"`
+		PriceInPerM        float64  `json:"priceInPerM"`
+		PriceOutPerM       float64  `json:"priceOutPerM"`
+		PriceCacheReadPerM float64  `json:"priceCacheReadPerM"`
+		Models             []string `json:"models"`
 	}
 	if !readJSON(w, r, &req) {
 		return
 	}
+	if req.PriceInPerM < 0 || req.PriceOutPerM < 0 || req.PriceCacheReadPerM < 0 {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "模型单价不能为负数"})
+		return
+	}
 	entry := tui.ProviderEntry{
-		Name:        strings.TrimSpace(req.Name),
-		BaseURL:     strings.TrimSpace(req.BaseURL),
-		Model:       strings.TrimSpace(req.Model),
-		APIKey:      strings.TrimSpace(req.APIKey),
-		KeyEnv:      strings.TrimSpace(req.KeyEnv),
-		ContextSize: req.ContextSize,
-		Models:      req.Models,
+		Name:               strings.TrimSpace(req.Name),
+		BaseURL:            strings.TrimSpace(req.BaseURL),
+		Model:              strings.TrimSpace(req.Model),
+		APIKey:             strings.TrimSpace(req.APIKey),
+		KeyEnv:             strings.TrimSpace(req.KeyEnv),
+		ContextSize:        req.ContextSize,
+		PriceInPerM:        req.PriceInPerM,
+		PriceOutPerM:       req.PriceOutPerM,
+		PriceCacheReadPerM: req.PriceCacheReadPerM,
+		Models:             req.Models,
 	}
 	if entry.Name == "" || entry.BaseURL == "" || entry.Model == "" {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "名称、接口地址与模型名不能为空"})
@@ -222,13 +239,16 @@ func (h *webHost) handleProviderAdd(w http.ResponseWriter, r *http.Request) {
 
 func (h *webHost) handleProviderUpdate(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Name        string   `json:"name"`
-		BaseURL     string   `json:"baseURL"`
-		Model       string   `json:"model"`
-		APIKey      string   `json:"apiKey"`
-		KeyEnv      string   `json:"keyEnv"`
-		ContextSize int      `json:"contextSize"`
-		Models      []string `json:"models"`
+		Name               string   `json:"name"`
+		BaseURL            string   `json:"baseURL"`
+		Model              string   `json:"model"`
+		APIKey             string   `json:"apiKey"`
+		KeyEnv             string   `json:"keyEnv"`
+		ContextSize        int      `json:"contextSize"`
+		PriceInPerM        *float64 `json:"priceInPerM"`
+		PriceOutPerM       *float64 `json:"priceOutPerM"`
+		PriceCacheReadPerM *float64 `json:"priceCacheReadPerM"`
+		Models             []string `json:"models"`
 	}
 	if !readJSON(w, r, &req) {
 		return
@@ -246,6 +266,26 @@ func (h *webHost) handleProviderUpdate(w http.ResponseWriter, r *http.Request) {
 		KeyEnv:      strings.TrimSpace(req.KeyEnv),
 		ContextSize: req.ContextSize,
 		Models:      req.Models,
+	}
+	if req.PriceInPerM != nil || req.PriceOutPerM != nil || req.PriceCacheReadPerM != nil {
+		var pIn, pOut, pCache float64
+		if req.PriceInPerM != nil {
+			pIn = *req.PriceInPerM
+		}
+		if req.PriceOutPerM != nil {
+			pOut = *req.PriceOutPerM
+		}
+		if req.PriceCacheReadPerM != nil {
+			pCache = *req.PriceCacheReadPerM
+		}
+		if pIn < 0 || pOut < 0 || pCache < 0 {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "模型单价不能为负数"})
+			return
+		}
+		entry.PriceInPerM = pIn
+		entry.PriceOutPerM = pOut
+		entry.PriceCacheReadPerM = pCache
+		entry.PricesExplicit = true
 	}
 	if err := h.live.UpdateProvider(name, entry); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
@@ -404,4 +444,55 @@ func (h *webHost) handleMCP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"items": nonNil(h.live.MCPStatuses())})
+}
+
+func (h *webHost) handleRoles(w http.ResponseWriter, r *http.Request) {
+	roles := h.live.Roles()
+	out := map[string]map[string]string{}
+	for _, k := range []string{"explore", "summarizer", "judge"} {
+		rc := roles[k]
+		out[k] = map[string]string{
+			"provider": rc.Provider,
+			"model":    rc.Model,
+			"thinking": rc.Thinking,
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"roles": out})
+}
+
+func (h *webHost) handleRoleSave(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Role     string `json:"role"`
+		Provider string `json:"provider"`
+		Model    string `json:"model"`
+		Thinking string `json:"thinking"`
+	}
+	if !readJSON(w, r, &req) {
+		return
+	}
+	err := h.live.SetRole(req.Role, config.RoleConfig{
+		Provider: req.Provider,
+		Model:    req.Model,
+		Thinking: req.Thinking,
+	})
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		return
+	}
+	h.pushState()
+	h.handleRoles(w, r)
+}
+
+func (h *webHost) handleUsage(w http.ResponseWriter, r *http.Request) {
+	scope := normalizeUsageScope(r.URL.Query().Get("scope"))
+	sum, sessionsCount := h.live.UsageSummaryByScope(h.homeDir(), scope)
+	writeJSON(w, http.StatusOK, struct {
+		core.TaskUsageSummary
+		Scope         string `json:"scope"`
+		SessionsCount int    `json:"sessions_count"`
+	}{
+		TaskUsageSummary: sum,
+		Scope:            scope,
+		SessionsCount:    sessionsCount,
+	})
 }

@@ -120,34 +120,36 @@ func (h *webHost) isRunning() bool {
 // ───────────────────────── 状态快照 ─────────────────────────
 
 type webState struct {
-	Version       string          `json:"version"`
-	Workspace     string          `json:"workspace"`
-	WorkspaceName string          `json:"workspaceName"`
-	Branch        string          `json:"branch"`
-	Provider      string          `json:"provider"`
-	Model         string          `json:"model"`
-	Providers     []string        `json:"providers"`
-	Mode          string          `json:"mode"`
-	Boundary      string          `json:"boundary"`
-	Thinking      string          `json:"thinking"`
-	Lang          string          `json:"lang"`
-	Pojia         bool            `json:"pojia"`
-	Notify        notify.Settings `json:"notify"`
-	Goal          string          `json:"goal"`
-	LoopRounds    int             `json:"loopRounds"`
-	LoopFocus     string          `json:"loopFocus,omitempty"`
-	Running       bool            `json:"running"`
-	SessionFile   string          `json:"sessionFile"`
-	ContextTokens int             `json:"contextTokens"`
-	ContextSize   int             `json:"contextSize"`
-	TokPerSec     float64         `json:"tokPerSec"`
-	Turns         int             `json:"turns"`
-	Steps         int             `json:"steps"`
-	TTFTms        int64           `json:"ttftMs"`
-	ModelMs       int64           `json:"modelMs"`
-	ToolMs        int64           `json:"toolMs"`
-	SnapshotErr   string          `json:"snapshotErr,omitempty"`
-	RecordErr     string          `json:"recordErr,omitempty"`
+	Version       string                `json:"version"`
+	Workspace     string                `json:"workspace"`
+	WorkspaceName string                `json:"workspaceName"`
+	Branch        string                `json:"branch"`
+	Provider      string                `json:"provider"`
+	Model         string                `json:"model"`
+	Providers     []string              `json:"providers"`
+	Mode          string                `json:"mode"`
+	Boundary      string                `json:"boundary"`
+	Thinking      string                `json:"thinking"`
+	Lang          string                `json:"lang"`
+	Pojia         bool                  `json:"pojia"`
+	Notify        notify.Settings       `json:"notify"`
+	Goal          string                `json:"goal"`
+	LoopRounds    int                   `json:"loopRounds"`
+	LoopFocus     string                `json:"loopFocus"`
+	LoopCheck     string                `json:"loopCheck"`
+	Usage         core.TaskUsageSummary `json:"usage"`
+	Running       bool                  `json:"running"`
+	SessionFile   string                `json:"sessionFile"`
+	ContextTokens int                   `json:"contextTokens"`
+	ContextSize   int                   `json:"contextSize"`
+	TokPerSec     float64               `json:"tokPerSec"`
+	Turns         int                   `json:"turns"`
+	Steps         int                   `json:"steps"`
+	TTFTms        int64                 `json:"ttftMs"`
+	ModelMs       int64                 `json:"modelMs"`
+	ToolMs        int64                 `json:"toolMs"`
+	SnapshotErr   string                `json:"snapshotErr,omitempty"`
+	RecordErr     string                `json:"recordErr,omitempty"`
 }
 
 func (h *webHost) state() webState {
@@ -175,6 +177,8 @@ func (h *webHost) state() webState {
 		Goal:          l.GoalObjective(),
 		LoopRounds:    l.LoopRounds(),
 		LoopFocus:     l.LoopFocus(),
+		LoopCheck:     l.LoopCheckCmd(),
+		Usage:         l.UsageSummary(),
 		Running:       running,
 		SessionFile:   h.currentSessionFile(),
 		ContextTokens: l.ContextTokens(),
@@ -266,6 +270,9 @@ func (h *webHost) handler() http.Handler {
 	mux.HandleFunc("POST /api/providers/models", h.auth(h.handleProviderModels))
 	mux.HandleFunc("GET /api/models", h.auth(h.handleModels))
 	mux.HandleFunc("POST /api/model", h.auth(h.idle(h.handleModel)))
+	mux.HandleFunc("GET /api/roles", h.auth(h.handleRoles))
+	mux.HandleFunc("POST /api/roles", h.auth(h.idle(h.handleRoleSave)))
+	mux.HandleFunc("GET /api/usage", h.auth(h.handleUsage))
 
 	mux.HandleFunc("GET /api/projects", h.auth(h.handleProjects))
 	mux.HandleFunc("POST /api/project/new", h.auth(h.idle(h.handleProjectNew)))

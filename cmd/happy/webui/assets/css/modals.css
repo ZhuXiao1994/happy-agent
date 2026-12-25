@@ -201,19 +201,100 @@
 }
 .form-card h4 { margin: 0; font-size: 13.5px; font-weight: 620; }
 .form-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 9px; }
+.form-grid-3 { grid-column: 1 / -1; display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
 .field { display: flex; flex-direction: column; gap: 4px; }
 .field.full { grid-column: 1 / -1; }
 .field label { font-size: 11.5px; color: var(--text-dim); font-weight: 530; }
-.field input {
+.field input,
+.field select {
   padding: 7px 10px;
   border-radius: 7px;
   border: 1px solid var(--border-strong);
   background: var(--surface);
+  color: var(--text);
   outline: none;
   font-size: 12.5px;
   font-family: var(--mono);
 }
-.field input:focus { border-color: var(--accent); }
+.field input:focus,
+.field select:focus { border-color: var(--accent); }
+
+/* 角色路由与用量账本（设置中心 · 角色与费用） */
+.role-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 11px 13px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+}
+.role-card.configured {
+  border-color: color-mix(in srgb, var(--accent) 40%, var(--border));
+  background: var(--surface);
+}
+.role-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.role-title { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.role-title strong { font-size: 13px; font-weight: 620; }
+.role-title small { font-size: 11.5px; color: var(--text-faint); }
+.role-grid {
+  display: grid;
+  grid-template-columns: 1fr 1.2fr .75fr;
+  gap: 8px;
+}
+.role-foot {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+}
+.usage-kpis {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 8px;
+}
+.usage-kpi {
+  padding: 9px 11px;
+  border-radius: 9px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.usage-kpi span { font-size: 11px; color: var(--text-faint); }
+.usage-kpi strong { font-size: 14px; font-family: var(--mono); font-weight: 650; }
+.usage-kpi small { font-size: 10.5px; color: var(--text-dim); font-family: var(--mono); }
+.usage-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  overflow: hidden;
+}
+.usage-table th,
+.usage-table td {
+  padding: 7px 9px;
+  text-align: left;
+  border-bottom: 1px solid var(--border);
+  font-family: var(--mono);
+}
+.usage-table th {
+  background: var(--surface-2);
+  color: var(--text-dim);
+  font-family: var(--sans);
+  font-size: 11.2px;
+  font-weight: 600;
+}
+.usage-table tr:last-child td { border-bottom: 0; }
+.usage-table td.num,
+.usage-table th.num { text-align: right; }
 .field-row { display: flex; gap: 6px; }
 .field-row input { flex: 1; min-width: 0; }
 .model-chips { display: flex; flex-wrap: wrap; gap: 5px; max-height: 110px; overflow-y: auto; padding-top: 4px; }
