@@ -1,0 +1,131 @@
+/* happy · 主题色板与设计令牌（暖白 Paper / 曜石 Obsidian / 星夜 Midnight） */
+
+:root {
+  --font: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI Variable", "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei UI", system-ui, sans-serif;
+  --mono: "JetBrains Mono", "Cascadia Code", "SF Mono", Consolas, "Microsoft YaHei Mono", monospace;
+  --sidebar-w: 264px;
+  --ease: cubic-bezier(.16, 1, .3, 1);
+}
+
+/* 1) 暖白 · Paper（默认：温润纸感、低眩光高可读性） */
+[data-theme="light"] {
+  --shell-bg: #f1efe9;
+  --shell-hover: rgba(24, 24, 23, .055);
+  --shell-active: rgba(24, 24, 23, .09);
+  --stage-bg: #faf9f5;
+  --surface: #ffffff;
+  --surface-2: #f3f1ec;
+  --surface-3: #e8e5de;
+  --code-bg: #f4f2ed;
+  --border: rgba(24, 24, 23, .08);
+  --border-strong: rgba(24, 24, 23, .14);
+  --text: #181817;
+  --text-dim: #57554f;
+  --text-faint: #8c8980;
+  --cta-bg: #181817;
+  --cta-fg: #faf9f5;
+  --accent: #c96442;
+  --accent-soft: rgba(201, 100, 66, .11);
+  --user-bg: #eeece6;
+  --ok: #15803d;
+  --ok-soft: rgba(21, 128, 61, .10);
+  --warn: #b45309;
+  --warn-soft: rgba(180, 83, 9, .11);
+  --danger: #dc2626;
+  --danger-soft: rgba(220, 38, 38, .09);
+  --violet: #6d28d9;
+  --violet-soft: rgba(109, 40, 217, .10);
+  --stage-shadow: 0 1px 3px rgba(20, 20, 18, .04), 0 8px 24px rgba(20, 20, 18, .03);
+  --composer-shadow: 0 6px 28px rgba(20, 20, 18, .06), 0 1px 3px rgba(20, 20, 18, .05);
+  --modal-shadow: 0 24px 72px rgba(20, 20, 18, .18), 0 2px 8px rgba(20, 20, 18, .08);
+  --tk-k: #9333ea;
+  --tk-s: #15803d;
+  --tk-n: #c2410c;
+  --tk-c: #939088;
+  --tk-f: #1d4ed8;
+  --tk-t: #b45309;
+  --tk-p: #0f766e;
+  color-scheme: light;
+}
+
+/* 2) 曜石 · Obsidian（纯净炭黑，Linear / Cursor 质感） */
+[data-theme="dark"] {
+  --shell-bg: #0b0b0d;
+  --shell-hover: rgba(255, 255, 255, .05);
+  --shell-active: rgba(255, 255, 255, .095);
+  --stage-bg: #111114;
+  --surface: #17171c;
+  --surface-2: #1d1d24;
+  --surface-3: #26262f;
+  --code-bg: #0d0d10;
+  --border: rgba(255, 255, 255, .075);
+  --border-strong: rgba(255, 255, 255, .135);
+  --text: #ededf0;
+  --text-dim: #a0a0ab;
+  --text-faint: #676773;
+  --cta-bg: #f2f2f5;
+  --cta-fg: #0e0e11;
+  --accent: #e07a54;
+  --accent-soft: rgba(224, 122, 84, .14);
+  --user-bg: #1f1f26;
+  --ok: #34d399;
+  --ok-soft: rgba(52, 211, 153, .12);
+  --warn: #fbbf24;
+  --warn-soft: rgba(251, 191, 36, .13);
+  --danger: #f87171;
+  --danger-soft: rgba(248, 113, 113, .12);
+  --violet: #c4b5fd;
+  --violet-soft: rgba(196, 181, 253, .13);
+  --stage-shadow: 0 2px 16px rgba(0, 0, 0, .35);
+  --composer-shadow: 0 12px 36px rgba(0, 0, 0, .42), inset 0 1px 0 rgba(255, 255, 255, .04);
+  --modal-shadow: 0 28px 80px rgba(0, 0, 0, .65);
+  --tk-k: #c084fc;
+  --tk-s: #86efac;
+  --tk-n: #fdba74;
+  --tk-c: #636370;
+  --tk-f: #93c5fd;
+  --tk-t: #fcd34d;
+  --tk-p: #5eead4;
+  color-scheme: dark;
+}
+
+/* 3) 星夜 · Midnight（柔和深灰蓝） */
+[data-theme="slate"] {
+  --shell-bg: #0d1117;
+  --shell-hover: rgba(196, 214, 247, .055);
+  --shell-active: rgba(196, 214, 247, .105);
+  --stage-bg: #121821;
+  --surface: #18202c;
+  --surface-2: #1f2938;
+  --surface-3: #283447;
+  --code-bg: #0e131b;
+  --border: rgba(196, 214, 247, .08);
+  --border-strong: rgba(196, 214, 247, .15);
+  --text: #e6edf7;
+  --text-dim: #97a6be;
+  --text-faint: #61718a;
+  --cta-bg: #7aa2f7;
+  --cta-fg: #0b1018;
+  --accent: #7aa2f7;
+  --accent-soft: rgba(122, 162, 247, .14);
+  --user-bg: #1e2838;
+  --ok: #4ade80;
+  --ok-soft: rgba(74, 222, 128, .12);
+  --warn: #fbbf24;
+  --warn-soft: rgba(251, 191, 36, .13);
+  --danger: #f87171;
+  --danger-soft: rgba(248, 113, 113, .12);
+  --violet: #c4b5fd;
+  --violet-soft: rgba(196, 181, 253, .13);
+  --stage-shadow: 0 2px 18px rgba(0, 0, 0, .35);
+  --composer-shadow: 0 12px 36px rgba(0, 0, 0, .4), inset 0 1px 0 rgba(255, 255, 255, .04);
+  --modal-shadow: 0 28px 80px rgba(0, 0, 0, .65);
+  --tk-k: #bb9af7;
+  --tk-s: #9ece6a;
+  --tk-n: #ff9e64;
+  --tk-c: #5f6f87;
+  --tk-f: #7aa2f7;
+  --tk-t: #e0af68;
+  --tk-p: #73daca;
+  color-scheme: dark;
+}

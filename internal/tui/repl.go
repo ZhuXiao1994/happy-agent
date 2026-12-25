@@ -15,6 +15,7 @@ import (
 	"happy-agent/internal/core"
 	"happy-agent/internal/i18n"
 	"happy-agent/internal/logx"
+	"happy-agent/internal/notify"
 	"happy-agent/internal/tui/style"
 )
 
@@ -228,6 +229,32 @@ type ProviderEntry struct {
 // 使 TUI `/model` 优先直接读缓存而非每次都阻塞请求网关。
 type modelCacheSession interface {
 	CachedModels(provider string) ([]string, bool)
+}
+
+// notifySession 是 Session 的可选扩展接口：支持在 REPL 中通过 /notify 查询、修改与测试消息通知。
+type notifySession interface {
+	NotifySettings() notify.Settings
+	SetNotifySettings(s notify.Settings) error
+	TestNotify(ctx context.Context) (string, error)
+}
+
+// TrashSessionInfo 是回收站里一条被软删除会话的展示信息。
+type TrashSessionInfo struct {
+	ID            string
+	Title         string
+	Turns         int
+	Model         string
+	DeletedAt     string
+	ExpiresAt     string
+	RemainingDays int
+}
+
+// trashSession 是 Session 的可选扩展接口：支持 /trash 查看、恢复与彻底清理 30 天回收站。
+type trashSession interface {
+	TrashSessions() []TrashSessionInfo
+	RestoreTrash(prefixes []string) ([]string, error)
+	PurgeTrash(prefixes []string) ([]string, error)
+	EmptyTrash() (int, error)
 }
 
 // ModelStatusInfo 是 /model 命令的展示数据。
@@ -1325,6 +1352,14 @@ func (r *REPL) handleCommand(cmd string) bool {
 		}
 		r.out.Flush()
 
+	case "/notify":
+		r.handleNotify(parts[1:])
+		r.out.Flush()
+
+	case "/trash":
+		r.handleTrash(parts[1:])
+		r.out.Flush()
+
 	case "/pojia":
 		switch arg {
 		case "":
@@ -1359,6 +1394,177 @@ func (r *REPL) handleCommand(cmd string) bool {
 		r.out.Flush()
 	}
 	return false
+}
+
+// handleNotify 处理 /notify 命令（查询/开关/阈值/通道/提示音/测试，docs/design/22 §一）。
+func (r *REPL) handleNotify(fields []string) {
+	ns, ok := r.Sess.(notifySession)
+	if !ok {
+		fmt.Fprintln(r.out, style.FG(style.Muted, i18n.T("notify.unavail")))
+		return
+	}
+	if len(fields) == 0 {
+		st := ns.NotifySettings()
+		fmt.Fprintln(r.out, i18n.Tf("notify.status",
+			onOff(st.Enabled), st.Channel, st.MinSeconds, onOff(st.Sound),
+			onOff(st.OnDone), onOff(st.OnApproval), onOff(st.OnError)))
+		fmt.Fprintln(r.out, style.FG(style.Muted, i18n.T("notify.usage")))
+		return
+	}
+	sub := strings.ToLower(fields[0])
+	switch sub {
+	case "on", "off":
+		st := ns.NotifySettings()
+		st.Enabled = sub == "on"
+		if err := ns.SetNotifySettings(st); err != nil {
+			fmt.Fprintln(r.out, style.FG(style.Error, i18n.Tf("notify.save_failed", err.Error())))
+			return
+		}
+		fmt.Fprintln(r.out, style.FG(style.Accent, i18n.T("notify.saved")))
+	case "min":
+		if len(fields) < 2 {
+			fmt.Fprintln(r.out, i18n.T("notify.usage"))
+			return
+		}
+		sec, err := strconv.Atoi(fields[1])
+		if err != nil || sec < 0 {
+			fmt.Fprintln(r.out, style.FG(style.Error, i18n.Tf("notify.bad_min", fields[1])))
+			return
+		}
+		st := ns.NotifySettings()
+		st.MinSeconds = sec
+		if err := ns.SetNotifySettings(st); err != nil {
+			fmt.Fprintln(r.out, style.FG(style.Error, i18n.Tf("notify.save_failed", err.Error())))
+			return
+		}
+		fmt.Fprintln(r.out, style.FG(style.Accent, i18n.T("notify.saved")))
+	case "channel", "ch":
+		if len(fields) < 2 {
+			fmt.Fprintln(r.out, i18n.T("notify.usage"))
+			return
+		}
+		ch := strings.ToLower(fields[1])
+		if !notify.ValidChannel(ch) {
+			fmt.Fprintln(r.out, style.FG(style.Error, i18n.Tf("notify.bad_channel", fields[1])))
+			return
+		}
+		st := ns.NotifySettings()
+		st.Channel = ch
+		if err := ns.SetNotifySettings(st); err != nil {
+			fmt.Fprintln(r.out, style.FG(style.Error, i18n.Tf("notify.save_failed", err.Error())))
+			return
+		}
+		fmt.Fprintln(r.out, style.FG(style.Accent, i18n.T("notify.saved")))
+	case "sound":
+		if len(fields) < 2 || (strings.ToLower(fields[1]) != "on" && strings.ToLower(fields[1]) != "off") {
+			fmt.Fprintln(r.out, i18n.T("notify.usage"))
+			return
+		}
+		st := ns.NotifySettings()
+		st.Sound = strings.ToLower(fields[1]) == "on"
+		if err := ns.SetNotifySettings(st); err != nil {
+			fmt.Fprintln(r.out, style.FG(style.Error, i18n.Tf("notify.save_failed", err.Error())))
+			return
+		}
+		fmt.Fprintln(r.out, style.FG(style.Accent, i18n.T("notify.saved")))
+	case "test":
+		ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+		defer cancel()
+		ch, err := ns.TestNotify(ctx)
+		if err != nil {
+			fmt.Fprintln(r.out, style.FG(style.Error, i18n.Tf("notify.test_failed", err.Error())))
+			return
+		}
+		fmt.Fprintln(r.out, style.FG(style.Accent, i18n.Tf("notify.test_ok", ch)))
+	default:
+		fmt.Fprintln(r.out, i18n.T("notify.usage"))
+	}
+}
+
+// handleTrash 处理 /trash 命令：查看、恢复、彻底删除或清空 30 天会话回收站。
+func (r *REPL) handleTrash(fields []string) {
+	ts, ok := r.Sess.(trashSession)
+	if !ok {
+		fmt.Fprintln(r.out, style.FG(style.Muted, i18n.T("trash.unavail")))
+		return
+	}
+	sub := "list"
+	if len(fields) > 0 {
+		sub = strings.ToLower(fields[0])
+	}
+	switch sub {
+	case "list", "ls":
+		items := ts.TrashSessions()
+		if len(items) == 0 {
+			fmt.Fprintln(r.out, style.FG(style.Muted, i18n.T("trash.empty")))
+			return
+		}
+		fmt.Fprintln(r.out, style.FG(style.Accent, i18n.Tf("trash.header", len(items))))
+		for i, it := range items {
+			title := it.Title
+			if title == "" {
+				title = i18n.T("sess.untitled")
+			}
+			fmt.Fprintf(r.out, "  %2d. %s  %s  (%s · %s)\n",
+				i+1,
+				style.FG(style.Muted, it.ID),
+				title,
+				i18n.Tf("sess.turns", it.Turns),
+				style.FG(style.Warn, i18n.Tf("trash.days_left", it.RemainingDays)))
+		}
+		fmt.Fprintln(r.out, style.FG(style.Muted, i18n.T("trash.usage")))
+	case "restore", "undo":
+		if len(fields) < 2 {
+			fmt.Fprintln(r.out, i18n.T("trash.usage"))
+			return
+		}
+		restored, err := ts.RestoreTrash(fields[1:])
+		if err != nil && len(restored) == 0 {
+			fmt.Fprintln(r.out, style.FG(style.Error, i18n.Tf("trash.restore_failed", err.Error())))
+			return
+		}
+		if len(restored) == 0 {
+			fmt.Fprintln(r.out, style.FG(style.Muted, i18n.Tf("trash.no_match", strings.Join(fields[1:], ", "))))
+			return
+		}
+		fmt.Fprintln(r.out, style.FG(style.Accent, i18n.Tf("trash.restored", len(restored), strings.Join(restored, ", "))))
+		if err != nil {
+			fmt.Fprintln(r.out, style.FG(style.Warn, i18n.Tf("sess.rm_partial", err.Error())))
+		}
+	case "purge", "rm", "delete":
+		if len(fields) < 2 {
+			fmt.Fprintln(r.out, i18n.T("trash.usage"))
+			return
+		}
+		purged, err := ts.PurgeTrash(fields[1:])
+		if err != nil && len(purged) == 0 {
+			fmt.Fprintln(r.out, style.FG(style.Error, i18n.Tf("trash.purge_failed", err.Error())))
+			return
+		}
+		if len(purged) == 0 {
+			fmt.Fprintln(r.out, style.FG(style.Muted, i18n.Tf("trash.no_match", strings.Join(fields[1:], ", "))))
+			return
+		}
+		fmt.Fprintln(r.out, style.FG(style.Warn, i18n.Tf("trash.purged", len(purged), strings.Join(purged, ", "))))
+	case "empty", "clear":
+		if r.interactive {
+			fmt.Fprint(r.out, style.FG(style.Warn, i18n.T("trash.empty_confirm")))
+			r.out.Flush()
+			var ans string
+			if err := r.readAnswer(&ans); err != nil || strings.ToLower(strings.TrimSpace(ans)) != "yes" {
+				fmt.Fprintln(r.out, style.FG(style.Muted, i18n.T("sess.cancelled")))
+				return
+			}
+		}
+		n, err := ts.EmptyTrash()
+		if err != nil {
+			fmt.Fprintln(r.out, style.FG(style.Error, i18n.Tf("trash.purge_failed", err.Error())))
+			return
+		}
+		fmt.Fprintln(r.out, style.FG(style.Warn, i18n.Tf("trash.emptied", n)))
+	default:
+		fmt.Fprintln(r.out, i18n.T("trash.usage"))
+	}
 }
 
 // handleProvider 处理 /provider 命令（里程碑 180）。

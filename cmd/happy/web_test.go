@@ -4,9 +4,14 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"io/fs"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -15,6 +20,7 @@ import (
 	"happy-agent/internal/core"
 	"happy-agent/internal/homedir"
 	"happy-agent/internal/i18n"
+	"happy-agent/internal/notify"
 	"happy-agent/internal/perm"
 	"happy-agent/internal/session"
 	"happy-agent/internal/tui"
@@ -130,7 +136,16 @@ func TestWebHostDirectAccessCSRFAndHostGuard(t *testing.T) {
 	}
 
 	// 2) 本地回环免授权直连：首页、API、全部静态资源无需 token/cookie 直接 200
-	for _, p := range []string{"/", "/api/state", "/assets/style.css", "/assets/i18n.js", "/assets/md.js", "/assets/app.js"} {
+	for _, p := range []string{
+		"/", "/api/state", "/assets/i18n.js",
+		"/assets/css/tokens.css", "/assets/css/layout.css", "/assets/css/chat.css",
+		"/assets/css/markdown.css", "/assets/css/composer.css", "/assets/css/modals.css",
+		"/assets/js/main.js", "/assets/js/state.js", "/assets/js/bridge.js",
+		"/assets/js/notify.js", "/assets/js/modals.js", "/assets/js/modal-model.js",
+		"/assets/js/modal-settings.js", "/assets/js/modal-trash.js",
+		"/assets/js/sidebar.js", "/assets/js/stream.js", "/assets/js/composer.js",
+		"/assets/js/markdown/highlight.js", "/assets/js/markdown/renderer.js", "/assets/js/markdown/enhancers.js",
+	} {
 		req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:7788"+p, nil)
 		rec := httptest.NewRecorder()
 		handler.ServeHTTP(rec, req)
@@ -716,5 +731,324 @@ func TestWebHostLangSync(t *testing.T) {
 	handler.ServeHTTP(rec2, req2)
 	if rec2.Code != http.StatusOK || h.live.Lang() != "zh" || h.state().Lang != "zh" {
 		t.Fatalf("/api/lang zh 失败: code=%d lang=%q stateLang=%q", rec2.Code, h.live.Lang(), h.state().Lang)
+	}
+}
+
+func TestWebHostNotifyEndpointsAndDedup(t *testing.T) {
+	h := newWebTestHost(t)
+	var saved notify.Settings
+	n := notify.New(notify.DefaultSettings())
+	n.SetWebSuppressed(h.isWebNotifySuppressed)
+	h.live.notifier = n
+	h.live.saveNotify = func(s notify.Settings) error {
+		saved = s
+		return nil
+	}
+	handler := h.handler()
+
+	// 1) POST /api/notify 更新并持久化，同步到 state()
+	req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:7788/api/notify",
+		strings.NewReader(`{"enabled":true,"minSeconds":25,"onDone":true,"onApproval":true,"onError":false,"sound":false,"channel":"flash"}`))
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("/api/notify 失败: code=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if saved.MinSeconds != 25 || saved.Channel != notify.ChannelFlash || saved.Sound || saved.OnError {
+		t.Fatalf("saved notify mismatch: %+v", saved)
+	}
+	if h.state().Notify.MinSeconds != 25 || h.state().Notify.Channel != notify.ChannelFlash {
+		t.Fatalf("state().Notify 未同步: %+v", h.state().Notify)
+	}
+
+	// 2) 非法通道应返回 400
+	badReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:7788/api/notify",
+		strings.NewReader(`{"enabled":true,"channel":"invalid-ch"}`))
+	badRec := httptest.NewRecorder()
+	handler.ServeHTTP(badRec, badReq)
+	if badRec.Code != http.StatusBadRequest {
+		t.Fatalf("非法通道应返回 400，实际 %d", badRec.Code)
+	}
+
+	// 3) POST /api/notify/client + 活跃 SSE 客户端共同决定去重
+	if h.isWebNotifySuppressed() {
+		t.Fatalf("无客户端时不应抑制 OS 通知")
+	}
+	cReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:7788/api/notify/client",
+		strings.NewReader(`{"ready":true}`))
+	cRec := httptest.NewRecorder()
+	handler.ServeHTTP(cRec, cReq)
+	if cRec.Code != http.StatusOK {
+		t.Fatalf("/api/notify/client 失败: %d", cRec.Code)
+	}
+	// 无活跃 SSE 客户端时仍不抑制
+	if h.isWebNotifySuppressed() {
+		t.Fatalf("无活跃 SSE 连接时不应抑制 OS 通知")
+	}
+	// 加入一个活跃 SSE 客户端后应启用去重
+	dummy := &webClient{ch: make(chan []byte, 1), done: make(chan struct{})}
+	h.mu.Lock()
+	h.clients[dummy] = struct{}{}
+	h.mu.Unlock()
+	if !h.isWebNotifySuppressed() {
+		t.Fatalf("活跃 SSE 连接 + ready=true 时应启用去重")
+	}
+}
+
+func TestWebHostTrashLifecycle(t *testing.T) {
+	home := t.TempDir()
+	prevHome := homedir.Get()
+	homedir.Set(home)
+	t.Cleanup(func() { homedir.Set(prevHome) })
+
+	ws := t.TempDir()
+	store := session.NewStore(home, ws)
+	mkChat := func(title string) string {
+		w, err := store.NewSession(ws, "m")
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = w.Append(session.Record{T: "user", Text: title})
+		w.NoteTurn(title)
+		id := w.ID()
+		_ = w.Close()
+		time.Sleep(2 * time.Millisecond)
+		return id
+	}
+	id1 := mkChat("待恢复会话")
+	id2 := mkChat("待清空会话")
+
+	sess := core.NewSession(core.LoopConfig{Model: &recordingWebModel{}, Tools: &noopRunner{}, MaxTurns: 2})
+	live := &liveSession{sess: sess, mode: "default", boundary: "workspace", store: store, wsRoot: ws, sessionID: "trash-web"}
+	h := newWebHost(live)
+	handler := h.handler()
+
+	// 1) 删除两条会话 → 进入回收站
+	for _, id := range []string{id1, id2} {
+		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:7788/api/sessions/delete",
+			strings.NewReader(`{"id":"`+id+`"}`))
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("delete %s failed: %d %s", id, rec.Code, rec.Body.String())
+		}
+	}
+
+	// 2) GET /api/trash 应列出 2 条，且保留天数 = 30
+	reqList := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:7788/api/trash", nil)
+	recList := httptest.NewRecorder()
+	handler.ServeHTTP(recList, reqList)
+	if recList.Code != http.StatusOK {
+		t.Fatalf("/api/trash failed: %d %s", recList.Code, recList.Body.String())
+	}
+	var listResp struct {
+		Items         []webTrashItem `json:"items"`
+		RetentionDays int            `json:"retentionDays"`
+	}
+	if err := json.Unmarshal(recList.Body.Bytes(), &listResp); err != nil {
+		t.Fatal(err)
+	}
+	if len(listResp.Items) != 2 || listResp.RetentionDays != 30 {
+		t.Fatalf("expected 2 trash items & 30d retention, got %+v", listResp)
+	}
+
+	// 3) 恢复 id1
+	reqRestore := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:7788/api/trash/restore",
+		strings.NewReader(`{"id":"`+id1+`"}`))
+	recRestore := httptest.NewRecorder()
+	handler.ServeHTTP(recRestore, reqRestore)
+	if recRestore.Code != http.StatusOK {
+		t.Fatalf("/api/trash/restore failed: %d %s", recRestore.Code, recRestore.Body.String())
+	}
+	if active, _ := store.List(); len(active) != 1 || active[0].ID != id1 {
+		t.Fatalf("id1 should be restored to active list, got %+v", active)
+	}
+
+	// 4) 清空剩余回收站（id2）
+	reqEmpty := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:7788/api/trash/empty", strings.NewReader(`{}`))
+	recEmpty := httptest.NewRecorder()
+	handler.ServeHTTP(recEmpty, reqEmpty)
+	if recEmpty.Code != http.StatusOK {
+		t.Fatalf("/api/trash/empty failed: %d %s", recEmpty.Code, recEmpty.Body.String())
+	}
+	if left, _ := session.ListAllTrash(home); len(left) != 0 {
+		t.Fatalf("trash should be empty after /api/trash/empty, got %d", len(left))
+	}
+}
+
+func TestWebHostProjectDeleteAndTrashLifecycle(t *testing.T) {
+	home := t.TempDir()
+	prevHome := homedir.Get()
+	homedir.Set(home)
+	t.Cleanup(func() { homedir.Set(prevHome) })
+
+	wsMain := filepath.Join(t.TempDir(), "proj-main")
+	wsOther := filepath.Join(t.TempDir(), "proj-other")
+	_ = os.MkdirAll(wsMain, 0o755)
+	_ = os.MkdirAll(wsOther, 0o755)
+
+	stMain := session.NewStore(home, wsMain)
+	_ = stMain.Ensure(wsMain)
+	stOther := session.NewStore(home, wsOther)
+	w, err := stOther.NewSession(wsOther, "m")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = w.Append(session.Record{T: "user", Text: "hello other"})
+	w.NoteTurn("hello other")
+	_ = w.Close()
+
+	sess := core.NewSession(core.LoopConfig{Model: &recordingWebModel{}, Tools: &noopRunner{}, MaxTurns: 2})
+	live := &liveSession{sess: sess, mode: "default", boundary: "workspace", store: stMain, wsRoot: wsMain, sessionID: "proj-trash"}
+	h := newWebHost(live)
+	handler := h.handler()
+
+	// 1) 删除非活跃项目 wsOther → 进入项目回收站
+	body, _ := json.Marshal(map[string]string{"workspace": wsOther})
+	reqDel := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:7788/api/project/delete", bytes.NewReader(body))
+	recDel := httptest.NewRecorder()
+	handler.ServeHTTP(recDel, reqDel)
+	if recDel.Code != http.StatusOK {
+		t.Fatalf("/api/project/delete failed: %d %s", recDel.Code, recDel.Body.String())
+	}
+	var delResp struct {
+		Deleted session.TrashProjectEntry `json:"deleted"`
+	}
+	if err := json.Unmarshal(recDel.Body.Bytes(), &delResp); err != nil {
+		t.Fatal(err)
+	}
+	if delResp.Deleted.ID == "" || delResp.Deleted.Name != "proj-other" {
+		t.Fatalf("unexpected deleted project response: %+v", delResp)
+	}
+
+	// 2) GET /api/trash 应包含该被删项目
+	reqList := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:7788/api/trash", nil)
+	recList := httptest.NewRecorder()
+	handler.ServeHTTP(recList, reqList)
+	var listResp struct {
+		Projects []webTrashProjectItem `json:"projects"`
+	}
+	if err := json.Unmarshal(recList.Body.Bytes(), &listResp); err != nil {
+		t.Fatal(err)
+	}
+	if len(listResp.Projects) != 1 || listResp.Projects[0].ID != delResp.Deleted.ID {
+		t.Fatalf("expected 1 trashed project, got %+v", listResp.Projects)
+	}
+
+	// 3) 此时删除唯一的活跃项目 wsMain 应返回 400
+	bodyMain, _ := json.Marshal(map[string]string{"workspace": wsMain})
+	reqOnly := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:7788/api/project/delete", bytes.NewReader(bodyMain))
+	recOnly := httptest.NewRecorder()
+	handler.ServeHTTP(recOnly, reqOnly)
+	if recOnly.Code != http.StatusBadRequest {
+		t.Fatalf("sole active project delete should return 400, got %d", recOnly.Code)
+	}
+
+	// 4) 恢复项目 wsOther
+	reqRes := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:7788/api/trash/restore",
+		strings.NewReader(`{"kind":"project","id":"`+delResp.Deleted.ID+`"}`))
+	recRes := httptest.NewRecorder()
+	handler.ServeHTTP(recRes, reqRes)
+	if recRes.Code != http.StatusOK {
+		t.Fatalf("/api/trash/restore project failed: %d %s", recRes.Code, recRes.Body.String())
+	}
+	if rw, _ := session.RecentWorkspaces(home, 10); len(rw) != 2 {
+		t.Fatalf("expected 2 workspaces after restore, got %d", len(rw))
+	}
+}
+
+func TestWebVendorIntegrityAndCSP(t *testing.T) {
+	// 1) 解析 webui/vendor/VERSIONS.md 中的 SHA-256 清单
+	manifestBytes, err := webUIFS.ReadFile("webui/vendor/VERSIONS.md")
+	if err != nil {
+		t.Fatalf("missing webui/vendor/VERSIONS.md: %v", err)
+	}
+	expected := map[string]string{}
+	inBlock := false
+	for _, rawLine := range strings.Split(string(manifestBytes), "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "```sha256" {
+			inBlock = true
+			continue
+		}
+		if inBlock && line == "```" {
+			inBlock = false
+			continue
+		}
+		if !inBlock || line == "" {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) != 2 {
+			t.Fatalf("invalid sha256 manifest line: %q", line)
+		}
+		expected[fields[1]] = strings.ToLower(fields[0])
+	}
+	if len(expected) < 4 {
+		t.Fatalf("expected at least 4 vendor entries in VERSIONS.md, got %d", len(expected))
+	}
+
+	// 2) 遍历嵌入的 webui/vendor/ 文件，断言与清单 1:1 匹配且 SHA-256 逐字节吻合
+	seen := map[string]bool{}
+	err = fs.WalkDir(webUIFS, "webui/vendor", func(p string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil || d.IsDir() {
+			return walkErr
+		}
+		rel := strings.TrimPrefix(p, "webui/vendor/")
+		if rel == "VERSIONS.md" {
+			return nil
+		}
+		want, ok := expected[rel]
+		if !ok {
+			t.Errorf("unlisted vendor file embedded: %s", rel)
+			return nil
+		}
+		data, rerr := webUIFS.ReadFile(p)
+		if rerr != nil {
+			return rerr
+		}
+		sum := sha256.Sum256(data)
+		got := hex.EncodeToString(sum[:])
+		if got != want {
+			t.Errorf("vendor SHA-256 mismatch for %s: got %s, want %s", rel, got, want)
+		}
+		seen[rel] = true
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("walk webui/vendor failed: %v", err)
+	}
+	for rel := range expected {
+		if !seen[rel] {
+			t.Errorf("manifest entry missing from embedded webui/vendor/: %s", rel)
+		}
+	}
+
+	// 3) 断言 CSP 响应头与关键 vendor 资源 MIME 类型
+	h := newWebTestHost(t)
+	handler := h.handler()
+	for _, tc := range []struct {
+		path   string
+		ctPart string
+	}{
+		{"/", "text/html"},
+		{"/vendor/marked.esm.js", "javascript"},
+		{"/vendor/purify.es.mjs", "javascript"},
+		{"/vendor/katex/katex.min.js", "javascript"},
+		{"/vendor/katex/katex.min.css", "text/css"},
+	} {
+		req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:7788"+tc.path, nil)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK || rec.Body.Len() == 0 {
+			t.Fatalf("GET %s failed: code=%d len=%d", tc.path, rec.Code, rec.Body.Len())
+		}
+		csp := rec.Header().Get("Content-Security-Policy")
+		if !strings.Contains(csp, "script-src 'self'") || !strings.Contains(csp, "default-src 'self'") {
+			t.Fatalf("GET %s missing strict CSP header, got %q", tc.path, csp)
+		}
+		if ct := strings.ToLower(rec.Header().Get("Content-Type")); !strings.Contains(ct, tc.ctPart) {
+			t.Fatalf("GET %s unexpected Content-Type %q (want contains %q)", tc.path, ct, tc.ctPart)
+		}
 	}
 }

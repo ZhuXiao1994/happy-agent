@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 )
 
@@ -184,8 +185,10 @@ func (g *Gate) CheckCommand(ctx context.Context, cmd string) error {
 	//   - global 边界：无法证明不是系统保护目录 → 询问（Ask，yolo 也不豁免）
 	// 这是安全兜底，宁可多问一次，也不让变量把写入偷渡到系统/临时目录。
 	if !readOnly {
-		for _, p := range EnvVarPaths(cmd) {
-			if err := g.ask(ctx, "Bash", p,
+		if envPaths := EnvVarPaths(cmd); len(envPaths) > 0 {
+			// 同一条命令命中多个变量路径时合并为一次确认，避免连环弹窗。
+			target := strings.Join(envPaths, ", ")
+			if err := g.ask(ctx, "Bash", target,
 				"命令含环境变量路径，真实落点无法静态确认，请在确认前核实", cmd, "medium"); err != nil {
 				return err
 			}

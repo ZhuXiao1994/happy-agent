@@ -42,6 +42,20 @@ type Config struct {
 	// MCPToolBudget 是所有 MCP 工具描述 + schema 的估算 token 总预算（docs/09 §5）。
 	// 0 = 用默认 4000。超预算时把未被提及的工具降级为"首句"省略（T3）。
 	MCPToolBudget int
+
+	// Notify 是跨平台任务完成 / 权限审批阻塞的消息通知配置（docs/design/22 §一）。
+	Notify NotifyConfig
+}
+
+// NotifyConfig 控制任务完成、审批阻塞与异常中断时的跨平台通知行为。
+type NotifyConfig struct {
+	Enabled    bool   // 总开关
+	MinSeconds int    // 完成/出错通知的最短耗时阈值（秒）；审批阻塞恒立即通知
+	OnDone     bool   // 任务完成时通知
+	OnApproval bool   // 等待权限审批时通知
+	OnError    bool   // 执行失败/中断时通知
+	Sound      bool   // 是否带提示音
+	Channel    string // auto | os | terminal | flash | web | off
 }
 
 // MCPServerConfig 是一个 MCP server 的配置。
@@ -200,6 +214,15 @@ func defaults() *Config {
 		MaxBudgetUSD:   0,
 		GoalMaxMinutes: 20,
 		MCPToolBudget:  4000,
+		Notify: NotifyConfig{
+			Enabled:    true,
+			MinSeconds: 10,
+			OnDone:     true,
+			OnApproval: true,
+			OnError:    true,
+			Sound:      true,
+			Channel:    "auto",
+		},
 	}
 }
 
@@ -387,6 +410,24 @@ func setKey(cfg *Config, section, key, val, path string, ln int) error {
 		cfg.ContextBudget = atoiOr(cfg.ContextBudget, val)
 	case "context.mcp_tool_budget_tokens":
 		cfg.MCPToolBudget = atoiOr(cfg.MCPToolBudget, val)
+	case "notify.enabled":
+		cfg.Notify.Enabled = val == "true" || val == "1"
+	case "notify.min_seconds":
+		n := atoiOr(cfg.Notify.MinSeconds, val)
+		if n < 0 {
+			n = 0
+		}
+		cfg.Notify.MinSeconds = n
+	case "notify.on_done":
+		cfg.Notify.OnDone = val == "true" || val == "1"
+	case "notify.on_approval":
+		cfg.Notify.OnApproval = val == "true" || val == "1"
+	case "notify.on_error":
+		cfg.Notify.OnError = val == "true" || val == "1"
+	case "notify.sound":
+		cfg.Notify.Sound = val == "true" || val == "1"
+	case "notify.channel":
+		cfg.Notify.Channel = strings.ToLower(strings.TrimSpace(val))
 	default:
 		return fmt.Errorf("%s:%d 未知配置项 %q（检查拼写）", path, ln, full)
 	}
@@ -405,6 +446,18 @@ func applyEnv(cfg *Config, get Env) {
 	}
 	if v := get("HAPPY_MODE"); v != "" {
 		cfg.Mode = v
+	}
+	if v := get("HAPPY_NOTIFY_ENABLED"); v != "" {
+		low := strings.ToLower(strings.TrimSpace(v))
+		cfg.Notify.Enabled = low == "true" || low == "1" || low == "on"
+	}
+	if v := get("HAPPY_NOTIFY_CHANNEL"); v != "" {
+		cfg.Notify.Channel = strings.ToLower(strings.TrimSpace(v))
+	}
+	if v := get("HAPPY_NOTIFY_MIN_SECONDS"); v != "" {
+		if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil && n >= 0 {
+			cfg.Notify.MinSeconds = n
+		}
 	}
 }
 

@@ -186,6 +186,17 @@ func splitSubcommands(c string) []string {
 	return out
 }
 
+var (
+	// envVarPathRe 匹配"环境变量引用紧跟路径分隔符"或 cmd `%VAR%.ext` 形态。
+	//
+	// 精确锚定"变量后紧跟 / 或 \"，避免两类高频 PowerShell 误报：
+	//   1) 对象属性访问（$_.Value / $blocks.Count / $_.Exception.GetType().Name）
+	//      被误当成"变量 + 文件扩展名"；
+	//   2) 赋值/正则表达式（$m=[regex]::Matches($s,'a/b')）里的 $ 与远处的 /
+	//      被错误拼接成环境变量路径。
+	envVarPathRe = regexp.MustCompile(`(?i)(?:%[A-Za-z_][A-Za-z0-9_]*%(?:[/\\]|\.[A-Za-z0-9]{1,5}\b)|(?:\$env:[A-Za-z_][A-Za-z0-9_]*|\$\{[A-Za-z_][A-Za-z0-9_:]*\}|\$[A-Za-z_][A-Za-z0-9_]*)[/\\])`)
+)
+
 // EnvVarPaths 从命令里提取"含环境变量引用、无法静态展开"的路径 token。
 //
 // 安全缺口（真实发现）：`javac -d "%TEMP%\build"` 里 %TEMP% 会被 shell 展开成
@@ -196,54 +207,78 @@ func splitSubcommands(c string) []string {
 // 这些 token 的真实落点无法在权限判定时确定，必须保守处理（见 pipeline.go）。
 func EnvVarPaths(cmd string) []string {
 	var out []string
+	seen := map[string]struct{}{}
 	for _, sub := range splitSubcommands(cmd) {
 		for _, tok := range splitQuoted(sub) {
 			t := strings.Trim(tok, `"'`)
 			if t == "" {
 				continue
 			}
-			if hasEnvVarRef(t) && looksLikePathToken(t) {
-				out = append(out, t)
+			for _, p := range extractEnvVarPathCandidates(t) {
+				if isSafePwdSelfRef(p) {
+					continue
+				}
+				if _, ok := seen[p]; ok {
+					continue
+				}
+				seen[p] = struct{}{}
+				out = append(out, p)
 			}
 		}
 	}
 	return out
 }
 
-// hasEnvVarRef 判断 token 里是否含环境变量引用。
-func hasEnvVarRef(t string) bool {
-	// cmd：%VAR%
-	if strings.Contains(t, "%") {
-		// 至少要有一对 %...%；单个 % 不算（如 printf 格式串）。
-		if i := strings.Index(t, "%"); i >= 0 {
-			if j := strings.Index(t[i+1:], "%"); j >= 0 {
-				return true
-			}
+// extractEnvVarPathCandidates 从单个 token 中找出所有"环境变量作为路径前缀/片段"的匹配。
+// 对类似 `[System.IO.File]::ReadAllBytes("$PWD\happy.exe")` 的复合表达式，
+// 只截取引号/括号内的真实路径段（如 `$PWD\happy.exe`），便于准确判断 `$PWD` 安全自引用。
+func extractEnvVarPathCandidates(tok string) []string {
+	if !envVarPathRe.MatchString(tok) {
+		return nil
+	}
+	// 去掉外围函数调用包裹（例如 ReadAllBytes($PWD\happy.exe) → $PWD\happy.exe）
+	locs := envVarPathRe.FindAllStringIndex(tok, -1)
+	if len(locs) == 0 {
+		return nil
+	}
+	var out []string
+	for _, loc := range locs {
+		start := loc[0]
+		// 向前吸收已有的相对路径前缀（如 dir\$SUB\file），遇到括号/引号/等号/逗号即停
+		for start > 0 && !strings.ContainsRune(`()[]{},;='"`, rune(tok[start-1])) {
+			start--
+		}
+		end := loc[1]
+		for end < len(tok) && !strings.ContainsRune(`()[]{},;='"`, rune(tok[end])) {
+			end++
+		}
+		cand := strings.Trim(tok[start:end], `"'`)
+		if cand != "" {
+			out = append(out, cand)
 		}
 	}
-	// PowerShell：$env:VAR
-	if strings.Contains(strings.ToLower(t), "$env:") {
-		return true
-	}
-	// bash/PowerShell：$VAR 或 ${VAR}
-	if strings.Contains(t, "$") {
-		return true
-	}
-	return false
+	return out
 }
 
-// looksLikePathToken 判断含变量的 token 是否像路径（而非纯变量引用/字符串）。
-// 只有带路径分隔符或变量后接路径片段的才算，避免把 `$x`、`%PATH%` 单变量误判。
-func looksLikePathToken(t string) bool {
-	// 含路径分隔符（\ 或 /），或含 . 结尾像文件名。
-	if strings.ContainsAny(t, `/\`) {
-		return true
+// isSafePwdSelfRef 判断路径是否为指向当前工作区自身的 `$PWD\...` / `${PWD}/...`（且不含 `..` 逃逸）。
+func isSafePwdSelfRef(p string) bool {
+	low := strings.ToLower(p)
+	var rest string
+	switch {
+	case strings.HasPrefix(low, "$pwd\\"), strings.HasPrefix(low, "$pwd/"):
+		rest = p[len("$pwd")+1:]
+	case strings.HasPrefix(low, "${pwd}\\"), strings.HasPrefix(low, "${pwd}/"):
+		rest = p[len("${pwd}")+1:]
+	default:
+		return false
 	}
-	// `%TEMP%.txt` 这种，含变量且带扩展名。
-	if hasEnvVarRef(t) && looksLikeFileName(t) {
-		return true
+	// 剩余段不能含 ..（如 $PWD\..\secret）或嵌套其他环境变量
+	for _, seg := range strings.FieldsFunc(rest, func(r rune) bool { return r == '/' || r == '\\' }) {
+		if seg == ".." {
+			return false
+		}
 	}
-	return false
+	return !envVarPathRe.MatchString(rest)
 }
 
 // ExtractPaths 从命令里提取可能的文件路径参数（用于边界检查）。
