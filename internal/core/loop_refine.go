@@ -322,6 +322,13 @@ func (s *Session) RunLoopRefine(ctx context.Context, userText string, lcfg LoopR
 		}))
 
 		toolSummary := summarizeRecentTools(s.history.Snapshot(), baseLen, criticMaxToolSummary)
+		if ev := s.Ledger().RenderCriticEvidence(4000); ev != "" {
+			if toolSummary != "" {
+				toolSummary += "\n\n" + ev
+			} else {
+				toolSummary = ev
+			}
+		}
 		criticReq := s.buildCriticRequest(userText, bestDraft, toolSummary, lcfg.Focus, round, maxRounds)
 		cRes, cErr := s.callCritic(loopCtx, criticReq)
 		totalIn += cRes.Usage.InputTokens

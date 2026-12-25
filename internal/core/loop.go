@@ -88,6 +88,7 @@ type Session struct {
 	pendingCompactIn    int
 	pendingCompactOut   int
 	pendingCompactKnown bool
+	ledger              *EvidenceLedger // 阶段二：任务级轻量证据账本
 }
 
 // NewSession 创建会话。
@@ -98,11 +99,25 @@ func NewSession(cfg LoopConfig) *Session {
 	if cfg.OnEvent == nil {
 		cfg.OnEvent = func(Event) {}
 	}
-	return &Session{cfg: cfg, history: NewHistory(), compactor: NewCompactor(), cost: cfg.Cost}
+	return &Session{
+		cfg:       cfg,
+		history:   NewHistory(),
+		compactor: NewCompactor(),
+		cost:      cfg.Cost,
+		ledger:    NewEvidenceLedger(),
+	}
 }
 
 // History 暴露只读历史（测试用）。
 func (s *Session) History() *History { return s.history }
+
+// Ledger 返回当前会话的任务级证据账本（阶段二 & R-06）。
+func (s *Session) Ledger() *EvidenceLedger {
+	if s.ledger == nil {
+		s.ledger = NewEvidenceLedger()
+	}
+	return s.ledger
+}
 
 // SetReasoningEffort 设置思考深度（""/"off"/"low"/"medium"/"high"），下一次请求生效。
 func (s *Session) SetReasoningEffort(level string) { s.cfg.ReasoningEffort = level }
@@ -116,6 +131,7 @@ const defaultTurnMaxDuration = 30 * time.Minute
 
 // Run 处理一条用户消息，推进主循环直到自然完成或触发终止条件（docs/02 §3-4）。
 func (s *Session) Run(ctx context.Context, userText string) TurnResult {
+	s.Ledger().CaptureUserPrompt(userText)
 	s.history.Append(Message{Role: RoleUser, Text: userText, Meta: Meta{Timestamp: now()}})
 	s.emit(turnStartedEvent(s.turn + 1))
 
@@ -255,6 +271,7 @@ func (s *Session) Run(ctx context.Context, userText string) TurnResult {
 		}
 		am := Message{Role: RoleAssistant, Text: res.Text, ToolCalls: res.ToolCalls, Meta: Meta{Timestamp: now(), Model: req.Model}}
 		s.history.Append(am)
+		s.Ledger().ObserveAssistantText(s.turn, res.Text)
 
 		// T8 必须**先于** T1 判断：截断时模型没给 tool_call，
 		// 但它是"话没说完"，不是"任务完成"（docs/02 §5.3）。
@@ -349,6 +366,7 @@ func (s *Session) Run(ctx context.Context, userText string) TurnResult {
 			s.history.Append(Message{Role: RoleTool, ToolResult: &ToolResult{
 				CallID: call.ID, Content: out.Content, IsError: out.IsError,
 			}, Meta: Meta{Timestamp: now()}})
+			s.Ledger().RecordTool(s.turn, call, out)
 			s.emit(toolEndEvent(s.turn, call.ID, call.Name, out.Summary, out.Content, out.IsError))
 
 			// T7：用户选择"拒绝并停止"→ 立即终止整个 turn

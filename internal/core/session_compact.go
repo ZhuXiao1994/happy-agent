@@ -87,6 +87,9 @@ func (s *Session) ensureBudget(ctx context.Context) ([]Message, bool) {
 
 	after := tokensOf(s.history.Snapshot())
 	if changed {
+		s.injectEvidenceAnchor(before)
+		after = tokensOf(s.history.Snapshot())
+		s.Ledger().UpdateCheckpoint("compacted", 0, 0, s.cost, "")
 		// 注意：这是"上下文从 before 压到 after"，不是 API 用量。
 		s.emit(compactedEvent(s.turn, fmt.Sprintf("上下文已压缩：%d → %d token", before, after)))
 	}
@@ -182,6 +185,10 @@ func (s *Session) ForceCompact(ctx context.Context) CompactResult {
 		}
 	}
 
+	if res.Changed {
+		s.injectEvidenceAnchor(before)
+		s.Ledger().UpdateCheckpoint("compacted", 0, 0, s.cost, "")
+	}
 	res.After = tokensOf(s.history.Snapshot())
 	inTok, outTok, known := s.drainCompactUsage()
 	res.SummaryUsage = Usage{InputTokens: inTok, OutputTokens: outTok}
@@ -190,6 +197,66 @@ func (s *Session) ForceCompact(ctx context.Context) CompactResult {
 		s.emit(compactedEvent(s.turn, fmt.Sprintf("上下文已压缩：%d → %d token", before, res.After)))
 	}
 	return res
+}
+
+// injectEvidenceAnchor 在压缩后的历史顶部维护唯一的 <task_evidence> 证据锚点（阶段二）。
+// 摘要不作为已验证证据的唯一来源：原始 TaskSpec、不可变约束、文件版本与验证结果独立锚定，
+// 且按预算受控裁剪，避免把压缩后的历史反推回原大小以上。
+func (s *Session) injectEvidenceAnchor(beforeTokens int) {
+	if !s.Ledger().HasEvidence() {
+		return
+	}
+	briefBytes := 3600
+	if s.cfg.ContextBudget > 0 {
+		// 证据锚点最多占可用上下文的 ~15%（16K≈9.6KB → 约 3000B，32K/64K → 4000B）
+		b := s.cfg.ContextBudget * 60 / 100
+		if b < 1400 {
+			b = 1400
+		}
+		if b > 4400 {
+			b = 4400
+		}
+		briefBytes = b
+	}
+	brief := s.Ledger().RenderBrief(briefBytes)
+	if brief == "" {
+		return
+	}
+	cur := s.history.Snapshot()
+	updated := UpsertEvidenceAnchor(cur, brief)
+	// 若注入完整锚点会使历史比压缩前更大，退回仅保留高优片段（TaskSpec 硬保留）。
+	if beforeTokens > 0 && tokensOf(updated) >= beforeTokens {
+		brief = s.Ledger().RenderBrief(1400)
+		updated = UpsertEvidenceAnchor(cur, brief)
+	}
+	s.history.ReplaceAll(updated)
+}
+
+// UpsertEvidenceAnchor 替换（或插入）位于消息序列顶部的唯一证据锚点消息。
+func UpsertEvidenceAnchor(msgs []Message, brief string) []Message {
+	filtered := make([]Message, 0, len(msgs)+1)
+	for _, m := range msgs {
+		if m.Meta.Origin.Kind == "system" && m.Meta.Origin.Form == "evidence" {
+			continue
+		}
+		filtered = append(filtered, m)
+	}
+	if brief == "" {
+		return Sanitize(filtered)
+	}
+	anchor := Message{
+		Role: RoleUser,
+		Text: brief,
+		Meta: Meta{
+			Timestamp: now(),
+			Synthetic: true,
+			Origin:    Origin{Kind: "system", Form: "evidence"},
+		},
+	}
+	out := make([]Message, 0, len(filtered)+1)
+	out = append(out, anchor)
+	out = append(out, filtered...)
+	return Sanitize(out)
 }
 
 // recordSummaryUsage 将摘要模型消耗记入 CostTracker、会话事件流与待并入本轮的累计量（P1-04）。
@@ -247,7 +314,17 @@ func (s *Session) trySummarize(ctx context.Context, retain int) (string, bool) {
 	if len(head) == 0 {
 		return "", false
 	}
-	sum, usage, hasUsage, err := sm.SummarizeWithUsage(ctx, s.lastSummary, head)
+	prevSummary := s.lastSummary
+	if s.Ledger().HasEvidence() {
+		if brief := s.Ledger().RenderBrief(1800); brief != "" {
+			if prevSummary != "" {
+				prevSummary += "\n\n" + brief
+			} else {
+				prevSummary = brief
+			}
+		}
+	}
+	sum, usage, hasUsage, err := sm.SummarizeWithUsage(ctx, prevSummary, head)
 	// 先记账再校验：即使失败、重试或因"摘要不够小"被丢弃，实际产生的 token 消耗也必须入账（P1-04）。
 	s.recordSummaryUsage(usage, hasUsage)
 	if err != nil || sum == "" {
