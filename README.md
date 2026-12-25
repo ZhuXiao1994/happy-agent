@@ -56,7 +56,7 @@ enabled = false
 | `happy` | 交互模式（欢迎页 + REPL） |
 | `happy --web` / `happy web` | 启动浏览器 Web 前端（支持 `--web=<port>`、`--no-browser`；仅监听 `127.0.0.1`，含项目树、权限菜单、`tok/s` 速度、暖白/曜石/星夜三主题、每条提问与回复独立勾选参与上下文） |
 | `happy "任务"` | 单次任务后退出 |
-| `--mode <m>` | `plan` / `default` / `yolo` / `goal`（非法值会被拒绝） |
+| `--mode <m>` | `plan` / `default` / `yolo` / `goal` / `loop`（非法值会被拒绝） |
 | `--plan` | 等价于 `--mode plan` |
 | `--yolo` | 跳过权限确认（危险命令与越界写仍拦截） |
 | `--workspace <path>` | 指定工作区根（不存在会立即报错） |
@@ -73,7 +73,7 @@ enabled = false
 
 | 命令 | 作用 |
 |---|---|
-| `/mode [plan\|default\|yolo\|goal]` | 切换模式；`/mode goal <判据>` 可直接带判据 |
+| `/mode [plan\|default\|yolo\|goal\|loop]` | 切换模式；`/mode goal <判据>` 可直接带判据，`/mode loop [N] [评审焦点]` 可配迭代上限与焦点 |
 | `/perm [global\|workspace]` | 切换文件边界 |
 | `/pojia [on\|off\|stats]` | 切换破甲 / 查看注入计数 |
 | `/diff` | 列出本会话未回滚的文件改动 |
@@ -94,7 +94,7 @@ enabled = false
 （候选仍列着，用 `↑`/`↓` 选）。别名（`/q`、`/exit`、`/h`）只能精确敲，不参与前缀联想，
 `/help` 里会标出。
 
-## 四个模式
+## 五个模式
 
 | 模式 | 读写 | 询问 | 终止 |
 |---|---|---|---|
@@ -102,6 +102,7 @@ enabled = false
 | `default` | 读写 | 要问 | 自然完成 |
 | `yolo` | 读写 | 不问 | 自然完成 |
 | `goal` | 读写 | 不问 | 判据满足 / 上限 |
+| `loop` | 读写 | 不问 | Critic `PASS` / 上限 |
 
 `goal` 需要给判据，例如：
 
@@ -110,6 +111,12 @@ enabled = false
 ```
 
 模型每轮末输出 `<goal_check>` 判定，harness 据此决定继续或结束。
+
+`loop` 面向质量迭代（Draft → 干净上下文 Critic 评审 → Refine），模型每次初稿或修改后由无工具的干净 Critic 审稿输出 `<loop_review>`，返回 `PASS` 即提前收敛，否则按具体问题继续打磨直至上限（默认 3 轮，上限 10 轮）：
+
+```powershell
+.\happy.exe --mode loop "写一份 Go context 超时传播的设计说明"
+```
 
 ## 工具
 
