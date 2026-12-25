@@ -116,7 +116,7 @@ func round1(v float64) float64 {
 	return math.Round(v*10) / 10
 }
 
-// webEventFromCore 把 core.Event 翻译成前端事件。全部 11 种 Kind 都必须覆盖（web_test 断言）。
+// webEventFromCore 把 core.Event 翻译成前端事件。全部 12 种 Kind 都必须覆盖（web_test 断言）。
 func webEventFromCore(e core.Event) (webEvent, bool) {
 	text := ""
 	if e.Text != nil {
@@ -174,6 +174,19 @@ func webEventFromCore(e core.Event) (webEvent, bool) {
 		return webEvent{"compacted", map[string]any{"summary": text}}, true
 	case core.EvGoalProgress:
 		return webEvent{"goal", map[string]any{"turn": e.Turn, "text": text}}, true
+	case core.EvLoopProgress:
+		if e.Loop == nil {
+			return webEvent{}, false
+		}
+		return webEvent{"loop", map[string]any{
+			"turn":      e.Turn,
+			"phase":     e.Loop.Phase,
+			"round":     e.Loop.Round,
+			"maxRounds": e.Loop.MaxRounds,
+			"verdict":   e.Loop.Verdict,
+			"summary":   e.Loop.Summary,
+			"issues":    nonNil(e.Loop.Issues),
+		}}, true
 	}
 	return webEvent{}, false
 }

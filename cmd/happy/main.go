@@ -575,7 +575,7 @@ func run(args []string) int {
 
 	var approver perm.Approver
 	switch {
-	case yoloArg || cfg.Mode == "yolo" || cfg.Mode == "goal":
+	case yoloArg || cfg.Mode == "yolo" || cfg.Mode == "goal" || cfg.Mode == "loop":
 		approver = tui.AutoApprover{}
 	case single != "" && !interactiveTerminal():
 		approver = tui.DenyApprover{}
@@ -928,6 +928,15 @@ func run(args []string) int {
 				fmt.Fprintf(os.Stderr, "[goal] 完成=%v 结束原因=%s\n", met, res.Reason)
 			}
 			fmt.Fprintf(w, "\n%s\n", statusLine(met))
+		} else if cfg.Mode == "loop" {
+			var refined int
+			res, refined = sess.RunLoopRefine(ctx, single, core.LoopRefineConfig{
+				MaxRounds:   cfg.LoopMaxRounds,
+				MaxDuration: time.Duration(cfg.LoopMaxMinutes) * time.Minute,
+			})
+			if verbose {
+				fmt.Fprintf(os.Stderr, "[loop] 优化轮数=%d 结束原因=%s\n", refined, res.Reason)
+			}
 		} else {
 			res = sess.Run(ctx, single)
 		}
@@ -978,6 +987,7 @@ func run(args []string) int {
 	live := &liveSession{
 		mode: cfg.Mode, boundary: boundaryArg, pojia: pojiaState.Enabled,
 		undo: undo, store: store, goalMaxMinutes: cfg.GoalMaxMinutes,
+		loopMaxRounds: cfg.LoopMaxRounds, loopMaxMinutes: cfg.LoopMaxMinutes,
 		pojiaGuardImpl: pojiaGuardImpl, sessionID: sid, snapDir: snapDir,
 		thinking:    loadThinking(), // /think 跨重启记忆
 		bashChanges: &bashChanges,
@@ -1972,6 +1982,8 @@ func dump(cfg *config.Config, root, boundary string) {
 	fmt.Printf("context.budget: %d\n", cfg.ContextBudget)
 	fmt.Printf("limits.max_budget_usd: %.4f\n", cfg.MaxBudgetUSD)
 	fmt.Printf("limits.goal_max_minutes: %d\n", cfg.GoalMaxMinutes)
+	fmt.Printf("modes.loop.max_rounds: %d\n", cfg.LoopMaxRounds)
+	fmt.Printf("modes.loop.max_minutes: %d\n", cfg.LoopMaxMinutes)
 	fmt.Printf("context.repo_map: %v (budget %d)\n", cfg.RepoMap, cfg.RepoMapBudget)
 	fmt.Printf("context.subagent: %v\n", cfg.Subagent)
 	// 警告：配了命名 provider 却没选默认（里程碑 160）。
@@ -2166,6 +2178,10 @@ func renderEvent(w *bufio.Writer, e core.Event) {
 		if e.Text != nil && e.Text.Delta != "" {
 			fmt.Fprintf(w, "%s\n", e.Text.Delta)
 		}
+	case core.EvLoopProgress:
+		if line := e.Loop.FormatLine(); line != "" {
+			fmt.Fprintf(w, "\n%s\n", line)
+		}
 	case core.EvPojiaInjected:
 		preview := ""
 		if e.Text != nil {
@@ -2200,7 +2216,7 @@ func printHelp() {
 用法:
   happy                 进入交互模式
   happy "任务"          单次任务后退出
-  happy --mode <m>      指定模式: plan | default | yolo | goal
+  happy --mode <m>      指定模式: plan | default | yolo | goal | loop
   happy --plan          等价于 --mode plan（只读）
   happy --yolo          跳过权限确认（越界写与危险命令仍拦截）
   happy --workspace <path>  指定启动工作区（默认当前目录；运行中可用 /cd、/workspace 切换）
@@ -2240,6 +2256,8 @@ func reasonText(r *core.TurnResult) string {
 		return "目标受阻，已停止"
 	case "goal-timeout":
 		return "goal 已达时长上限，停止"
+	case "loop-timeout":
+		return "loop 已达时长上限，停止"
 	case "turn-timeout":
 		return "本轮已运行过久，停止（长任务请用 --mode goal）"
 	case "budget-exceeded":
@@ -2420,10 +2438,10 @@ func ensureDataDir(dir string) error {
 // REPL 的 /mode 和命令行的 --mode 都走这里。
 func validateMode(m string) error {
 	switch m {
-	case "plan", "default", "yolo", "goal":
+	case "plan", "default", "yolo", "goal", "loop":
 		return nil
 	}
-	return fmt.Errorf("未知模式 %q，可用: plan | default | yolo | goal", m)
+	return fmt.Errorf("未知模式 %q，可用: plan | default | yolo | goal | loop", m)
 }
 
 // validBoundary 校验路径边界取值。

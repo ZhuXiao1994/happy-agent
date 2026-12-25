@@ -25,6 +25,7 @@
 |---|---|
 | **代码实际的架构 / 启动链路 / 改哪找哪**（以代码为准，**最常查**） | `docs/acceptance/16-impl-architecture.md` |
 | **Web 前端架构 / HTTP+SSE 契约 / UI 规范与踩坑清单**（`--web` 已实现，**改 Web 必读**） | `docs/design/20-gui-options.md` |
+| **五模式（`plan/default/yolo/goal/loop`）全景参考与待评审优化点**（以代码为准） | `docs/design/24-modes-reference.md` |
 | 定位、目标、成功标准 | `docs/design/00-vision.md` |
 | 早期设计愿景（分层/接口；含未落地设想） | `docs/design/01-architecture.md` |
 | Agent 主循环 / 消息 / 终止条件 | `docs/design/02-agent-loop.md` |

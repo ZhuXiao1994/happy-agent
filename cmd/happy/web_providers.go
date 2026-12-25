@@ -16,18 +16,32 @@ import (
 
 func (h *webHost) handleMode(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Mode string `json:"mode"`
+		Mode       string  `json:"mode"`
+		LoopRounds int     `json:"loopRounds"`
+		LoopFocus  *string `json:"loopFocus"`
 	}
 	if !readJSON(w, r, &req) {
 		return
 	}
-	if err := validateMode(req.Mode); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
-		return
+	if req.Mode != "" {
+		if err := validateMode(req.Mode); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		h.live.SetMode(req.Mode)
 	}
-	h.live.SetMode(req.Mode)
+	if req.LoopRounds > 0 {
+		h.live.SetLoopRounds(req.LoopRounds)
+	}
+	if req.LoopFocus != nil {
+		h.live.SetLoopFocus(*req.LoopFocus)
+	}
 	h.pushState()
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":         true,
+		"mode":       h.live.Mode(),
+		"loopRounds": h.live.LoopRounds(),
+	})
 }
 
 func (h *webHost) handleThink(w http.ResponseWriter, r *http.Request) {

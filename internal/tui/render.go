@@ -103,6 +103,8 @@ func RenderStatus(mode, boundary, pojia, model string, turn, maxTurn int) string
 		segs = append(segs, style.BG(style.Yolo, " yolo "))
 	case "goal":
 		segs = append(segs, style.FG(style.Goal, fmt.Sprintf("🎯%d/%d", turn, maxTurn)))
+	case "loop":
+		segs = append(segs, style.FG(style.Plan, "🔁loop"))
 	}
 	if boundary == "global" {
 		segs = append(segs, style.FG(style.Warn, "·global"))

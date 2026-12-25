@@ -21,6 +21,7 @@ func TestExpandPrefix(t *testing.T) {
 		{"d", "default"},
 		{"y", "yolo"},
 		{"g", "goal"},
+		{"l", "loop"},
 		{"", ""},         // 空参数原样返回
 		{"zz", "zz"},     // 无匹配原样返回（交给合法性检查报错）
 		{"PLAN", "PLAN"}, // 大小写不匹配（调用方已 ToLower）
@@ -49,6 +50,7 @@ func TestREPLModePrefix(t *testing.T) {
 		{"p", "plan"},
 		{"y", "yolo"},
 		{"g", "goal"},
+		{"l", "loop"},
 		{"d", "default"},
 	} {
 		fs := &fakeSession{mode: "default", boundary: "workspace"}

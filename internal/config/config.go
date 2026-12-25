@@ -19,7 +19,7 @@ type Config struct {
 	// DefaultProvider 是默认供应商名（为空则用 Provider）。
 	DefaultProvider string
 
-	Mode      string // plan | default | yolo | goal
+	Mode      string // plan | default | yolo | goal | loop
 	MaxTurns  int
 	MaxOutput int
 	Profile   string
@@ -35,6 +35,9 @@ type Config struct {
 	PriceInPerM  float64 // 每百万输入 token 单价（美元）
 	// GoalMaxMinutes 是 goal 模式的时长上限（分钟），0 用默认 20 分钟
 	GoalMaxMinutes int
+	// LoopMaxRounds / LoopMaxMinutes 是 loop 模式的默认最大优化轮数与时长上限（docs/design/23-loop-mode.md）
+	LoopMaxRounds  int
+	LoopMaxMinutes int
 	PriceOutPerM   float64 // 每百万输出 token 单价（美元）
 
 	// MCP servers（docs/09 §3）
@@ -213,6 +216,8 @@ func defaults() *Config {
 		Subagent:       true,
 		MaxBudgetUSD:   0,
 		GoalMaxMinutes: 20,
+		LoopMaxRounds:  3,
+		LoopMaxMinutes: 20,
 		MCPToolBudget:  4000,
 		Notify: NotifyConfig{
 			Enabled:    true,
@@ -386,6 +391,10 @@ func setKey(cfg *Config, section, key, val, path string, ln int) error {
 		cfg.Provider.ContextSize = atoiOr(cfg.Provider.ContextSize, val)
 	case "modes.mode":
 		cfg.Mode = val
+	case "modes.loop.max_rounds", "limits.loop_max_rounds":
+		cfg.LoopMaxRounds = atoiOr(cfg.LoopMaxRounds, val)
+	case "modes.loop.max_minutes", "limits.loop_max_minutes":
+		cfg.LoopMaxMinutes = atoiOr(cfg.LoopMaxMinutes, val)
 	case "limits.max_turns":
 		cfg.MaxTurns = atoiOr(cfg.MaxTurns, val)
 	case "limits.goal_max_minutes":

@@ -17,6 +17,7 @@ const (
 	EvPojiaInjected // 破甲注入（docs/11 §8）
 	EvCompacted     // 上下文已压缩（docs/04 §3）
 	EvGoalProgress  // goal 模式每轮进度（docs/14 §4.3 M13）
+	EvLoopProgress  // loop 模式每轮审稿与打磨进度（docs/design/23-loop-mode.md）
 )
 
 // Event 是 core -> UI 的单向事件。UI 只读不改。
@@ -28,6 +29,7 @@ type Event struct {
 	ToolStart *ToolStartInfo
 	ToolEnd   *ToolEndInfo
 	Usage     *UsageInfo
+	Loop      *LoopProgressInfo
 	Finished  *TurnResult
 	Err       error
 }
@@ -61,6 +63,16 @@ type UsageInfo struct {
 	InputTokens  int
 	OutputTokens int
 	CacheHit     bool
+}
+
+// LoopProgressInfo 描述 loop 模式一轮审稿与打磨的进度（docs/design/23-loop-mode.md）。
+type LoopProgressInfo struct {
+	Phase     string   // "reviewing" | "revise" | "pass" | "max_rounds" | "timeout" | "canceled"
+	Round     int      // 当前审稿/优化轮次（1-based）
+	MaxRounds int      // 允许的最大优化轮数
+	Verdict   string   // "PASS" | "REVISE" | ""
+	Summary   string   // 本轮审稿一句话结论
+	Issues    []string // REVISE 时的具体改进清单
 }
 
 // TurnResult 描述一轮结束的原因。
@@ -153,6 +165,11 @@ func pojiaInjectedEvent(turn int, text string) Event {
 // goalProgressEvent 报告 goal 每轮进度。
 func goalProgressEvent(turn int, text string) Event {
 	return Event{Kind: EvGoalProgress, Turn: turn, Text: &TextDelta{Delta: text}}
+}
+
+// loopProgressEvent 报告 loop 每轮审稿与打磨进度。
+func loopProgressEvent(turn int, info *LoopProgressInfo) Event {
+	return Event{Kind: EvLoopProgress, Turn: turn, Loop: info}
 }
 
 // turnStartedEvent 报告一轮开始。携带的是**即将开始**的轮次号。

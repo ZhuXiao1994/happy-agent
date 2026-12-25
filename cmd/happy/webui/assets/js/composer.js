@@ -195,6 +195,19 @@ export function bindComposerEvents() {
     };
   });
 
+  if (el.loopRoundsBtn) {
+    const cycle = [2, 3, 5];
+    el.loopRoundsBtn.onclick = async () => {
+      const cur = Number(store.appState.loopRounds) || 3;
+      const idx = cycle.indexOf(cur);
+      const next = cycle[(idx + 1) % cycle.length];
+      try {
+        await bridge.post('/api/mode', { mode: 'loop', loopRounds: next });
+        toast(t('loop.roundsSwitched', { n: next }));
+      } catch (e) { toast(e.message, 'err'); }
+    };
+  }
+
   el.permBtn.onclick = (e) => {
     e.stopPropagation();
     const willOpen = el.permMenu.classList.contains('hidden');

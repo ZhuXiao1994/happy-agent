@@ -89,6 +89,8 @@ func renderBottomBar(d statusData) string {
 		segs = append(segs, style.BG(style.Yolo, " yolo "))
 	case "goal":
 		segs = append(segs, style.FG(style.Goal, "🎯goal"))
+	case "loop":
+		segs = append(segs, style.FG(style.Plan, "🔁loop"))
 	}
 
 	// 思考深度
@@ -169,6 +171,8 @@ func barSegments(d statusData) (identity, metrics []string) {
 		identity = append(identity, style.BG(style.Yolo, " yolo "))
 	case "goal":
 		identity = append(identity, style.FG(style.Goal, "🎯goal"))
+	case "loop":
+		identity = append(identity, style.FG(style.Plan, "🔁loop"))
 	}
 	if d.Thinking != "" {
 		identity = append(identity, style.FG(style.Muted, i18n.T("status.thinking")+":")+style.FG(style.Goal, d.Thinking))

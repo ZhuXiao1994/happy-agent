@@ -56,9 +56,9 @@ func newWebTestHost(t *testing.T) *webHost {
 	return newWebHost(live)
 }
 
-// TestWebEventFromCoreCoversAll11Kinds 断言全部 11 种 core.EventKind 在 Web 渲染路径都有非空输出，
+// TestWebEventFromCoreCoversAll12Kinds 断言全部 12 种 core.EventKind 在 Web 渲染路径都有非空输出，
 // 且破甲注入事件不会把文本推给前端（docs/design/20 §0.6 & §7）。
-func TestWebEventFromCoreCoversAll11Kinds(t *testing.T) {
+func TestWebEventFromCoreCoversAll12Kinds(t *testing.T) {
 	samples := []struct {
 		kind core.EventKind
 		ev   core.Event
@@ -75,9 +75,12 @@ func TestWebEventFromCoreCoversAll11Kinds(t *testing.T) {
 		{core.EvPojiaInjected, core.Event{Kind: core.EvPojiaInjected, Turn: 1, Text: &core.TextDelta{Delta: "SENSITIVE-GUARD-TEXT"}}, "pojia"},
 		{core.EvCompacted, core.Event{Kind: core.EvCompacted, Turn: 1, Text: &core.TextDelta{Delta: "摘要"}}, "compacted"},
 		{core.EvGoalProgress, core.Event{Kind: core.EvGoalProgress, Turn: 2, Text: &core.TextDelta{Delta: "进行中"}}, "goal"},
+		{core.EvLoopProgress, core.Event{Kind: core.EvLoopProgress, Turn: 3, Loop: &core.LoopProgressInfo{
+			Phase: "revise", Round: 1, MaxRounds: 3, Verdict: "REVISE", Summary: "缺边界", Issues: []string{"补充边界"},
+		}}, "loop"},
 	}
-	if len(samples) != 11 {
-		t.Fatalf("期望覆盖全部 11 种事件，当前样本数 %d", len(samples))
+	if len(samples) != 12 {
+		t.Fatalf("期望覆盖全部 12 种事件，当前样本数 %d", len(samples))
 	}
 	for _, s := range samples {
 		got, ok := webEventFromCore(s.ev)
@@ -1050,5 +1053,33 @@ func TestWebVendorIntegrityAndCSP(t *testing.T) {
 		if ct := strings.ToLower(rec.Header().Get("Content-Type")); !strings.Contains(ct, tc.ctPart) {
 			t.Fatalf("GET %s unexpected Content-Type %q (want contains %q)", tc.path, ct, tc.ctPart)
 		}
+	}
+}
+
+func TestWebLoopModeAPI(t *testing.T) {
+	h := newWebTestHost(t)
+	handler := h.handler()
+
+	// 1) 切换到 loop 模式并设定轮数为 5
+	req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:7788/api/mode", strings.NewReader(`{"mode":"loop","loopRounds":5}`))
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /api/mode loop 失败: code=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// 2) 查询 /api/state 应返回 mode="loop" 与 loopRounds=5
+	req2 := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:7788/api/state", nil)
+	rec2 := httptest.NewRecorder()
+	handler.ServeHTTP(rec2, req2)
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("GET /api/state 失败: code=%d", rec2.Code)
+	}
+	var st webState
+	if err := json.Unmarshal(rec2.Body.Bytes(), &st); err != nil {
+		t.Fatalf("unmarshal state 失败: %v", err)
+	}
+	if st.Mode != "loop" || st.LoopRounds != 5 {
+		t.Fatalf("期望 mode=loop loopRounds=5，实得 mode=%q loopRounds=%d", st.Mode, st.LoopRounds)
 	}
 }
