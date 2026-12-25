@@ -73,6 +73,7 @@ docs/
 | [15-acceptance.md](acceptance/15-acceptance.md) | **验收报告**：功能/安全/可靠性/性能的核查记录与已知缺口 |
 | [16-impl-architecture.md](acceptance/16-impl-architecture.md) | **实现架构与入口手册（代码为准）**：真实包结构、启动链路、调用关系、改哪找哪 |
 | [17-performance-baseline.md](acceptance/17-performance-baseline.md) | **性能基线**：context 热路径 benchmark 实测耗时/分配，供改动对比 |
+| [26-v1.8-v1.11-pending-acceptance.md](acceptance/26-v1.8-v1.11-pending-acceptance.md) | ⏳ **v1.8–v1.11 四阶段工程提升待人工验收清单**：自动门禁已过，作者日常使用中逐步验收 |
 | [compaction-vs-dsh.md](acceptance/compaction-vs-dsh.md) | 上下文压缩实现与 DSH 的对比记录 |
 ## 技术栈一览
 

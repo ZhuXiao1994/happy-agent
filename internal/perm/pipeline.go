@@ -59,19 +59,27 @@ const (
 	ModeLoop    Mode = "loop"
 )
 
+// ApprovalLevel 是批准策略正交维度（阶段四，与工作流模式解耦）。
+type ApprovalLevel string
+
+const (
+	LevelReadOnly ApprovalLevel = "read-only"
+	LevelAsk      ApprovalLevel = "ask"
+	LevelAuto     ApprovalLevel = "auto"
+)
+
 // Gate 把守卫、模式、审批统一成一次判定。
 //
-// 里程碑 206：mode 必须**在运行时可变**——之前它是启动时按 cfg.Mode 定死的字段，
-// /mode 切换只重建了 core.Session（工具集过滤用的是新模式），却没动这里，
-// 于是 plan 模式下写命令仍走 default 的询问逻辑（用户实测：plan 里弹权限框），
-// 反向切换则会一直按 plan 拒绝写。字段改为私有 + 带锁读写：判定发生在工具
-// goroutine，切换发生在 REPL goroutine。
+// 里程碑 206：mode 必须**在运行时可变**；
+// 阶段四扩展：支持独立的 approvalLevel 覆盖（如 read-only + loop 或 ask + goal），
+// 未显式覆盖时自动由 Mode 推导，100% 兼容原有五模式预设。
 type Gate struct {
 	Guard *Guard
 
-	mu       sync.RWMutex
-	mode     Mode
-	approver Approver
+	mu            sync.RWMutex
+	mode          Mode
+	approvalLevel ApprovalLevel // 空表示由 mode 推导
+	approver      Approver
 }
 
 // NewGate 创建判定器。
@@ -113,19 +121,61 @@ func (g *Gate) Mode() Mode {
 }
 
 // SetMode 更新运行模式（/mode 切换时调用，并发安全）。
+// 切换预设模式时清除独立的 approvalLevel 覆盖，恢复预设展开语义。
 func (g *Gate) SetMode(m Mode) {
 	if g == nil {
 		return
 	}
 	g.mu.Lock()
 	g.mode = m
+	g.approvalLevel = ""
 	g.mu.Unlock()
+}
+
+// SetApprovalLevel 显式覆盖批准档位（read-only / ask / auto），用于高级正交组合（阶段四）。
+// 同步维护 Guard.ReadOnly 状态，不改变 Boundary 与硬拒绝/必须批准底线。
+func (g *Gate) SetApprovalLevel(level ApprovalLevel) {
+	if g == nil {
+		return
+	}
+	g.mu.Lock()
+	g.approvalLevel = level
+	g.mu.Unlock()
+	if g.Guard != nil {
+		g.Guard.SetReadOnly(level == LevelReadOnly)
+	}
+}
+
+// ApprovalLevel 返回当前生效的批准档位（优先显式覆盖，否则由 Mode 推导）。
+func (g *Gate) ApprovalLevel() ApprovalLevel {
+	if g == nil {
+		return LevelAsk
+	}
+	g.mu.RLock()
+	lvl := g.approvalLevel
+	m := g.mode
+	g.mu.RUnlock()
+	if lvl != "" {
+		return lvl
+	}
+	switch m {
+	case ModePlan:
+		return LevelReadOnly
+	case ModeYolo, ModeGoal, ModeLoop:
+		return LevelAuto
+	default:
+		return LevelAsk
+	}
+}
+
+func (g *Gate) isReadOnly() bool {
+	return g.ApprovalLevel() == LevelReadOnly
 }
 
 // CheckWrite 判定一次写入。返回 nil 表示允许；非 nil 表示拒绝原因。
 func (g *Gate) CheckWrite(ctx context.Context, tool, path, preview string) error {
-	if g.Mode() == ModePlan {
-		return fmt.Errorf("当前处于 plan 模式（只读），不能修改文件；如需写入，请让用户先切到 default（/mode default）")
+	if g.isReadOnly() {
+		return fmt.Errorf("当前处于只读权限档位（plan / read-only），不能修改文件；如需写入，请切换权限或模式")
 	}
 	d := g.Guard.Write(path)
 	switch d {
@@ -152,11 +202,11 @@ func (g *Gate) CheckWrite(ctx context.Context, tool, path, preview string) error
 
 // CheckCommand 判定一条命令。
 func (g *Gate) CheckCommand(ctx context.Context, cmd string) error {
-	if g.Mode() == ModePlan {
-		// plan 模式放行只读命令：聚合查询（统计行数/大小/匹配数）用一条 shell
+	if g.isReadOnly() {
+		// 只读档位放行白名单只读命令：聚合查询（统计行数/大小/匹配数）用一条 shell
 		// 命令远快于逐个 Read，而理解类任务恰恰需要它（docs/14 §1.1③）。
 		if !IsReadOnlyCommand(cmd) {
-			return fmt.Errorf("当前处于 plan 模式（只读），不执行会改变状态的命令；如需执行，请让用户先切到 default（/mode default）")
+			return fmt.Errorf("当前处于只读权限档位（plan / read-only），不执行会改变状态的命令；如需执行，请切换权限或模式")
 		}
 		// 只读命令仍要过硬 Deny 检查与边界检查
 		if dec := AnalyzeCommand(cmd); dec.Decision == Deny {
@@ -270,11 +320,10 @@ func (g *Gate) CheckCommand(ctx context.Context, cmd string) error {
 // 给出的兜底原因。只有这种情况才属于"普通写命令、按规格可放行"。
 const confirmReasonDefault = "命令执行需确认"
 
-// isAutoMode 报告当前模式是否处于自动放行档（仅对 TierAutoApprovable 生效，
+// isAutoMode 报告当前是否处于自动放行档（仅对 TierAutoApprovable 生效，
 // 永不跳过 TierHardDeny 或 TierMustApprove）。
 func (g *Gate) isAutoMode() bool {
-	m := g.Mode()
-	return m == ModeYolo || m == ModeGoal || m == ModeLoop
+	return g.ApprovalLevel() == LevelAuto
 }
 
 // askTier 按三类权限决策统一执行审批逻辑（R-01）：
@@ -347,8 +396,8 @@ var ErrUserStop = errors.New("用户拒绝并停止")
 //   - 其余任何模式（含 default / yolo / goal / loop）：属于 TierMustApprove，
 //     必须经过人工确认，绝不因 auto/yolo 档位而静默跳过。
 func (g *Gate) CheckForeignTool(ctx context.Context, tool, target, preview string) error {
-	if g.Mode() == ModePlan {
-		return fmt.Errorf("当前处于 plan 模式（只读），不执行副作用未知的外部工具：%s", tool)
+	if g.isReadOnly() {
+		return fmt.Errorf("当前处于只读权限档位（plan / read-only），不执行副作用未知的外部工具：%s", tool)
 	}
 	return g.askTier(ctx, TierMustApprove, tool, target,
 		"外部工具（MCP）：行为由外部进程决定，无法预先判断副作用", preview, "high")

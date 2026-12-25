@@ -94,8 +94,9 @@ type Session struct {
 	pendingCompactIn    int
 	pendingCompactOut   int
 	pendingCompactKnown bool
-	ledger              *EvidenceLedger // 阶段二：任务级轻量证据账本
-	usageLedger         *UsageLedger    // 阶段三：统一模型调用与成本计量账本
+	ledger              *EvidenceLedger    // 阶段二：任务级轻量证据账本
+	usageLedger         *UsageLedger       // 阶段三：统一模型调用与成本计量账本
+	reviewHistory       []LoopReviewRecord // 阶段四：Critic 审稿历史回放
 }
 
 // NewSession 创建会话。
