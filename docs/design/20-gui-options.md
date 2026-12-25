@@ -57,7 +57,7 @@ flowchart TB
 > **三条独立渲染路径（改事件展示时须同步检查）**：
 > ① 单次任务 `cmd/happy/main.go:renderEvent`；
 > ② TUI REPL `internal/tui/repl.go:EventSink`；
-> ③ Web 宿主 `cmd/happy/web_sse.go:webEventFromCore`（由 `TestWebEventFromCoreCoversAll11Kinds` 锁定覆盖全部 11 种 `core.EventKind`）。
+> ③ Web 宿主 `cmd/happy/web_sse.go:webEventFromCore`（由 `TestWebEventFromCoreCoversAll12Kinds` 锁定覆盖全部 12 种 `core.EventKind`）。
 
 ---
 
@@ -72,7 +72,7 @@ flowchart TB
 | `GET /` | 回环 Host | — | 直接返回 `webui/index.html`（无需授权参数） |
 | `GET /assets/*` & `GET /vendor/*` | 回环 Host | — | 嵌入式静态文件（`css/`、`js/`、`js/markdown/`、`vendor/`，附严格 CSP 与 `.mjs`/`.woff2` MIME） |
 | `GET /api/events` | `auth` | — | SSE 流：首帧 `hello{running, approvals}` → 重放本轮 `turnBuf` → 实时推送事件 + 20s 心跳 |
-| `GET /api/state` | `auth` | — | 返回 `webState`（工作区、分支、模型、模式、边界、思考深度、破甲、token、`tokPerSec`、统计等） |
+| `GET /api/state` | `auth` | — | 返回 `webState`（工作区、分支、模型、模式、边界、思考深度、破甲、`loopRounds`/`loopCheck`、`usage` 账本汇总、token、`tokPerSec`、统计等） |
 | `GET /api/history` | `auth` | — | 返回 `rounds: [{id, user, assistant, userInContext, assistantInContext}]` + 兼容 `lines` |
 | `POST /api/send` | `auth` | `{"text": "..."}` | 启动一轮 `liveSession.Run`（默认提问与回复均参与上下文） |
 | `POST /api/context` | `auth` + `idle` | `{"id":"r1","target":"user\|assistant\|both","inContext":false}` | 独立开关某条提问或回复的上下文参与状态，立即重建 `core.History` 并返回最新 `contextTokens` |
@@ -83,22 +83,24 @@ flowchart TB
 
 | 方法与路径 | 约束 | 请求体 | 对应 `liveSession` 能力 |
 |---|---|---|---|
-| `POST /api/mode` | `auth` + `idle` | `{"mode":"plan\|default\|yolo\|goal"}` | `SetMode`（同步 Gate/Guard 并重建会话） |
+| `POST /api/mode` | `auth` + `idle` | `{"mode":"plan\|default\|yolo\|goal\|loop","loopRounds?":3,"loopFocus?":"...","loopCheck?":"go test ./..."}` | `SetMode`（同步 Gate/Guard 并重建会话）+ Loop 轮数/焦点/客观校验命令 |
 | `POST /api/boundary` | `auth` + `idle` | `{"boundary":"workspace\|global"}` | `SetBoundary`（权限范围：当前目录 / 所有目录） |
 | `POST /api/think` | `auth` | `{"level":"off\|low\|medium\|high\|max"}` | `SetThinking`（下轮生效，持久化） |
 | `POST /api/lang` | `auth` | `{"lang":"zh\|en"}` | `SetLang`（与 TUI 共用 `~/.happy/lang` 持久化，实时切换中/英文） |
 | `POST /api/notify` / `/api/notify/test` / `/api/notify/client` | `auth` | `notify.Settings` / `{}` / `{"ready":bool}` | 跨平台通知配置保存、测试发送、Web Notification 去重状态上报 |
 | `POST /api/pojia` | `auth` + `idle` | `{"on":true\|false}` | `SetPojia` |
-| `GET /api/providers` | `auth` | — | `ProviderList`（含 `keyEnv`/`hasKey` 及本地缓存 `models`/`modelsCached`，**严格脱敏，绝不下发 `APIKey`**） |
+| `GET /api/providers` | `auth` | — | `ProviderList`（含 `keyEnv`/`hasKey`、独立费率 `price*PerM` 及本地缓存 `models`/`modelsCached`，**严格脱敏，绝不下发 `APIKey`**） |
 | `POST /api/provider` | `auth` + `idle` | `{"name":"..."}` | `SwitchModel` |
-| `POST /api/providers/add` | `auth` + `idle` | `{"name","baseURL","model","apiKey?","keyEnv?","contextSize?","models?"}` | `AddProvider`（写入 `~/.happy/config.toml` 与 `~/.happy/models-cache.json`） |
-| `POST /api/providers/update` | `auth` + `idle` | `{"name","baseURL?","model?","apiKey?","keyEnv?","contextSize?","models?"}` | `UpdateProvider`（非空字段生效，同步更新模型缓存） |
+| `POST /api/providers/add` | `auth` + `idle` | `{"name","baseURL","model","apiKey?","keyEnv?","contextSize?","priceInPerM?","priceOutPerM?","priceCacheReadPerM?","models?"}` | `AddProvider`（写入 `~/.happy/config.toml` 与 `~/.happy/models-cache.json`） |
+| `POST /api/providers/update` | `auth` + `idle` | `{"name","baseURL?","model?","apiKey?","keyEnv?","contextSize?","priceInPerM?","priceOutPerM?","priceCacheReadPerM?","models?"}` | `UpdateProvider`（非空字段生效；费率字段显式传入时允许清零，同步更新模型缓存） |
 | `POST /api/providers/delete` | `auth` + `idle` | `{"name":"..."}` | `RemoveProvider`（拒绝删除当前活跃供应商，清理对应模型缓存） |
 | `POST /api/providers/disable` | `auth` + `idle` | `{"name":"...","disabled":true\|false}` | `SetProviderDisabled` |
 | `POST /api/providers/default` | `auth` + `idle` | `{"name":"..."}` | `SetDefaultProvider` |
 | `POST /api/providers/models` | `auth` | `{"baseURL","apiKey?","keyEnv?"}` | `FetchModels`（设置表单内探测可用模型列表并落盘缓存） |
 | `GET /api/models` | `auth` | `?provider=<name>&refresh=0\|1` | 默认只读 `~/.happy/models-cache.json`（零网络延迟）；传 `refresh=1` 才向网关刷新并更新缓存 |
 | `POST /api/model` | `auth` + `idle` | `{"provider?":"...","model":"..."}` | `SwitchModel`（若跨供应商）+ `SetModel`（支持在模型弹窗内点供应商预览缓存、点模型一步切换） |
+| `GET /api/roles` / `POST /api/roles` | `auth` (+ `idle`) | `{"role":"explore\|summarizer\|judge","provider","model","thinking"}` | 读取 / 保存 `[roles.*]` 按角色模型路由（留空恢复跟随主模型），立即生效 |
+| `GET /api/usage` | `auth` | — | 返回 `UsageLedger.TaskSummary("")`（全阶段总调用、输入/输出/缓存命中、确认费用、按角色分栏与错误分栏） |
 
 ### 3.3 项目树、会话与工具
 
@@ -138,6 +140,7 @@ flowchart TB
 | `pojia` | `EvPojiaInjected` | `turn` | **只报事件，绝不向前端传破甲注入文本** |
 | `compacted` | `EvCompacted` | `summary` | 压缩通知 |
 | `goal` | `EvGoalProgress` | `turn`, `text` | goal 进度 |
+| `loop` | `EvLoopProgress` | `turn`, `phase`, `round`, `maxRounds`, `verdict`, `verified`, `summary`, `issues` | loop 独立审稿与 `check+judge` 四态进度 |
 | `error` | `EvError` | `message` | 错误提示 |
 | `approval` / `approval_done` | `Approve` | `id`, `tool`, `target`, `reason`, `preview`, `risk` | 异步权限审批弹窗（支持 `Y/A/N/S` 快捷键） |
 | `reset` / `toast` | 会话切换 / 提示 | — / `level`, `text` | 重新加载历史与项目树 / 轻提示 |
@@ -175,10 +178,10 @@ flowchart TB
    - Web 端 `/` 仅保留 **3 个**对话内动作：`/compact`、`/undo`、`/export`。
    - **不要**把 CLI 命令（`/provider`、`/cd`、`/workspace`、`/model`、`/mode`、`/new`、`/help`、`/perm`、`/think`、`/pojia`、`/mcp`、`/theme`）重新塞回 Web `/` 列表。
 3. **「设置」与「对话工具栏」分工**：
-   - 「设置」弹窗（左下角 `设置` / `Ctrl+,`）只放 **3 个标签页**：`供应商与模型`、`MCP 服务`、`界面外观（主题 + 语言）`。
+   - 「设置」弹窗（左下角 `设置` / `Ctrl+,`）放 **4 个标签页**：`供应商与模型`（含独立费率）、`角色与费用`（`[roles.*]` 路由 + `UsageLedger` 费用账本）、`MCP 服务`、`外观与通知`。
    - **文件权限范围、推理思考深度、破甲护栏**只在对话界面操作，**不要**再放进设置弹窗。
 4. **运行模式按钮（Mode）**：
-   - 底部 4 个模式按钮文案**固定使用英文**：`Plan` / `Default` / `YOLO` / `Goal`，鼠标悬浮提示（`title`）随当前语言切换（`data-i18n-title="mode.*.tip"`）。
+   - 底部 5 个模式按钮文案**固定使用英文**：`Plan` / `Default` / `YOLO` / `Goal` / `Loop`，鼠标悬浮提示（`title`）随当前语言切换（`data-i18n-title="mode.*.tip"`）；选中 `Loop` 时旁侧显示 `×3` 配置浮层入口（最大轮数 + 可选 `--check` 命令），不增加底栏行高或折行。
 5. **模型选择弹窗（`openModelModal`）**：
    - 点击供应商只切换下方展示的**缓存模型列表**，**不关闭弹窗、不发实时网络请求**；点击模型后经 `POST /api/model`（带 `{provider, model}`）一步切换并关闭弹窗。
    - 底部保持干净，**不要**加"去设置管理供应商"之类的大按钮。

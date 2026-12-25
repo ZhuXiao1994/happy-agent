@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -97,6 +98,53 @@ func SaveNotify(path string, n NotifyConfig) error {
 		`channel = "` + ch + `"`,
 	}
 	lines = replaceOrAppendSection(lines, "notify", block)
+	return writeFileAtomic(path, strings.Join(lines, "\n"))
+}
+
+// SaveRole 将 [roles.<role>] 段写入配置文件（provider / model / thinking），
+// 若三个字段均为空则移除该段以恢复回落主模型，同时保留文件其它段落与注释。
+func SaveRole(path, role string, rc RoleConfig) error {
+	role = strings.ToLower(strings.TrimSpace(role))
+	switch role {
+	case "main", "explore", "summarizer", "judge":
+	default:
+		return fmt.Errorf("未知角色 %q（可用: main | explore | summarizer | judge）", role)
+	}
+	orig, err := os.ReadFile(path)
+	if err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	lines := splitLines(string(orig))
+	target := "roles." + role
+
+	prov := strings.TrimSpace(rc.Provider)
+	mod := strings.TrimSpace(rc.Model)
+	th := strings.ToLower(strings.TrimSpace(rc.Thinking))
+
+	if prov == "" && mod == "" && th == "" {
+		start, end, ok := findSection(lines, target)
+		if !ok {
+			return nil
+		}
+		for end < len(lines) && strings.TrimSpace(lines[end]) == "" {
+			end++
+		}
+		out := append([]string{}, lines[:start]...)
+		out = append(out, lines[end:]...)
+		return writeFileAtomic(path, strings.Join(out, "\n"))
+	}
+
+	block := []string{"[" + target + "]"}
+	if prov != "" {
+		block = append(block, `provider = "`+prov+`"`)
+	}
+	if mod != "" {
+		block = append(block, `model = "`+mod+`"`)
+	}
+	if th != "" {
+		block = append(block, `thinking = "`+th+`"`)
+	}
+	lines = replaceOrAppendSection(lines, target, block)
 	return writeFileAtomic(path, strings.Join(lines, "\n"))
 }
 
@@ -201,6 +249,18 @@ func renderProviderBlock(p ProviderConfig) []string {
 	}
 	if p.APIKey != "" {
 		b = append(b, `api_key = "`+p.APIKey+`"`)
+	}
+	if p.ContextSize > 0 {
+		b = append(b, fmt.Sprintf("context_window = %d", p.ContextSize))
+	}
+	if p.PriceInPerM > 0 {
+		b = append(b, "price_in_per_m = "+strconv.FormatFloat(p.PriceInPerM, 'f', -1, 64))
+	}
+	if p.PriceOutPerM > 0 {
+		b = append(b, "price_out_per_m = "+strconv.FormatFloat(p.PriceOutPerM, 'f', -1, 64))
+	}
+	if p.PriceCacheReadPerM > 0 {
+		b = append(b, "price_cache_read_per_m = "+strconv.FormatFloat(p.PriceCacheReadPerM, 'f', -1, 64))
 	}
 	if p.Disabled {
 		b = append(b, `disabled = true`)

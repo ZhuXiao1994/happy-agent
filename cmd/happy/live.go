@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"happy-agent/internal/attachments"
+	"happy-agent/internal/config"
 	"happy-agent/internal/core"
 	"happy-agent/internal/i18n"
 	"happy-agent/internal/notify"
@@ -97,10 +98,11 @@ type liveSession struct {
 	onGoalSet      func(obj string)
 	onGoalDone     func(met bool)
 
-	// loop 质量打磨模式（docs/design/23-loop-mode.md）
+	// loop 质量打磨模式（docs/design/23-loop-mode.md & 阶段四 check+judge）
 	loopMaxRounds   int
 	loopMaxMinutes  int
 	loopFocus       string
+	loopCheckCmd    string
 	lastLoopRefined int
 
 	// 模型切换（里程碑 179）：/model 命令用。
@@ -148,6 +150,11 @@ type liveSession struct {
 	fetchModelCaps  func(baseURL, apiKey string) ([]tui.ModelCaps, error)
 	cachedModels    func(providerName string) ([]string, bool)
 	refreshModels   func(providerName string) ([]string, error)
+
+	// 角色路由与统一用量账本（阶段三：Web / 诊断入口）
+	rolesGet     func() map[string]config.RoleConfig
+	rolesSet     func(role string, rc config.RoleConfig) error
+	usageSummary func() core.TaskUsageSummary
 
 	// 会话统计（底栏展示）：累计轮次/步数/模型用时/工具用时/TTFT。
 	// 由 Run 与 RecordToolEvent 在事件流里增量累计。
@@ -293,16 +300,23 @@ func (l *liveSession) Run(ctx context.Context, text string) core.TurnResult {
 		maxRounds := l.loopMaxRounds
 		maxMin := l.loopMaxMinutes
 		focus := l.loopFocus
+		checkCmd := l.loopCheckCmd
+		root := l.wsRoot
 		l.mu.Unlock()
 		var maxDur time.Duration
 		if maxMin > 0 {
 			maxDur = time.Duration(maxMin) * time.Minute
+		}
+		var checkSpec *core.CheckSpec
+		if strings.TrimSpace(checkCmd) != "" {
+			checkSpec = &core.CheckSpec{Command: strings.TrimSpace(checkCmd), CWD: root}
 		}
 		var refined int
 		res, refined = s.RunLoopRefine(turnCtx, text, core.LoopRefineConfig{
 			MaxRounds:   maxRounds,
 			MaxDuration: maxDur,
 			Focus:       focus,
+			Check:       checkSpec,
 		})
 		l.mu.Lock()
 		l.lastLoopRefined = refined
@@ -954,6 +968,57 @@ func (l *liveSession) LoopFocus() string {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return l.loopFocus
+}
+
+// SetLoopCheckCmd 设置 loop 模式的客观校验命令（check+judge）；传空字符串关闭。
+func (l *liveSession) SetLoopCheckCmd(cmd string) {
+	l.mu.Lock()
+	l.loopCheckCmd = strings.TrimSpace(cmd)
+	l.mu.Unlock()
+}
+
+// LoopCheckCmd 返回当前 loop 客观校验命令。
+func (l *liveSession) LoopCheckCmd() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.loopCheckCmd
+}
+
+// Roles 返回当前已配置的角色路由表（explore / summarizer / judge / main）。
+func (l *liveSession) Roles() map[string]config.RoleConfig {
+	l.mu.Lock()
+	fn := l.rolesGet
+	l.mu.Unlock()
+	if fn == nil {
+		return map[string]config.RoleConfig{}
+	}
+	return fn()
+}
+
+// SetRole 更新并持久化指定角色的模型路由，立即生效。
+func (l *liveSession) SetRole(role string, rc config.RoleConfig) error {
+	l.mu.Lock()
+	fn := l.rolesSet
+	l.mu.Unlock()
+	if fn == nil {
+		return fmt.Errorf("此会话不支持配置角色路由")
+	}
+	return fn(role, rc)
+}
+
+// UsageSummary 返回当前运行期统一用量账本汇总（按角色分栏与确认费用）。
+func (l *liveSession) UsageSummary() core.TaskUsageSummary {
+	l.mu.Lock()
+	fn := l.usageSummary
+	s := l.sess
+	l.mu.Unlock()
+	if fn != nil {
+		return fn()
+	}
+	if s != nil {
+		return s.UsageLedger().TaskSummary("")
+	}
+	return core.TaskUsageSummary{ByStage: map[core.ModelRole]core.StageUsageSummary{}}
 }
 
 // SetMode 切换模式并重建。

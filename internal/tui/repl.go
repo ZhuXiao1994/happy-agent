@@ -213,16 +213,20 @@ type ModelCaps struct {
 
 // ProviderEntry 是一个 provider 的概要，用于 /provider 展示与增删。
 type ProviderEntry struct {
-	Name        string
-	Model       string
-	BaseURL     string
-	KeyEnv      string
-	APIKey      string   // 仅新增时从交互输入携带；列表展示时为空
-	HasKey      bool     // 是否已配置 key（明文或环境变量可解析到）
-	Current     bool     // 是否为当前使用的 provider
-	Disabled    bool     // 是否已禁用
-	ContextSize int      // 上下文窗口（>0 时写入 config；由 /models 探针自动获取）
-	Models      []string // 已缓存的可用模型列表（设置/刷新时写入，切换时零延迟读取）
+	Name               string
+	Model              string
+	BaseURL            string
+	KeyEnv             string
+	APIKey             string   // 仅新增时从交互输入携带；列表展示时为空
+	HasKey             bool     // 是否已配置 key（明文或环境变量可解析到）
+	Current            bool     // 是否为当前使用的 provider
+	Disabled           bool     // 是否已禁用
+	ContextSize        int      // 上下文窗口（>0 时写入 config；由 /models 探针自动获取）
+	PriceInPerM        float64  // 每百万输入 token 单价（美元，0 表示未配）
+	PriceOutPerM       float64  // 每百万输出 token 单价（美元，0 表示未配）
+	PriceCacheReadPerM float64  // 每百万缓存读取 token 单价（美元，0 表示未配）
+	PricesExplicit     bool     // 为 true 时允许编辑接口将费率清零（Web 表单用）
+	Models             []string // 已缓存的可用模型列表（设置/刷新时写入，切换时零延迟读取）
 }
 
 // modelCacheSession 是 Session 的可选扩展接口：支持读取按供应商缓存的模型列表，

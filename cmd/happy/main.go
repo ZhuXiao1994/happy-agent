@@ -644,9 +644,16 @@ func run(args []string) int {
 	// 阶段三：统一用量账本、按供应商独立费率查表与四角色模型路由（均可选，未配回落主模型）
 	usageLedger := core.NewUsageLedger()
 	pricingFn := pricingForConfig(cfg)
-	exploreRole := resolveRoleModel(cfg, "explore", model)
-	summarizerRole := resolveRoleModel(cfg, "summarizer", nil)
-	judgeRole := resolveRoleModel(cfg, "judge", nil)
+	var (
+		exploreRole    = resolveRoleModel(cfg, "explore", curModel)
+		summarizerRole = resolveRoleModel(cfg, "summarizer", nil)
+		judgeRole      = resolveRoleModel(cfg, "judge", nil)
+	)
+	refreshRoleModels := func() {
+		exploreRole = resolveRoleModel(cfg, "explore", curModel)
+		summarizerRole = resolveRoleModel(cfg, "summarizer", nil)
+		judgeRole = resolveRoleModel(cfg, "judge", nil)
+	}
 
 	// buildWorkspace 构建/重建"与当前工作区绑定"的全部组件（T5 的核心）：
 	// 工具注册表（含 subagent、把不依赖工作区的 MCP 工具重新挂上）、权限守卫、
@@ -1009,6 +1016,7 @@ func run(args []string) int {
 		mode: cfg.Mode, boundary: boundaryArg, pojia: pojiaState.Enabled,
 		undo: undo, store: store, goalMaxMinutes: cfg.GoalMaxMinutes,
 		loopMaxRounds: cfg.LoopMaxRounds, loopMaxMinutes: cfg.LoopMaxMinutes,
+		loopCheckCmd:   strings.TrimSpace(checkCmdArg),
 		pojiaGuardImpl: pojiaGuardImpl, sessionID: sid, snapDir: snapDir,
 		thinking:    loadThinking(), // /think 跨重启记忆
 		bashChanges: &bashChanges,
@@ -1401,9 +1409,14 @@ func run(args []string) int {
 		np := openai.New(baseURL, key, modelName)
 		curModel = llm.AsModel(np, modelName)
 		curProvName = name
+		cfg.Provider.Name = name
 		cfg.Provider.BaseURL = baseURL
 		cfg.Provider.Model = modelName
 		cfg.Provider.APIKey = key
+		cfg.Provider.PriceInPerM = pc.PriceInPerM
+		cfg.Provider.PriceOutPerM = pc.PriceOutPerM
+		cfg.Provider.PriceCacheReadPerM = pc.PriceCacheReadPerM
+		refreshRoleModels()
 		// 上下文窗口跟着 provider 走（里程碑 222）：用目标 provider 配置里的值，
 		// 为 0 时现场探针；绝不能沿用上一个 provider 的窗口。
 		applyProviderContext(name, baseURL, key, modelName, pc.ContextSize)
@@ -1496,15 +1509,18 @@ func run(args []string) int {
 			cached, _ := modelCache.Get(n, p.BaseURL)
 			modelCacheMu.Unlock()
 			out = append(out, tui.ProviderEntry{
-				Name:        n,
-				Model:       p.Model,
-				BaseURL:     p.BaseURL,
-				KeyEnv:      p.APIKeyEnv,
-				HasKey:      hasKey,
-				Current:     n == curProvName,
-				Disabled:    p.Disabled,
-				ContextSize: p.ContextSize,
-				Models:      cached,
+				Name:               n,
+				Model:              p.Model,
+				BaseURL:            p.BaseURL,
+				KeyEnv:             p.APIKeyEnv,
+				HasKey:             hasKey,
+				Current:            n == curProvName,
+				Disabled:           p.Disabled,
+				ContextSize:        p.ContextSize,
+				PriceInPerM:        p.PriceInPerM,
+				PriceOutPerM:       p.PriceOutPerM,
+				PriceCacheReadPerM: p.PriceCacheReadPerM,
+				Models:             cached,
 			})
 		}
 		return out
@@ -1514,13 +1530,16 @@ func run(args []string) int {
 			return fmt.Errorf("名字不能为空")
 		}
 		pc := config.ProviderConfig{
-			Name:        e.Name,
-			Kind:        "openai",
-			BaseURL:     e.BaseURL,
-			Model:       e.Model,
-			APIKey:      e.APIKey, // 从交互拿到；若用 env 则 APIKey 为空、APIKeyEnv 非空
-			APIKeyEnv:   e.KeyEnv,
-			ContextSize: e.ContextSize, // /models 探针自动获取；0 表示未探测到
+			Name:               e.Name,
+			Kind:               "openai",
+			BaseURL:            e.BaseURL,
+			Model:              e.Model,
+			APIKey:             e.APIKey, // 从交互拿到；若用 env 则 APIKey 为空、APIKeyEnv 非空
+			APIKeyEnv:          e.KeyEnv,
+			ContextSize:        e.ContextSize, // /models 探针自动获取；0 表示未探测到
+			PriceInPerM:        e.PriceInPerM,
+			PriceOutPerM:       e.PriceOutPerM,
+			PriceCacheReadPerM: e.PriceCacheReadPerM,
 		}
 		if err := config.UpsertProvider(cfgPath, pc, false); err != nil {
 			return err
@@ -1650,10 +1669,30 @@ func run(args []string) int {
 		if e.ContextSize > 0 {
 			pc.ContextSize = e.ContextSize // /models 探针探测到的上下文窗口
 		}
+		if e.PricesExplicit {
+			pc.PriceInPerM = e.PriceInPerM
+			pc.PriceOutPerM = e.PriceOutPerM
+			pc.PriceCacheReadPerM = e.PriceCacheReadPerM
+		} else {
+			if e.PriceInPerM > 0 {
+				pc.PriceInPerM = e.PriceInPerM
+			}
+			if e.PriceOutPerM > 0 {
+				pc.PriceOutPerM = e.PriceOutPerM
+			}
+			if e.PriceCacheReadPerM > 0 {
+				pc.PriceCacheReadPerM = e.PriceCacheReadPerM
+			}
+		}
 		if err := config.UpsertProvider(cfgPath, pc, false); err != nil {
 			return err
 		}
 		cfg.Providers[name] = pc
+		if name == curProvName {
+			cfg.Provider.PriceInPerM = pc.PriceInPerM
+			cfg.Provider.PriceOutPerM = pc.PriceOutPerM
+			cfg.Provider.PriceCacheReadPerM = pc.PriceCacheReadPerM
+		}
 		if len(e.Models) > 0 {
 			ms := append([]string(nil), e.Models...)
 			if pc.Model != "" {
@@ -1721,9 +1760,14 @@ func run(args []string) int {
 		np := openai.New(pc.BaseURL, key, pc.Model)
 		curModel = llm.AsModel(np, pc.Model)
 		curProvName = name
+		cfg.Provider.Name = name
 		cfg.Provider.BaseURL = pc.BaseURL
 		cfg.Provider.Model = pc.Model
 		cfg.Provider.APIKey = key
+		cfg.Provider.PriceInPerM = pc.PriceInPerM
+		cfg.Provider.PriceOutPerM = pc.PriceOutPerM
+		cfg.Provider.PriceCacheReadPerM = pc.PriceCacheReadPerM
+		refreshRoleModels()
 		// 上下文窗口跟着目标 provider 走（里程碑 222）。
 		applyProviderContext(name, pc.BaseURL, key, pc.Model, pc.ContextSize)
 		var carry []core.Message
@@ -1738,6 +1782,68 @@ func run(args []string) int {
 		live.sess = ns
 		live.mu.Unlock()
 		return nil
+	}
+	live.rolesGet = func() map[string]config.RoleConfig {
+		out := map[string]config.RoleConfig{}
+		for k, v := range cfg.Roles {
+			out[k] = v
+		}
+		return out
+	}
+	live.rolesSet = func(role string, rc config.RoleConfig) error {
+		role = strings.ToLower(strings.TrimSpace(role))
+		switch role {
+		case "main", "explore", "summarizer", "judge":
+		default:
+			return fmt.Errorf("未知角色 %q（可用: explore | summarizer | judge）", role)
+		}
+		rc.Provider = strings.TrimSpace(rc.Provider)
+		rc.Model = strings.TrimSpace(rc.Model)
+		rc.Thinking = strings.TrimSpace(rc.Thinking)
+		if rc.Thinking != "" {
+			norm := core.NormalizeThinkingLevel(rc.Thinking)
+			if norm == "" {
+				return fmt.Errorf("无效思考深度 %q（可用: off | low | medium | high | max）", rc.Thinking)
+			}
+			rc.Thinking = norm
+		}
+		if rc.Provider != "" {
+			if _, ok := cfg.Providers[rc.Provider]; !ok {
+				return fmt.Errorf("未知供应商 %q", rc.Provider)
+			}
+		}
+		if err := config.SaveRole(cfgPath, role, rc); err != nil {
+			return err
+		}
+		if cfg.Roles == nil {
+			cfg.Roles = map[string]config.RoleConfig{}
+		}
+		if rc.Provider == "" && rc.Model == "" && rc.Thinking == "" {
+			delete(cfg.Roles, role)
+		} else {
+			cfg.Roles[role] = rc
+		}
+		refreshRoleModels()
+		if role == "explore" {
+			if err := buildWorkspace(wsPath); err != nil {
+				return err
+			}
+		}
+		var carry []core.Message
+		live.mu.Lock()
+		if live.sess != nil {
+			carry = live.sess.History().Snapshot()
+		}
+		mode := live.mode
+		live.mu.Unlock()
+		ns := makeSess(mode, sink, carry)
+		live.mu.Lock()
+		live.sess = ns
+		live.mu.Unlock()
+		return nil
+	}
+	live.usageSummary = func() core.TaskUsageSummary {
+		return usageLedger.TaskSummary("")
 	}
 	// goal 模式：判据变化（设定/更改/清空）时基于当前历史重建 session 并更新 system prompt（R-05）。
 	// 关键修复：此前用启动时的 restored 恢复历史，导致切换/设置 goal 丢掉当前对话上下文，

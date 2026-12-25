@@ -15,7 +15,7 @@
 
 | 包 | 职责 | 关键文件 |
 |---|---|---|
-| `core` | 系统心脏：会话状态机、主循环、上下文压缩、事件/消息类型、subagent、goal、cost、stall、redact | `loop.go`（`Session`/`LoopConfig`/`Run`/`RunGoal`）、`compact.go`、`event.go`、`message.go`、`history.go`、`goal.go`、`subagent.go` |
+| `core` | 系统心脏：会话状态机、主循环、上下文压缩、事件/消息类型、证据账本、统一用量账本、正交模式 v2、校验器、检查点、subagent、goal、loop、cost、stall、redact | `loop.go`（`Session`/`LoopConfig`/`Run`，<500 行）、`session_stream.go`、`stop_reason.go`、`thinking.go`、`compact.go`、`evidence.go`、`usage_ledger.go`、`mode_v2.go`、`verifier.go`、`checkpoint.go`、`goal.go`、`loop_refine.go`、`subagent.go` |
 | `llm` | Provider 抽象 + OpenAI 兼容实现 + 测试用 fake | `provider.go`（接口）、`adapter.go`、`openai/client.go`（手写 SSE）、`openai/models.go` |
 | `tools` | 6 个工具 + 输出截断 + 参数提示 + 密钥扫描 | `tool.go`（接口/Registry）、`read/glob/grep/edit/write/bash.go`、`truncate.go`、`adapter.go` |
 | `perm` | 权限：路径守卫、命令分析、三级决策、只读判定、管道/重定向检查 | `guard.go`、`command.go`、`pipeline.go`、`readonly.go` |
@@ -30,7 +30,7 @@
 | `logx` | 结构化 JSON 文件日志、滚动、`HAPPY_LOG` 级别 | `logx.go`、`sleep.go` |
 | `tui` | 自写 REPL + 备用屏渲染 + 逐键读行（非 Bubble Tea） | 见 §2 |
 
-> 装配与宿主层在 `cmd/happy/`：`main.go`（启动装配）、`live.go`（`liveSession` 边界）、`mcpmanager.go`、`export.go`、`undo.go`、`doctor.go`，以及 **Web 宿主** `web_{host,sse,rounds,providers,projects,approval}.go` + `webui/`（`go:embed`，零 Go 外部依赖，详查 `docs/design/20-gui-options.md`）。
+> 装配与宿主层在 `cmd/happy/`：`main.go`（启动装配）、`live.go`（`liveSession` 边界）、`roles.go`（四角色路由与供应商独立费率）、`subagent.go`（工作区工具装配与子 Agent 边界）、`mcpmanager.go`、`export.go`、`undo.go`、`doctor.go`，以及 **Web 宿主** `web_{host,sse,rounds,providers,projects,approval}.go` + `webui/`（`go:embed`，零 Go 外部依赖，详查 `docs/design/20-gui-options.md`）。
 
 > `01-architecture.md §3` 里列出的 `planner.go`、`lenient.go`、`registry.go`、
 > `discover.go`、`session/dir.go`、`tui/app.go`/`update.go`/`view.go`、`comp/*`
@@ -83,17 +83,14 @@ run(args)  [cmd/happy/main.go]  ← 总装配入口，分 6 个阶段（详见�
         snap := session.NewSnapshot(...)          // 快照
         logger := logx.Setup(...)                 // 文件日志（失败降级）
         initLang()
-        approver := Auto/Deny/Console（按 yolo/交互）
-        gate := perm.NewGate(guard, approver, mode)
-        hook := policy.NewHook(gate, snap, root)  // 执行前：权限+快照
-        undo := NewUndoStack(...); hook.SetObserver(undo.Note)   // 快照→undo
-        hook.SetBashChangeObserver(...)           // Bash 改动事后告知
+        approver := selectStartupApprover(...)    // 仅由载体决定（非交互 Deny / 交互 Console），不因 --yolo 偷换 AutoApprover
+        usageLedger := core.NewUsageLedger()      // 统一用量账本 + 按供应商独立费率 pricingForConfig
+        exploreRole / summarizerRole / judgeRole := resolveRoleModel(...)
+        buildWorkspace(root)                      // assembleWorkspaceTools（含子 Agent 只读边界 Hook）→ gate/guard/hook/undo/repomap/store
         pojiaState := pojiaStore.Get(); pojia.BuildText(...)      // 破甲 system
-        middle := prompt.Build(Env{...}); +repomap（非 plan 且开启时）
-        system := pojia.BuildText(pojiaState, middle)
         cost/budget/store 准备；[--last] store.LoadRecords 恢复历史
   【阶段6】分三条路：
-        ├─ single != ""  → 单次任务：core.NewSession(Run/RunGoal) → renderEvent → 收尾落盘 → return
+        ├─ single != ""  → 单次任务：core.NewSession(Run/RunGoal/RunLoopRefine) → renderEvent → 收尾落盘 → return
         ├─ --web / web   → Web 宿主：构造 liveSession + webHost（接管 Approver 与 EventSink）→ 127.0.0.1 HTTP/SSE → web.Serve()
         └─ 否则          → REPL：构造 liveSession + 注入回调 + tui.New(live) → repl.Loop()
 ```
@@ -110,7 +107,7 @@ run(args)  [cmd/happy/main.go]  ← 总装配入口，分 6 个阶段（详见�
 | 会话记录 | 手动 recSink 即时落盘 | `liveSession` + `session.Writer` | 同 REPL（退出经 `web.Shutdown()` 正常走 `defer Close()`） |
 
 > **三条渲染路径是独立的**：改事件展示时，`renderEvent`（单次）、`repl.EventSink`（TUI）与 `webEventFromCore`（Web，见 `cmd/happy/web_sse.go`）
-> 都要检查——测试 `rendercov_test.go` 与 `web_test.go:TestWebEventFromCoreCoversAll11Kinds` 分别守卫单次与 Web 覆盖。
+> 都要检查——测试 `rendercov_test.go` 与 `web_test.go:TestWebEventFromCoreCoversAll12Kinds` 分别守卫单次与 Web 覆盖。
 
 ---
 
@@ -124,8 +121,9 @@ run(args)  [cmd/happy/main.go]  ← 总装配入口，分 6 个阶段（详见�
 - **注入的回调**（由 `run()` 阶段6②挂上，REPL 调用）：
   - `rebuild(mode)` / `rebuildSystem(pojiaOn)`：重建会话（继承历史）。
   - `modelStatus` / `switchModel(name)` / `setModel(model)`：/model。
-  - `providerList/Add/Remove/Disable/Update/Default`、`fetchModels/fetchModelCaps`：/provider（读写 config.toml）。
-  - `onGoalSet(obj)` / `onGoalDone(met)`：/mode goal。
+  - `providerList/Add/Remove/Disable/Update/Default`、`fetchModels/fetchModelCaps`：/provider（读写 config.toml，含供应商独立费率）。
+  - `rolesGet` / `rolesSet` / `usageSummary`：按角色模型路由（`[roles.*]`）与运行期 `UsageLedger` 汇总。
+  - `onGoalSet(obj)` / `onGoalDone(met)`：/mode goal；`SetLoopRounds/Focus/CheckCmd`：loop 轮数与 `check+judge` 校验命令。
   - `loader(recs)`：/resume。
 - **并发**：`live.mu` 保护 `sess/mode/boundary/cancelTurn` 等；`SetMode/SetBoundary/Mode/Boundary` 都加锁
   （见 `cmd/happy/raceprobe_test.go` 的 A5 并发探针）。
@@ -203,8 +201,10 @@ type Session interface { Run(ctx, text) core.TurnResult; Mode() string; Boundary
 | 加一个命令 `/xxx` | `tui/cmdcomplete.go` 的命令注册表 + `repl.go` 的 `handleCommand` |
 | 加一个工具 | `internal/tools/` 新建，`run()` 阶段5 `registry.Add(...)`；先在真实任务里验证需要它（`README` 红线5） |
 | 改 system prompt | `internal/prompt/build.go`（中间块）+ `pojia`（首尾） |
-| 改上下文压缩 | `internal/core/compact.go`（触发 `NeedsCompact`）、`summary.go` |
-| 改权限规则 | `internal/perm/guard.go`（路径）、`command.go`（命令）、`pipeline.go`（管道/重定向） |
+| 改上下文压缩与证据账本 | `internal/core/compact.go`（触发 `NeedsCompact`）、`summary.go`、`evidence.go`（`<task_evidence>` 锚点与 `.evidence.json`） |
+| 改角色路由与费用计量 | `internal/core/usage_ledger.go`、`cmd/happy/roles.go`、`internal/config/{config,save}.go` |
+| 改模式 v2 / Loop 校验 / 检查点 | `internal/core/{mode_v2,verifier,loop_refine,checkpoint}.go`、`internal/perm/pipeline.go` |
+| 改权限规则与子 Agent 边界 | `internal/perm/{guard,command,pipeline}.go`、`internal/policy/hook.go`（含 `NewSubagentHook`）、`cmd/happy/subagent.go` |
 | 改配置项 | `internal/config/config.go`（加载/合并）+ `save.go`（原子写、provider 增删） |
 | 改 TUI 渲染 | `internal/tui/screen.go`（备用屏）/ `repl.go`（主屏、命令流） |
 | 改 Web 后端 / API / 上下文勾选 / 回收站 | `cmd/happy/web_{host,sse,rounds,providers,projects,approval}.go` + `cmd/happy/web_test.go` |

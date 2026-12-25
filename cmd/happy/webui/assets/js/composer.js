@@ -195,17 +195,46 @@ export function bindComposerEvents() {
     };
   });
 
-  if (el.loopRoundsBtn) {
-    const cycle = [2, 3, 5];
-    el.loopRoundsBtn.onclick = async () => {
-      const cur = Number(store.appState.loopRounds) || 3;
-      const idx = cycle.indexOf(cur);
-      const next = cycle[(idx + 1) % cycle.length];
-      try {
-        await bridge.post('/api/mode', { mode: 'loop', loopRounds: next });
-        toast(t('loop.roundsSwitched', { n: next }));
-      } catch (e) { toast(e.message, 'err'); }
+  if (el.loopRoundsBtn && el.loopMenu) {
+    el.loopRoundsBtn.onclick = (e) => {
+      e.stopPropagation();
+      const willOpen = el.loopMenu.classList.contains('hidden');
+      closeAllPopMenus();
+      if (willOpen) {
+        if (el.loopCheckInput) el.loopCheckInput.value = store.appState.loopCheck || '';
+        el.loopMenu.classList.remove('hidden');
+      }
     };
+    if (el.loopRoundsSeg) {
+      $$('button[data-loop-rounds]', el.loopRoundsSeg).forEach((b) => {
+        b.onclick = async () => {
+          const next = Number(b.dataset.loopRounds) || 3;
+          try {
+            await bridge.post('/api/mode', { mode: 'loop', loopRounds: next });
+            toast(t('loop.roundsSwitched', { n: next }));
+          } catch (err) { toast(err.message, 'err'); }
+        };
+      });
+    }
+    const saveLoopCheck = async () => {
+      if (!el.loopCheckInput) return;
+      const cmd = el.loopCheckInput.value.trim();
+      try {
+        await bridge.post('/api/mode', { mode: 'loop', loopCheck: cmd });
+        el.loopMenu.classList.add('hidden');
+        toast(cmd ? t('loop.checkSetToast', { cmd }) : t('loop.checkClearedToast'));
+      } catch (err) { toast(err.message, 'err'); }
+    };
+    if (el.loopCheckSave) el.loopCheckSave.onclick = saveLoopCheck;
+    if (el.loopCheckInput) {
+      el.loopCheckInput.addEventListener('keydown', (e) => {
+        if (e.isComposing || e.keyCode === 229) return;
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          saveLoopCheck();
+        }
+      });
+    }
   }
 
   el.permBtn.onclick = (e) => {

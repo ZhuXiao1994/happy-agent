@@ -144,6 +144,68 @@
   background: color-mix(in srgb, var(--ok) 20%, transparent);
   color: var(--ok);
 }
+.mode-seg .loop-rounds-btn.has-check {
+  background: color-mix(in srgb, var(--ok) 22%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--ok) 45%, transparent);
+}
+.pop-menu.loop-menu {
+  width: 296px;
+  padding: 10px 11px;
+  gap: 10px;
+}
+.loop-menu-sec {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.loop-menu-sec label {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-dim);
+}
+.loop-menu-sec small {
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--text-faint);
+}
+.loop-rounds-seg {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 4px;
+}
+.loop-rounds-seg button {
+  justify-content: center;
+  padding: 5px 8px;
+  font-family: var(--mono);
+  font-size: 12px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--text-dim);
+}
+.loop-rounds-seg button.active {
+  background: color-mix(in srgb, var(--ok) 14%, var(--surface));
+  border-color: color-mix(in srgb, var(--ok) 45%, var(--border));
+  color: var(--ok);
+  font-weight: 650;
+}
+.loop-check-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.loop-check-row input {
+  flex: 1;
+  min-width: 0;
+  padding: 5px 8px;
+  border-radius: 7px;
+  border: 1px solid var(--border-strong);
+  background: var(--surface-2);
+  color: var(--text);
+  font-family: var(--mono);
+  font-size: 11.8px;
+  outline: none;
+}
+.loop-check-row input:focus { border-color: var(--accent); background: var(--surface); }
 
 .pop-anchor { position: relative; }
 .pop-menu {
