@@ -49,3 +49,4 @@
   （装了 gcc 时可加 `-race`，见 `15-acceptance §6.4`）。
 - 提交信息含特殊字符用 `.git-msg.tmp` + `git commit -F`。
 - 交付前核对 `build/happy.exe` 时间戳 vs 最新提交（改 `cmd/happy/webui/` 必须重新 `go build` 才会打进 `go:embed`，避免用户跑旧二进制）。
+- 本地双产物打包安装请在普通终端运行 `pwsh -File tools/install-local.ps1`（同时产出 `build/happy.exe` 与 `%USERPROFILE%\.local\bin\happy.exe` 并设 Medium 完整性，避免继承沙箱目录的 `Low Mandatory Level`）。
