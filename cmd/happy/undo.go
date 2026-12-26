@@ -14,12 +14,20 @@ import (
 // undoStack 记录每个 turn 的快照，支持 /undo 回滚（docs/08 §3.4）。
 // 记录持久化到磁盘，跨进程仍可回滚。
 type undoStack struct {
-	mu      sync.Mutex
-	snap    *session.Snapshot
-	index   string             // 持久化索引文件路径
-	lastErr error              // 最近一次快照失败
-	turns   [][]*session.Entry // 每个 turn 一组
-	current []*session.Entry
+	mu          sync.Mutex
+	snap        *session.Snapshot
+	index       string             // 持久化索引文件路径
+	lastErr     error              // 最近一次快照失败
+	onBeginTurn func()             // 每轮开始时通知 policy.Hook.ResetTurn 清空已快照集合
+	turns       [][]*session.Entry // 每个 turn 一组
+	current     []*session.Entry
+}
+
+// SetOnBeginTurn 注册新轮次开始时的回调（用于同步清空 policy.Hook 的每轮已快照标记）。
+func (u *undoStack) SetOnBeginTurn(fn func()) {
+	u.mu.Lock()
+	u.onBeginTurn = fn
+	u.mu.Unlock()
 }
 
 // NewUndoStack 创建回滚栈。indexPath 为持久化文件路径（空则不持久化）。
@@ -112,11 +120,15 @@ func (u *undoStack) LastError() error {
 // BeginTurn 开始新的一轮。
 func (u *undoStack) BeginTurn() {
 	u.mu.Lock()
-	defer u.mu.Unlock()
 	if len(u.current) > 0 {
 		u.turns = append(u.turns, u.current)
 		u.current = nil
 		u.save()
+	}
+	fn := u.onBeginTurn
+	u.mu.Unlock()
+	if fn != nil {
+		fn()
 	}
 }
 

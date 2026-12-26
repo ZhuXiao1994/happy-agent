@@ -295,6 +295,12 @@ func (l *liveSession) Run(ctx context.Context, text string) core.TurnResult {
 		checkSpec = &core.CheckSpec{Command: checkCmd, CWD: root}
 	}
 
+	onStage := func(stage core.TaskStage, _ core.DurableCheckpoint) {
+		if stage == core.StageWritingFiles && l.undo != nil {
+			l.undo.BeginTurn()
+		}
+	}
+
 	if mode == "goal" {
 		obj := goalObj
 		if obj == "" {
@@ -330,6 +336,7 @@ func (l *liveSession) Run(ctx context.Context, text string) core.TurnResult {
 			MaxDuration:      maxDur,
 			WorkspaceRoot:    root,
 			CheckpointPath:   cpPath,
+			OnStagePersist:   onStage,
 		})
 		if cpErr != nil {
 			l.mu.Lock()
@@ -366,6 +373,7 @@ func (l *liveSession) Run(ctx context.Context, text string) core.TurnResult {
 			MaxDuration:      maxDur,
 			WorkspaceRoot:    root,
 			CheckpointPath:   cpPath,
+			OnStagePersist:   onStage,
 		})
 		if cpErr != nil {
 			l.mu.Lock()
@@ -1284,6 +1292,11 @@ func (l *liveSession) ResumeTask(ctx context.Context, prefix string, allowDrift,
 		ResumeFrom:          &cp,
 		AllowWorkspaceDrift: allowDrift,
 		ConfirmPartialRetry: confirmPartial,
+		OnStagePersist: func(stage core.TaskStage, _ core.DurableCheckpoint) {
+			if stage == core.StageWritingFiles && l.undo != nil {
+				l.undo.BeginTurn()
+			}
+		},
 	})
 	if runErr != nil {
 		return res, runErr

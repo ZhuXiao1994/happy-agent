@@ -502,6 +502,7 @@ func v113eBuildWorkspace(t *testing.T, ws, snapDir, sid string, ap perm.Approver
 		t.Fatalf("assembleWorkspaceTools: %v", err)
 	}
 	bundle.Hook.SetObserver(undo.Note)
+	undo.SetOnBeginTurn(bundle.Hook.ResetTurn)
 	return bundle, undo
 }
 
@@ -1585,5 +1586,140 @@ func TestV113E_E9_BestVersionRegressionProtection(t *testing.T) {
 			t.Fatalf("E9.2 after undo, go test should pass again: %+v", chk)
 		}
 		t.Logf("E9.2 PASS | regression_caught=VerifyFail | fp_r1=%s | fp_r2=%s | old_pass_stale=true | undo_restored_fp_r1=true | simulated=true", fpRound1, cp.WorkspaceFingerprint)
+	})
+}
+
+// TestV113E_UndoMultiTurnAndMultiRoundSameFile 回归验证生产接线：
+//  1. 多轮普通对话（live.Run）连续修改同一文件 store.go 时，undo.BeginTurn 自动触发 Hook.ResetTurn，
+//     两次 live.Undo(1) 依次回到 v1 与 v0（不再一次退回 v0）；
+//  2. 多轮 loop（live.Run mode=loop）无需测试手动调用 BeginTurn/ResetTurn，StageWritingFiles 自动封存快照组，
+//     第 2 轮引入回归触发 VerifyFail 后 live.Undo(1) 精确回退到第 1 轮可运行版本并复跑 go test 全绿。
+func TestV113E_UndoMultiTurnAndMultiRoundSameFile(t *testing.T) {
+	t.Run("multi_turn_live_session_same_file_undo", func(t *testing.T) {
+		ws := v113eCreateProductCRUDRepo(t)
+		fp0 := core.SnapshotWorkspace(ws).Fingerprint
+		var fp1, fp2 string
+
+		mock := newV113EMockOpenAIServer(t, map[string]func(int, v113eSSERequest) v113eMockReply{
+			"flash-main": func(call int, req v113eSSERequest) v113eMockReply {
+				switch call {
+				case 1:
+					return v113eMockReply{
+						ToolCalls: []v113eSSEToolCall{
+							{ID: "t1-e", Name: "Edit", Args: v113eEditArgs(t, "store.go",
+								"\tCategory   string `json:\"category\"`\n}",
+								"\tCategory   string `json:\"category\"`\n\t// turn-1-edit\n}")},
+						},
+						UsageIn: 100, UsageOut: 20,
+					}
+				case 2:
+					fp1 = core.SnapshotWorkspace(ws).Fingerprint
+					return v113eMockReply{Text: "turn 1 done", UsageIn: 100, UsageOut: 10}
+				case 3:
+					return v113eMockReply{
+						ToolCalls: []v113eSSEToolCall{
+							{ID: "t2-e", Name: "Edit", Args: v113eEditArgs(t, "store.go",
+								"\t// turn-1-edit\n}",
+								"\t// turn-2-edit\n}")},
+						},
+						UsageIn: 100, UsageOut: 20,
+					}
+				default:
+					fp2 = core.SnapshotWorkspace(ws).Fingerprint
+					return v113eMockReply{Text: "turn 2 done", UsageIn: 100, UsageOut: 10}
+				}
+			},
+		})
+		bundle, undo := v113eBuildWorkspace(t, ws, t.TempDir(), "u-mt", &fixedApprover{choice: perm.ChoiceYes}, perm.ModeDefault, nil, nil, nil)
+		sess := core.NewSession(core.LoopConfig{Model: mock.model("flash-main"), Tools: bundle.Runner, WorkspaceRoot: ws})
+		live := &liveSession{sess: sess, undo: undo, wsRoot: ws, mode: "default", boundary: "workspace", usageLedger: core.NewUsageLedger()}
+
+		if r1 := live.Run(context.Background(), "turn 1 edit"); r1.Reason != "completed" {
+			t.Fatalf("turn 1 failed: %+v", r1)
+		}
+		if r2 := live.Run(context.Background(), "turn 2 edit"); r2.Reason != "completed" {
+			t.Fatalf("turn 2 failed: %+v", r2)
+		}
+		if fp1 == fp0 || fp2 == fp1 {
+			t.Fatalf("expected distinct fingerprints: fp0=%s fp1=%s fp2=%s", fp0, fp1, fp2)
+		}
+		if n, err := live.Undo(1); err != nil || n != 1 {
+			t.Fatalf("first undo failed: n=%d err=%v", n, err)
+		}
+		if got := core.SnapshotWorkspace(ws).Fingerprint; got != fp1 {
+			t.Fatalf("after first undo(1), want fp1=%s got=%s (fp0=%s)", fp1, got, fp0)
+		}
+		if n, err := live.Undo(1); err != nil || n != 1 {
+			t.Fatalf("second undo failed: n=%d err=%v", n, err)
+		}
+		if got := core.SnapshotWorkspace(ws).Fingerprint; got != fp0 {
+			t.Fatalf("after second undo(1), want fp0=%s got=%s", fp0, got)
+		}
+		t.Logf("Undo multi-turn PASS | fp0=%s -> fp1=%s -> fp2=%s | undo1=fp1 | undo2=fp0", fp0, fp1, fp2)
+	})
+
+	t.Run("multi_round_loop_live_session_regression_undo_without_manual_hook", func(t *testing.T) {
+		ws := v113eCreateProductCRUDRepo(t)
+		var fpRound1 string
+		mock := newV113EMockOpenAIServer(t, map[string]func(int, v113eSSERequest) v113eMockReply{
+			"flash-main": func(call int, req v113eSSERequest) v113eMockReply {
+				switch call {
+				case 1:
+					return v113eMockReply{
+						ToolCalls: []v113eSSEToolCall{
+							{ID: "r1-ok", Name: "Edit", Args: v113eEditArgs(t, "store.go",
+								"\tCategory   string `json:\"category\"`\n}",
+								"\tCategory   string `json:\"category\"`\n\tSKU        string `json:\"sku,omitempty\"`\n}")},
+						},
+						UsageIn: 200, UsageOut: 40,
+					}
+				case 2:
+					fpRound1 = core.SnapshotWorkspace(ws).Fingerprint
+					return v113eMockReply{Text: "round 1 good", UsageIn: 300, UsageOut: 20}
+				case 3:
+					// 故意不手动调用 undo.BeginTurn() 或 Hook.ResetTurn()，完全依赖 liveSession 的自动接线！
+					return v113eMockReply{
+						ToolCalls: []v113eSSEToolCall{
+							{ID: "r2-reg", Name: "Edit", Args: v113eEditArgs(t, "store.go",
+								"\tif p.Name == \"\" {",
+								"\tif REGRESSION_SYNTAX {")},
+						},
+						UsageIn: 300, UsageOut: 40,
+					}
+				default:
+					return v113eMockReply{Text: "round 2 regression", UsageIn: 300, UsageOut: 20}
+				}
+			},
+			"strong-judge": func(call int, req v113eSSERequest) v113eMockReply {
+				return v113eMockReply{
+					Text:    "<loop_review>\nverdict: REVISE\nissues:\n- refactor validation\n</loop_review>",
+					UsageIn: 200, UsageOut: 20,
+				}
+			},
+		})
+		bundle, undo := v113eBuildWorkspace(t, ws, t.TempDir(), "u-loop", &fixedApprover{choice: perm.ChoiceYes}, perm.ModeLoop, nil, nil, nil)
+		sess := core.NewSession(core.LoopConfig{
+			Model: mock.model("flash-main"), JudgeModel: mock.model("strong-judge"),
+			Tools: bundle.Runner, WorkspaceRoot: ws,
+		})
+		live := &liveSession{
+			sess: sess, undo: undo, wsRoot: ws, mode: "loop", boundary: "workspace",
+			loopMaxRounds: 2, loopCheckCmd: "go test ./...", usageLedger: core.NewUsageLedger(),
+		}
+		res := live.Run(context.Background(), "add SKU")
+		if res.VerifyStatus != core.VerifyFail {
+			t.Fatalf("expected VerifyFail on regression, got reason=%q verify=%q", res.Reason, res.VerifyStatus)
+		}
+		if n, err := live.Undo(1); err != nil || n != 1 {
+			t.Fatalf("live.Undo(1) failed: n=%d err=%v", n, err)
+		}
+		if got := core.SnapshotWorkspace(ws).Fingerprint; got != fpRound1 {
+			t.Fatalf("multi-round loop undo(1) did not restore fpRound1: got=%s want=%s", got, fpRound1)
+		}
+		chk := core.ToolCheckRunner(bundle.Runner)(context.Background(), core.CheckSpec{Command: "go test ./...", CWD: ws})
+		if !chk.Passed {
+			t.Fatalf("after undo(1), go test should pass again: %+v", chk)
+		}
+		t.Logf("Undo multi-round loop PASS | fpRound1=%s restored | go_test_green=true", fpRound1)
 	})
 }

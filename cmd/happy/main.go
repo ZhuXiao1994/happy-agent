@@ -733,6 +733,7 @@ func run(args []string) int {
 		undoIdxName := "undo-index-" + workspaceKey(abs) + ".json"
 		u := NewUndoStack(snap, filepath.Join(snapDir, undoIdxName))
 		h.SetObserver(func(path string) { u.Note(path) })
+		u.SetOnBeginTurn(h.ResetTurn)
 		// Bash 变更告知（里程碑 165）：闭包用当前工作区 abs 做相对化。
 		h.SetBashChangeObserver(func(added, removed, modified []string, omitted int) {
 			for _, p := range removed {
