@@ -34,6 +34,7 @@ function bindGlobalEvents() {
   el.btnChanges.onclick = openChangesModal;
   if (el.btnTrash) el.btnTrash.onclick = () => openTrashModal(refreshProjects);
   el.modelChip.onclick = openModelModal;
+  if (el.cachePill) el.cachePill.onclick = () => openSettings('roles');
   if (el.costPill) el.costPill.onclick = () => openSettings('roles');
   el.ctxRing.onclick = () => runSlashCommand('/compact').catch((e) => toast(e.message, 'err'));
   el.btnExport.onclick = triggerExport;

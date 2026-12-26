@@ -470,6 +470,7 @@ func (r *REPL) afterSessionLoad(header string) {
 	r.printRecentDialog()
 	r.bar.ContextUsed = r.Sess.ContextTokens()
 	r.bar.TokPerSec = 0
+	r.bar.CacheHitPct = -1
 	r.syncBarStatic()
 	r.drawBar()
 	r.out.Flush()
@@ -689,8 +690,7 @@ func (r *REPL) EventSink() func(core.Event) {
 			}
 			if e.Finished != nil {
 				dur := time.Since(r.turnStart)
-				cacheHit := r.bar.CacheHitPct == 100 // 由 EvUsage 预置
-				r.bar.updateFromResult(e.Finished.InputTokens, e.Finished.OutputTokens, cacheHit, dur)
+				r.bar.updateFromResultPct(e.Finished.InputTokens, e.Finished.OutputTokens, r.bar.CacheHitPct, dur)
 			}
 			if e.Finished != nil && (e.Finished.InputTokens > 0 || e.Finished.OutputTokens > 0) {
 				r.emitf("%s\n", style.FG(style.Muted,
@@ -708,8 +708,18 @@ func (r *REPL) EventSink() func(core.Event) {
 			}
 
 		case core.EvUsage:
-			if e.Usage != nil && e.Usage.CacheHit {
-				r.bar.CacheHitPct = 100
+			if e.Usage != nil {
+				if e.Usage.InputTokens > 0 {
+					if e.Usage.CacheReadTokens > 0 {
+						r.bar.CacheHitPct = core.CacheHitPercent(e.Usage.InputTokens, e.Usage.CacheReadTokens)
+					} else if e.Usage.CacheHit {
+						r.bar.CacheHitPct = 100
+					} else {
+						r.bar.CacheHitPct = 0
+					}
+				} else if e.Usage.CacheHit {
+					r.bar.CacheHitPct = 100
+				}
 			}
 		}
 	}
@@ -1882,6 +1892,7 @@ func (r *REPL) applySwitchWorkspace(path string) {
 	// 对话已清空：底栏上下文用量/吞吐归零，并按新工作区刷新静态字段与底栏。
 	r.bar.ContextUsed = 0
 	r.bar.TokPerSec = 0
+	r.bar.CacheHitPct = -1
 	r.syncBarStatic()
 	if r.scr != nil {
 		r.scr.status = r.screenStatusText()

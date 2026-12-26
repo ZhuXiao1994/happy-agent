@@ -1083,3 +1083,126 @@ func TestWebLoopModeAPI(t *testing.T) {
 		t.Fatalf("期望 mode=loop loopRounds=5，实得 mode=%q loopRounds=%d", st.Mode, st.LoopRounds)
 	}
 }
+
+func TestWebHostCacheHitTrackingAndFallback(t *testing.T) {
+	h := newWebTestHost(t)
+
+	// 1) 新会话无样本时应返回 -1（前端隐藏胶囊，不误显 0%）
+	if st := h.state(); st.CacheHitPct != -1 {
+		t.Fatalf("初始 CacheHitPct 应为 -1，实得 %d", st.CacheHitPct)
+	}
+
+	// 2) SSE usage 事件应携带真实 cacheRead 与 cacheHitPct
+	ev, ok := webEventFromCore(core.Event{
+		Kind: core.EvUsage,
+		Turn: 1,
+		Usage: &core.UsageInfo{
+			InputTokens:     1000,
+			OutputTokens:    120,
+			CacheReadTokens: 820,
+			CacheHit:        true,
+		},
+	})
+	if !ok || ev.Type != "usage" {
+		t.Fatalf("webEventFromCore EvUsage 失败: ok=%v type=%q", ok, ev.Type)
+	}
+	if ev.Data["cacheRead"] != 820 || ev.Data["cacheHitPct"] != 82 || ev.Data["cacheHit"] != true {
+		t.Fatalf("SSE usage 数据异常: %+v", ev.Data)
+	}
+
+	// 3) 实时 eventSink 更新状态快照与 JSON（无 omitempty，显式写出 0/-1）
+	h.eventSink(core.Event{
+		Kind: core.EvUsage,
+		Turn: 1,
+		Usage: &core.UsageInfo{
+			InputTokens:     1000,
+			OutputTokens:    120,
+			CacheReadTokens: 820,
+			CacheHit:        true,
+		},
+	})
+	st := h.state()
+	if st.CacheHitPct != 82 || st.LastCacheRead != 820 || st.LastInputTokens != 1000 {
+		t.Fatalf("实时命中率状态异常: pct=%d lastCache=%d lastIn=%d", st.CacheHitPct, st.LastCacheRead, st.LastInputTokens)
+	}
+
+	// 4) 切换会话后归零并验证 JSON 显式包含 cacheHitPct:-1
+	h.afterSessionChange()
+	st = h.state()
+	if st.CacheHitPct != -1 || st.LastCacheRead != 0 || st.LastInputTokens != 0 {
+		t.Fatalf("切换会话后应重置为 -1/0/0，实得 pct=%d lastCache=%d lastIn=%d", st.CacheHitPct, st.LastCacheRead, st.LastInputTokens)
+	}
+	raw, err := json.Marshal(st)
+	if err != nil {
+		t.Fatalf("marshal state 失败: %v", err)
+	}
+	if !strings.Contains(string(raw), `"cacheHitPct":-1`) {
+		t.Fatalf("JSON 应显式包含 cacheHitPct:-1，实得: %s", string(raw))
+	}
+
+	// 5) 无实时样本时，从持久化 UsageSummary 回退计算累计命中率
+	h.live.mu.Lock()
+	h.live.usageSummary = func() core.TaskUsageSummary {
+		return core.TaskUsageSummary{
+			Calls:           2,
+			InputTokens:     2000,
+			OutputTokens:    300,
+			CacheReadTokens: 1500,
+		}
+	}
+	h.live.mu.Unlock()
+	if got := h.state().CacheHitPct; got != 75 {
+		t.Fatalf("UsageSummary 回退命中率期望 75，实得 %d", got)
+	}
+
+	// 6) eventSink 推送的 SSE usage 帧包含 cacheRead/cacheHitPct，并累计本轮总量
+	ch := make(chan []byte, 64)
+	c := &webClient{ch: ch}
+	h.mu.Lock()
+	h.clients[c] = struct{}{}
+	h.mu.Unlock()
+	defer func() {
+		h.mu.Lock()
+		delete(h.clients, c)
+		h.mu.Unlock()
+	}()
+
+	h.eventSink(core.Event{
+		Kind: core.EvUsage,
+		Turn: 1,
+		Usage: &core.UsageInfo{
+			InputTokens:     1000,
+			OutputTokens:    100,
+			CacheReadTokens: 600,
+			CacheHit:        true,
+		},
+	})
+	select {
+	case msg := <-ch:
+		s := string(msg)
+		if !strings.Contains(s, `"cacheRead":600`) || !strings.Contains(s, `"cacheHitPct":60`) {
+			t.Fatalf("SSE usage 帧缺少缓存字段: %s", s)
+		}
+	default:
+		t.Fatal("期望 SSE 客户端收到 usage 帧")
+	}
+	h.eventSink(core.Event{
+		Kind: core.EvUsage,
+		Turn: 2,
+		Usage: &core.UsageInfo{
+			InputTokens:     1000,
+			OutputTokens:    100,
+			CacheReadTokens: 800,
+			CacheHit:        true,
+		},
+	})
+	if got := h.state().CacheHitPct; got != 80 {
+		t.Fatalf("最近一步命中率期望 80，实得 %d", got)
+	}
+	h.mu.Lock()
+	turnIn, turnCache := h.turnInputTokens, h.turnCacheRead
+	h.mu.Unlock()
+	if turnIn != 2000 || turnCache != 1400 || core.CacheHitPercent(turnIn, turnCache) != 70 {
+		t.Fatalf("本轮累计缓存命中异常: in=%d cache=%d pct=%d", turnIn, turnCache, core.CacheHitPercent(turnIn, turnCache))
+	}
+}

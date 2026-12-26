@@ -2,7 +2,7 @@
 import {
   $, $$, esc, MD, ICONS, I18N, MAX_DOM_MSGS, store, el, t,
   thinkLabel, permLabel, approvalShortLabel, toolKind, estimateTokens, formatNum,
-  toast, copyText, renderSpeed, updateCostPill, updateContextPill, setBusy,
+  toast, copyText, renderSpeed, renderCachePill, updateCostPill, updateContextPill, setBusy,
 } from './state.js';
 import { bridge } from './bridge.js';
 import { reportWebNotifyReady, notifyBrowser } from './notify.js';
@@ -106,11 +106,26 @@ export function applyState(s) {
   if (el.permPlanNote) {
     el.permPlanNote.classList.toggle('hidden', curMode !== 'plan');
   }
-  if (el.permAuditInfo) {
-    const key = curMode === 'plan'
-      ? 'perm.auditPlan'
-      : (effApproval === 'full' ? 'perm.auditFull' : (effApproval === 'auto' ? 'perm.auditAuto' : 'perm.auditAsk'));
-    el.permAuditInfo.textContent = t(key);
+  if (el.permInfoPop && !el.permInfoPop.classList.contains('hidden') && el.permInfoPop.dataset.key) {
+    const infoKey = el.permInfoPop.dataset.key;
+    const infoMap = {
+      workspace: ['perm.wsOpt', 'perm.auditWorkspace'],
+      global: ['perm.glOpt', 'perm.auditGlobal'],
+      ask: ['perm.askOpt', 'perm.auditAsk'],
+      auto: ['perm.autoOpt', 'perm.auditAuto'],
+      full: ['perm.fullOpt', 'perm.auditFull'],
+    };
+    const pair = infoMap[infoKey];
+    if (pair) {
+      if (el.permInfoTitle) el.permInfoTitle.textContent = t(pair[0]);
+      if (el.permInfoBody) {
+        let body = t(pair[1]);
+        if (curMode === 'plan' && (infoKey === 'ask' || infoKey === 'auto' || infoKey === 'full')) {
+          body += '\n\n' + t('perm.auditPlan');
+        }
+        el.permInfoBody.textContent = body;
+      }
+    }
   }
   if (el.permGranted) {
     const gDirs = Array.isArray(s.grantedDirs) ? s.grantedDirs : [];
@@ -160,6 +175,7 @@ export function applyState(s) {
     renderSpeed(s.tokPerSec, false);
   }
 
+  renderCachePill(false);
   updateCostPill(store.appState.usage);
   updateContextPill(s.contextTokens, s.contextSize);
 
@@ -768,6 +784,7 @@ function finishCurrentTurn(d) {
     store.appState.tokPerSec = d.tokPerSec;
     renderSpeed(d.tokPerSec, false);
   }
+  renderCachePill(false);
   if (store.curTurn) {
     const ct = store.curTurn;
     sealTextSeg(ct);
@@ -793,6 +810,9 @@ function finishCurrentTurn(d) {
     if (d.tokPerSec > 0) {
       const tpsDisp = d.tokPerSec >= 100 ? Math.round(d.tokPerSec) : Number(d.tokPerSec).toFixed(1).replace(/\.0$/, '');
       chips.push(`<span class="tps">⚡ ${tpsDisp} tok/s</span>`);
+    }
+    if (typeof d.cacheHitPct === 'number' && d.cacheHitPct >= 0) {
+      chips.push(`<span class="cache-hit${d.cacheHitPct >= 50 ? ' good' : ''}">${esc(t('turn.cacheHit', { pct: d.cacheHitPct }))}</span>`);
     }
     if (d.ms) chips.push(`<span>${(d.ms / 1000).toFixed(1)}s</span>`);
     if (d.reason && d.reason !== 'completed') chips.push(`<span class="chip bad">${esc(d.reason)}</span>`);
@@ -876,6 +896,12 @@ export function handleEvent(ev) {
       if (d.tokPerSec > 0) {
         store.appState.tokPerSec = d.tokPerSec;
         renderSpeed(d.tokPerSec, true);
+      }
+      if (typeof d.cacheHitPct === 'number' && d.cacheHitPct >= 0) {
+        store.appState.cacheHitPct = d.cacheHitPct;
+        store.appState.lastCacheRead = Number(d.cacheRead) || 0;
+        store.appState.lastInputTokens = Number(d.in) || 0;
+        renderCachePill(true);
       }
       break;
     case 'pojia': {

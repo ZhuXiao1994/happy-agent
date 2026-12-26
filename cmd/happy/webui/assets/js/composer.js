@@ -1,5 +1,5 @@
 /* happy · 底部工作台输入、附件上传、斜杠命令补全与底部工具栏控件 */
-import { $, $$, esc, ICONS, store, el, t, permLabel, toast, syncSendDisabled, closeAllPopMenus } from './state.js';
+import { $, $$, esc, ICONS, store, el, t, permLabel, approvalShortLabel, toast, syncSendDisabled, closeAllPopMenus, closePermInfo } from './state.js';
 import { bridge } from './bridge.js';
 import { openChangesModal } from './modals.js';
 
@@ -258,6 +258,7 @@ export function bindComposerEvents() {
   $$('button[data-perm]', el.permMenu).forEach((b) => {
     b.onclick = async () => {
       el.permMenu.classList.add('hidden');
+      closePermInfo();
       try {
         await setPermBoundary(b.dataset.perm);
       } catch (e) { toast(e.message, 'err'); }
@@ -266,13 +267,68 @@ export function bindComposerEvents() {
   $$('button[data-approval]', el.permMenu).forEach((b) => {
     b.onclick = async () => {
       el.permMenu.classList.add('hidden');
+      closePermInfo();
       const level = b.dataset.approval;
       try {
         await bridge.post('/api/approval', { approval: level });
-        toast(t('toast.approvalSwitched', { name: t(level === 'auto' ? 'perm.autoShort' : 'perm.askShort') }));
+        toast(t('toast.approvalSwitched', { name: approvalShortLabel(level) }));
       } catch (e) { toast(e.message, 'err'); }
     };
   });
+  const permInfoMap = {
+    workspace: ['perm.wsOpt', 'perm.auditWorkspace'],
+    global: ['perm.glOpt', 'perm.auditGlobal'],
+    ask: ['perm.askOpt', 'perm.auditAsk'],
+    auto: ['perm.autoOpt', 'perm.auditAuto'],
+    full: ['perm.fullOpt', 'perm.auditFull'],
+  };
+  $$('.perm-info-btn', el.permMenu).forEach((btn) => {
+    btn.onclick = (e) => {
+      e.stopPropagation();
+      e.preventDefault();
+      if (!el.permInfoPop) return;
+      const key = btn.dataset.permInfo;
+      const pair = permInfoMap[key];
+      if (!pair) return;
+      if (!el.permInfoPop.classList.contains('hidden') && el.permInfoPop.dataset.key === key) {
+        closePermInfo();
+        return;
+      }
+      if (el.permInfoTitle) el.permInfoTitle.textContent = t(pair[0]);
+      if (el.permInfoBody) {
+        let body = t(pair[1]);
+        if (store.appState.mode === 'plan' && (key === 'ask' || key === 'auto' || key === 'full')) {
+          body += '\n\n' + t('perm.auditPlan');
+        }
+        el.permInfoBody.textContent = body;
+      }
+      el.permInfoPop.dataset.key = key;
+      $$('.perm-info-btn', el.permMenu).forEach((b) => b.classList.toggle('open', b === btn));
+      const menuRect = el.permMenu.getBoundingClientRect();
+      el.permInfoPop.classList.toggle('flip-left', menuRect.right + 280 > window.innerWidth);
+      el.permInfoPop.classList.remove('hidden');
+      const row = btn.closest('.perm-opt-row');
+      if (row && window.innerWidth > 720) {
+        const popH = el.permInfoPop.offsetHeight || 120;
+        const maxTop = Math.max(0, el.permMenu.clientHeight - popH);
+        const desiredTop = Math.min(maxTop, Math.max(0, row.offsetTop - 4));
+        el.permInfoPop.style.top = `${desiredTop}px`;
+        el.permInfoPop.style.bottom = 'auto';
+      } else {
+        el.permInfoPop.style.top = '';
+        el.permInfoPop.style.bottom = '';
+      }
+    };
+  });
+  if (el.permInfoPop) {
+    el.permInfoPop.onclick = (e) => e.stopPropagation();
+  }
+  if (el.permInfoClose) {
+    el.permInfoClose.onclick = (e) => {
+      e.stopPropagation();
+      closePermInfo();
+    };
+  }
 
   el.thinkBtn.onclick = (e) => {
     e.stopPropagation();

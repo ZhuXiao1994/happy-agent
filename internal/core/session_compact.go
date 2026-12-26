@@ -271,7 +271,7 @@ func (s *Session) recordSummaryUsage(u Usage, known bool) {
 	}
 	s.pendingCompactIn += u.InputTokens
 	s.pendingCompactOut += u.OutputTokens
-	s.emit(usageEvent(s.turn, u.InputTokens, u.OutputTokens))
+	s.emit(usageEventWithCache(s.turn, u.InputTokens, u.OutputTokens, u.CacheReadTokens, u.CacheWriteTokens))
 }
 
 // drainCompactUsage 取出并清空暂存的摘要模型用量。

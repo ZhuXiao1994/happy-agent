@@ -162,6 +162,8 @@ func (h *webHost) startTurn(text string) error {
 	h.toolActive = 0
 	h.toolSpanStart = time.Time{}
 	h.turnToolDur = 0
+	h.turnInputTokens = 0
+	h.turnCacheRead = 0
 	roundID := h.nextRoundIDLocked()
 	pendingAttach := append([]core.Message(nil), h.pendingAttachMsgs...)
 	h.pendingAttachMsgs = nil
@@ -221,6 +223,8 @@ func (h *webHost) startTurn(text string) error {
 		h.mu.Lock()
 		toolDur := h.turnToolDur
 		tps := h.tokPerSec
+		turnIn := h.turnInputTokens
+		turnCache := h.turnCacheRead
 		genDur := wall - toolDur
 		if genDur < 20*time.Millisecond {
 			genDur = wall
@@ -243,6 +247,10 @@ func (h *webHost) startTurn(text string) error {
 			"out":                res.OutputTokens,
 			"ms":                 wall.Milliseconds(),
 			"tokPerSec":          tps,
+		}
+		if turnIn > 0 {
+			d["cacheRead"] = turnCache
+			d["cacheHitPct"] = core.CacheHitPercent(turnIn, turnCache)
 		}
 		if i := strings.Index(res.Final, core.BashChangeHeader); i >= 0 {
 			d["bashChanges"] = strings.TrimSpace(res.Final[i:])

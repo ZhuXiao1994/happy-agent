@@ -79,6 +79,13 @@ type webHost struct {
 	toolSpanStart time.Time
 	turnToolDur   time.Duration
 
+	// 提示词缓存命中率（实时最近一步 + 本轮累计；-1 表示无样本）
+	cacheHitPct     int
+	lastCacheRead   int
+	lastInputTokens int
+	turnInputTokens int
+	turnCacheRead   int
+
 	// 轮次级上下文控制（Web 专有；TUI 恒默认参与，不受影响）
 	roundsSynced      bool
 	baseMsgs          []core.Message // 首条真实用户消息之前的合成消息（如 /compact 摘要）
@@ -93,11 +100,12 @@ type webHost struct {
 
 func newWebHost(live *liveSession) *webHost {
 	return &webHost{
-		live:    live,
-		baseCtx: context.Background(),
-		quit:    make(chan struct{}),
-		clients: map[*webClient]struct{}{},
-		pending: map[string]*webApproval{},
+		live:        live,
+		baseCtx:     context.Background(),
+		quit:        make(chan struct{}),
+		clients:     map[*webClient]struct{}{},
+		pending:     map[string]*webApproval{},
+		cacheHitPct: -1,
 	}
 }
 
@@ -124,44 +132,47 @@ func (h *webHost) isRunning() bool {
 // ───────────────────────── 状态快照 ─────────────────────────
 
 type webState struct {
-	Version       string                `json:"version"`
-	Workspace     string                `json:"workspace"`
-	WorkspaceName string                `json:"workspaceName"`
-	Branch        string                `json:"branch"`
-	Provider      string                `json:"provider"`
-	Model         string                `json:"model"`
-	Providers     []string              `json:"providers"`
-	Mode          string                `json:"mode"`
-	Approval      string                `json:"approval"`
-	SavedApproval string                `json:"savedApproval"`
-	LegacyGoal    bool                  `json:"legacyGoal,omitempty"`
-	Boundary      string                `json:"boundary"`
-	GrantedDirs   []string              `json:"grantedDirs"`
-	Thinking      string                `json:"thinking"`
-	Lang          string                `json:"lang"`
-	Pojia         bool                  `json:"pojia"`
-	Notify        notify.Settings       `json:"notify"`
-	Goal          string                `json:"goal"`
-	LoopRounds    int                   `json:"loopRounds"`
-	LoopFocus     string                `json:"loopFocus"`
-	LoopCheck     string                `json:"loopCheck"`
-	Usage         core.TaskUsageSummary `json:"usage"`
-	Running       bool                  `json:"running"`
-	SessionFile   string                `json:"sessionFile"`
-	ContextTokens int                   `json:"contextTokens"`
-	ContextSize   int                   `json:"contextSize"`
-	TokPerSec     float64               `json:"tokPerSec"`
-	Turns         int                   `json:"turns"`
-	Steps         int                   `json:"steps"`
-	TTFTms        int64                 `json:"ttftMs"`
-	ModelMs       int64                 `json:"modelMs"`
-	ToolMs        int64                 `json:"toolMs"`
-	SnapshotErr   string                `json:"snapshotErr,omitempty"`
-	RecordErr     string                `json:"recordErr,omitempty"`
-	UsageErr      string                `json:"usageErr,omitempty"`
-	EvidenceErr   string                `json:"evidenceErr,omitempty"`
-	CheckpointErr string                `json:"checkpointErr,omitempty"`
-	EnvWrite      EnvWriteStatus        `json:"envWrite"`
+	Version         string                `json:"version"`
+	Workspace       string                `json:"workspace"`
+	WorkspaceName   string                `json:"workspaceName"`
+	Branch          string                `json:"branch"`
+	Provider        string                `json:"provider"`
+	Model           string                `json:"model"`
+	Providers       []string              `json:"providers"`
+	Mode            string                `json:"mode"`
+	Approval        string                `json:"approval"`
+	SavedApproval   string                `json:"savedApproval"`
+	LegacyGoal      bool                  `json:"legacyGoal,omitempty"`
+	Boundary        string                `json:"boundary"`
+	GrantedDirs     []string              `json:"grantedDirs"`
+	Thinking        string                `json:"thinking"`
+	Lang            string                `json:"lang"`
+	Pojia           bool                  `json:"pojia"`
+	Notify          notify.Settings       `json:"notify"`
+	Goal            string                `json:"goal"`
+	LoopRounds      int                   `json:"loopRounds"`
+	LoopFocus       string                `json:"loopFocus"`
+	LoopCheck       string                `json:"loopCheck"`
+	Usage           core.TaskUsageSummary `json:"usage"`
+	Running         bool                  `json:"running"`
+	SessionFile     string                `json:"sessionFile"`
+	ContextTokens   int                   `json:"contextTokens"`
+	ContextSize     int                   `json:"contextSize"`
+	TokPerSec       float64               `json:"tokPerSec"`
+	CacheHitPct     int                   `json:"cacheHitPct"`
+	LastCacheRead   int                   `json:"lastCacheRead"`
+	LastInputTokens int                   `json:"lastInputTokens"`
+	Turns           int                   `json:"turns"`
+	Steps           int                   `json:"steps"`
+	TTFTms          int64                 `json:"ttftMs"`
+	ModelMs         int64                 `json:"modelMs"`
+	ToolMs          int64                 `json:"toolMs"`
+	SnapshotErr     string                `json:"snapshotErr,omitempty"`
+	RecordErr       string                `json:"recordErr,omitempty"`
+	UsageErr        string                `json:"usageErr,omitempty"`
+	EvidenceErr     string                `json:"evidenceErr,omitempty"`
+	CheckpointErr   string                `json:"checkpointErr,omitempty"`
+	EnvWrite        EnvWriteStatus        `json:"envWrite"`
 }
 
 func (h *webHost) state() webState {
@@ -172,38 +183,50 @@ func (h *webHost) state() webState {
 	h.mu.Lock()
 	running := h.running
 	tps := h.tokPerSec
+	lastPct := h.cacheHitPct
+	lastCacheRead := h.lastCacheRead
+	lastIn := h.lastInputTokens
 	h.mu.Unlock()
 	s := webState{
-		Version:       strings.TrimSpace(buildVersion),
-		Workspace:     ws.Root,
-		WorkspaceName: ws.Name,
-		Provider:      ms.Current,
-		Model:         ms.Model,
-		Providers:     ms.Choices,
-		Mode:          l.CanonicalMode(),
-		Approval:      string(l.ApprovalLevel()),
-		SavedApproval: string(l.SavedApprovalLevel()),
-		LegacyGoal:    l.LegacyGoal(),
-		Boundary:      l.Boundary(),
-		GrantedDirs:   nonNil(l.GrantedDirs()),
-		Thinking:      l.Thinking(),
-		Lang:          l.Lang(),
-		Pojia:         l.Pojia(),
-		Notify:        l.NotifySettings(),
-		Goal:          l.GoalObjective(),
-		LoopRounds:    l.LoopRounds(),
-		LoopFocus:     l.LoopFocus(),
-		LoopCheck:     l.LoopCheckCmd(),
-		Usage:         l.UsageSummary(),
-		Running:       running,
-		SessionFile:   h.currentSessionFile(),
-		ContextTokens: l.ContextTokens(),
-		ContextSize:   ms.ContextSize,
-		TokPerSec:     tps,
-		Turns:         st.Turns,
-		Steps:         st.Steps,
-		ModelMs:       st.ModelDur.Milliseconds(),
-		ToolMs:        st.ToolDur.Milliseconds(),
+		Version:         strings.TrimSpace(buildVersion),
+		Workspace:       ws.Root,
+		WorkspaceName:   ws.Name,
+		Provider:        ms.Current,
+		Model:           ms.Model,
+		Providers:       ms.Choices,
+		Mode:            l.CanonicalMode(),
+		Approval:        string(l.ApprovalLevel()),
+		SavedApproval:   string(l.SavedApprovalLevel()),
+		LegacyGoal:      l.LegacyGoal(),
+		Boundary:        l.Boundary(),
+		GrantedDirs:     nonNil(l.GrantedDirs()),
+		Thinking:        l.Thinking(),
+		Lang:            l.Lang(),
+		Pojia:           l.Pojia(),
+		Notify:          l.NotifySettings(),
+		Goal:            l.GoalObjective(),
+		LoopRounds:      l.LoopRounds(),
+		LoopFocus:       l.LoopFocus(),
+		LoopCheck:       l.LoopCheckCmd(),
+		Usage:           l.UsageSummary(),
+		Running:         running,
+		SessionFile:     h.currentSessionFile(),
+		ContextTokens:   l.ContextTokens(),
+		ContextSize:     ms.ContextSize,
+		TokPerSec:       tps,
+		LastCacheRead:   lastCacheRead,
+		LastInputTokens: lastIn,
+		Turns:           st.Turns,
+		Steps:           st.Steps,
+		ModelMs:         st.ModelDur.Milliseconds(),
+		ToolMs:          st.ToolDur.Milliseconds(),
+	}
+	if lastPct >= 0 {
+		s.CacheHitPct = lastPct
+	} else if s.Usage.InputTokens > 0 {
+		s.CacheHitPct = core.CacheHitPercent(s.Usage.InputTokens, s.Usage.CacheReadTokens)
+	} else {
+		s.CacheHitPct = -1
 	}
 	if st.TTFTSeen {
 		s.TTFTms = st.TTFT.Milliseconds()

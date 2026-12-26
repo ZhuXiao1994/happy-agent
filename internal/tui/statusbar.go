@@ -352,6 +352,22 @@ func (s *statusData) updateFromResult(inTokens, outTokens int, cacheHit bool, du
 	}
 }
 
+// updateFromResultPct 用一轮的结果与真实缓存命中率百分比（0-100；<0 表示未知）更新状态栏。
+func (s *statusData) updateFromResultPct(inTokens, outTokens, cacheHitPct int, dur time.Duration) {
+	s.ContextUsed = inTokens
+	if dur > 0 && outTokens > 0 {
+		s.TokPerSec = float64(outTokens) / dur.Seconds()
+	}
+	if cacheHitPct >= 0 {
+		if cacheHitPct > 100 {
+			cacheHitPct = 100
+		}
+		s.CacheHitPct = cacheHitPct
+	} else if inTokens > 0 {
+		s.CacheHitPct = 0
+	}
+}
+
 // truncateANSI 按终端显示宽度截断一段含 ANSI SGR 的字符串，避免超宽折行。
 //
 // SGR 序列（\x1b[...m）整段保留且不计宽度；其它字符按 displayWidth 累加，
