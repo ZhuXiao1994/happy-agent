@@ -18,6 +18,7 @@ func TestExpandPrefix(t *testing.T) {
 		{"p", "plan"},
 		{"pl", "plan"},
 		{"plan", "plan"},
+		{"b", "build"},
 		{"d", "default"},
 		{"y", "yolo"},
 		{"g", "goal"},
@@ -27,7 +28,7 @@ func TestExpandPrefix(t *testing.T) {
 		{"PLAN", "PLAN"}, // 大小写不匹配（调用方已 ToLower）
 	}
 	for _, c := range cases {
-		if got := expandPrefix(c.arg, modeChoices); got != c.want {
+		if got := expandPrefix(c.arg, modeAllChoices); got != c.want {
 			t.Errorf("expandPrefix(%q) = %q，期望 %q", c.arg, got, c.want)
 		}
 	}

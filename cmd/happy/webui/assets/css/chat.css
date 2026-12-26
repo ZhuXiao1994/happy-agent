@@ -402,6 +402,8 @@ body.has-messages .welcome { display: none; }
 }
 .turn-foot .chip.bad { color: var(--warn); }
 .turn-foot .tps { color: var(--text-dim); font-weight: 550; }
+.turn-foot .cache-hit { color: var(--text-dim); font-weight: 550; }
+.turn-foot .cache-hit.good { color: var(--ok); }
 .turn-foot .act {
   opacity: 0;
   transition: opacity .15s;

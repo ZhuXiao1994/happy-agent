@@ -22,10 +22,14 @@ func TestGateSetModeTakesEffectImmediately(t *testing.T) {
 	ap := &recordingApprover{choice: ChoiceYes}
 	gate := NewGate(g, ap, ModeDefault)
 
-	// default：工作区内的普通写命令按现有规格直接放行（不询问）。
+	// default（Ask）：工作区内的普通写命令会询问用户。
 	if err := gate.CheckCommand(t.Context(), `Set-Content a.txt x`); err != nil {
-		t.Fatalf("default 模式工作区内写命令应放行，实得: %v", err)
+		t.Fatalf("default 模式经确认的工作区内写命令应放行，实得: %v", err)
 	}
+	if !ap.called {
+		t.Fatal("default（Ask）模式工作区内普通写命令应询问用户")
+	}
+	ap.called = false
 
 	// 切到 plan：同样一条命令必须被拒，且**不能**走询问（plan 是硬只读）。
 	gate.SetMode(ModePlan)
@@ -41,10 +45,10 @@ func TestGateSetModeTakesEffectImmediately(t *testing.T) {
 		t.Fatalf("plan 模式应放行只读命令，实得: %v", err)
 	}
 
-	// 切回 default：写命令恢复放行，说明 SetMode 是双向生效的。
+	// 切回 default：写命令恢复询问后放行，说明 SetMode 是双向生效的。
 	gate.SetMode(ModeDefault)
-	if err := gate.CheckCommand(t.Context(), `Set-Content a.txt x`); err != nil {
-		t.Fatalf("切回 default 后写命令应放行，实得: %v", err)
+	if err := gate.CheckCommand(t.Context(), `Set-Content a.txt x`); err != nil || !ap.called {
+		t.Fatalf("切回 default 后写命令应询问后放行，called=%v err=%v", ap.called, err)
 	}
 }
 

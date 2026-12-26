@@ -178,9 +178,25 @@ func permissionRank(p core.PermissionLevel) int {
 		return 1
 	case core.PermAuto:
 		return 2
+	case core.PermFull:
+		return 3
 	default:
 		return 1
 	}
+}
+
+// resolveResumePermission 计算 CLI --resume-task 的有效批准档位：
+// - 若用户/环境变量显式指定了权限策略（或配置强制 plan），与检查点原授权取更严交集，绝不提权；
+// - 若未显式指定，则沿用检查点原授权（缺失时按保守的 Ask 处理）。
+func resolveResumePermission(cpPerm core.PermissionLevel, explicitSpec bool, curMode string, approvalOverride core.PermissionLevel) core.PermissionLevel {
+	effPerm := cpPerm
+	if effPerm == "" {
+		effPerm = core.PermAsk
+	}
+	if explicitSpec {
+		effPerm = intersectPermission(effPerm, currentPermLevel(curMode, approvalOverride))
+	}
+	return effPerm
 }
 
 // intersectPermission 取检查点原授权与当前运行策略中更严格的一项，确保恢复绝不提权。
@@ -211,12 +227,13 @@ func intersectBoundary(orig, cur string) string {
 }
 
 func currentPermLevel(mode string, approvalOverride core.PermissionLevel) core.PermissionLevel {
+	if strings.EqualFold(strings.TrimSpace(mode), "plan") {
+		return core.PermReadOnly
+	}
 	if approvalOverride != "" {
 		return approvalOverride
 	}
 	switch strings.ToLower(strings.TrimSpace(mode)) {
-	case "plan":
-		return core.PermReadOnly
 	case "yolo", "goal", "loop":
 		return core.PermAuto
 	default:
@@ -228,7 +245,7 @@ func modeForPerm(p core.PermissionLevel) string {
 	switch p {
 	case core.PermReadOnly:
 		return "plan"
-	case core.PermAuto:
+	case core.PermAuto, core.PermFull:
 		return "yolo"
 	default:
 		return "default"
@@ -250,6 +267,9 @@ func buildTaskProfile(mode, boundary string, approvalOverride core.PermissionLev
 			return core.ExecutionProfile{}, err
 		}
 	}
+	if strings.EqualFold(strings.TrimSpace(mode), "plan") {
+		prof.Permission = core.PermReadOnly
+	}
 	return prof, nil
 }
 
@@ -262,6 +282,12 @@ type iterativeTaskOptions struct {
 	UserPrompt            string
 	Objective             string
 	Focus                 string
+	Acceptance            []string
+	Constraints           []string
+	ReviseObjective       string
+	AddAcceptance         []string
+	AddConstraints        []string
+	RevisionReason        string
 	Check                 *core.CheckSpec
 	CriticTools           core.ToolRunner
 	MaxRounds             int
@@ -305,6 +331,12 @@ func runIterativeTask(ctx context.Context, sess *core.Session, opts iterativeTas
 		UserPrompt:            opts.UserPrompt,
 		Objective:             opts.Objective,
 		Focus:                 opts.Focus,
+		Acceptance:            opts.Acceptance,
+		Constraints:           opts.Constraints,
+		ReviseObjective:       opts.ReviseObjective,
+		AddAcceptance:         opts.AddAcceptance,
+		AddConstraints:        opts.AddConstraints,
+		RevisionReason:        opts.RevisionReason,
 		Check:                 opts.Check,
 		CriticTools:           opts.CriticTools,
 		MaxRounds:             opts.MaxRounds,

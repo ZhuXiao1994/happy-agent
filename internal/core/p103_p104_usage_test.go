@@ -191,3 +191,50 @@ func TestReviewFixtureSummaryUsage(t *testing.T) {
 		}
 	})
 }
+
+func TestCacheHitPercentAndEvUsageCache(t *testing.T) {
+	cases := []struct {
+		in, cache, want int
+	}{
+		{0, 0, -1},
+		{-10, 5, -1},
+		{1000, 0, 0},
+		{1000, -5, 0},
+		{1000, 750, 75},
+		{1000, 666, 67},
+		{1000, 1200, 100},
+	}
+	for _, tc := range cases {
+		if got := CacheHitPercent(tc.in, tc.cache); got != tc.want {
+			t.Errorf("CacheHitPercent(%d, %d) = %d, want %d", tc.in, tc.cache, got, tc.want)
+		}
+	}
+
+	var gotUsage *UsageInfo
+	m := &countingStopModel{
+		onCall: func(n int) []ModelDelta {
+			return []ModelDelta{
+				{Text: "done"},
+				{HasUsage: true, UsageIn: 1000, UsageOut: 100, CacheRead: 820, CacheWrite: 40},
+				{Stop: "stop"},
+			}
+		},
+	}
+	s := NewSession(LoopConfig{
+		Model: m,
+		Tools: &stubRunner{},
+		OnEvent: func(e Event) {
+			if e.Kind == EvUsage && e.Usage != nil {
+				u := *e.Usage
+				gotUsage = &u
+			}
+		},
+	})
+	_ = s.Run(context.Background(), "hi")
+	if gotUsage == nil {
+		t.Fatal("期望收到 EvUsage 事件")
+	}
+	if !gotUsage.CacheHit || gotUsage.CacheReadTokens != 820 || gotUsage.CacheWriteTokens != 40 {
+		t.Fatalf("EvUsage 缓存字段异常: %+v", gotUsage)
+	}
+}

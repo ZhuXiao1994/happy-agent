@@ -470,6 +470,7 @@ func (r *REPL) afterSessionLoad(header string) {
 	r.printRecentDialog()
 	r.bar.ContextUsed = r.Sess.ContextTokens()
 	r.bar.TokPerSec = 0
+	r.bar.CacheHitPct = -1
 	r.syncBarStatic()
 	r.drawBar()
 	r.out.Flush()
@@ -689,8 +690,7 @@ func (r *REPL) EventSink() func(core.Event) {
 			}
 			if e.Finished != nil {
 				dur := time.Since(r.turnStart)
-				cacheHit := r.bar.CacheHitPct == 100 // 由 EvUsage 预置
-				r.bar.updateFromResult(e.Finished.InputTokens, e.Finished.OutputTokens, cacheHit, dur)
+				r.bar.updateFromResultPct(e.Finished.InputTokens, e.Finished.OutputTokens, r.bar.CacheHitPct, dur)
 			}
 			if e.Finished != nil && (e.Finished.InputTokens > 0 || e.Finished.OutputTokens > 0) {
 				r.emitf("%s\n", style.FG(style.Muted,
@@ -708,8 +708,18 @@ func (r *REPL) EventSink() func(core.Event) {
 			}
 
 		case core.EvUsage:
-			if e.Usage != nil && e.Usage.CacheHit {
-				r.bar.CacheHitPct = 100
+			if e.Usage != nil {
+				if e.Usage.InputTokens > 0 {
+					if e.Usage.CacheReadTokens > 0 {
+						r.bar.CacheHitPct = core.CacheHitPercent(e.Usage.InputTokens, e.Usage.CacheReadTokens)
+					} else if e.Usage.CacheHit {
+						r.bar.CacheHitPct = 100
+					} else {
+						r.bar.CacheHitPct = 0
+					}
+				} else if e.Usage.CacheHit {
+					r.bar.CacheHitPct = 100
+				}
 			}
 		}
 	}
@@ -897,6 +907,9 @@ func (r *REPL) syncBarStatic() {
 	r.bar.Mode = r.Sess.Mode()
 	r.bar.Pojia = r.Sess.Pojia()
 	r.bar.Boundary = r.Sess.Boundary()
+	if ap, ok := r.Sess.(interface{ Approval() string }); ok {
+		r.bar.Approval = ap.Approval()
+	}
 	// 当前工作区（T5）：底栏显示目录名，便于随时确认在哪个目录干活。
 	r.bar.Workspace = r.Sess.WorkspaceInfo().Name
 	// 思考深度：优先用户用 /think 设置的真实值；未设置时从模型名派生一个合理默认。
@@ -1071,7 +1084,7 @@ func (r *REPL) handleCommand(cmd string) bool {
 	var choices []string
 	switch name {
 	case "/mode":
-		choices = modeChoices
+		choices = modeAllChoices
 	case "/perm":
 		choices = permChoices
 	case "/think":
@@ -1334,13 +1347,8 @@ func (r *REPL) handleCommand(cmd string) bool {
 			// 里程碑 188：无参 /mode 改成和 /provider 一样的交互菜单——
 			// 弹 ↑↓ 选择当前模式（真终端），不可用时退回数字选择。
 			r.modeSelectFlow()
-		} else if arg != "plan" && arg != "default" && arg != "yolo" && arg != "goal" && arg != "loop" {
+		} else if arg != "plan" && arg != "build" && arg != "loop" && arg != "default" && arg != "yolo" && arg != "goal" {
 			// 非法模式名必须拒绝。
-			//
-			// 缺陷（里程碑 89）：原来直接把 arg 塞给 SetMode 并回显
-			// "模式已切换为 badmode"，用户以为切到了某个模式，
-			// 实际 Gate 里 plan/yolo 的判断全不匹配，退化成 default。
-			// 行为虽然偏保守（不会放开权限），但**显示与实际不一致**。
 			fmt.Fprintf(r.out, "%s\n", style.FG(style.Error,
 				i18n.Tf("msg.unknown_mode", arg)))
 		} else {
@@ -1391,12 +1399,37 @@ func (r *REPL) handleCommand(cmd string) bool {
 				suffix = style.FG(style.Muted, i18n.T("msg.plan_readonly"))
 			}
 			fmt.Fprintf(r.out, "%s%s\n", i18n.Tf("msg.boundary_now", r.Sess.Boundary()), suffix)
+			if ap, ok := r.Sess.(interface{ Approval() string }); ok {
+				if cur := ap.Approval(); cur != "" {
+					fmt.Fprintf(r.out, "当前审批策略: %s\n", cur)
+				}
+			}
+			if gp, ok := r.Sess.(interface{ GrantedDirs() []string }); ok {
+				dirs := gp.GrantedDirs()
+				if len(dirs) > 0 {
+					fmt.Fprintf(r.out, "已授权「本目录允许」: %s\n", strings.Join(dirs, ", "))
+				} else {
+					fmt.Fprintln(r.out, "已授权「本目录允许」: 无")
+				}
+			}
 		case "global", "ws", "workspace":
 			if arg == "ws" {
 				arg = "workspace"
 			}
 			r.Sess.SetBoundary(arg)
 			fmt.Fprintf(r.out, "%s\n", style.FG(style.Warn, i18n.Tf("msg.boundary_set", arg)))
+		case "ask", "auto", "full":
+			if setter, ok := r.Sess.(interface{ SetApproval(string) bool }); ok && setter.SetApproval(arg) {
+				note := ""
+				if r.Sess.Mode() == "plan" {
+					note = "（当前处于 plan 只读模式，退出 plan 后生效）"
+				} else if arg == "full" {
+					note = "（仅本会话生效；系统保护目录与硬禁止命令仍拒绝）"
+				}
+				fmt.Fprintf(r.out, "%s\n", style.FG(style.Warn, "审批策略已设为: "+arg+note))
+			} else {
+				fmt.Fprintln(r.out, i18n.T("msg.usage_perm"))
+			}
 		default:
 			fmt.Fprintln(r.out, i18n.T("msg.usage_perm"))
 		}
@@ -1859,6 +1892,7 @@ func (r *REPL) applySwitchWorkspace(path string) {
 	// 对话已清空：底栏上下文用量/吞吐归零，并按新工作区刷新静态字段与底栏。
 	r.bar.ContextUsed = 0
 	r.bar.TokPerSec = 0
+	r.bar.CacheHitPct = -1
 	r.syncBarStatic()
 	if r.scr != nil {
 		r.scr.status = r.screenStatusText()
@@ -1880,6 +1914,14 @@ type loopConfigurable interface {
 func (r *REPL) applyMode(mode string, extra []string) {
 	r.Sess.SetMode(mode)
 	msg := i18n.Tf("msg.mode_set", mode)
+	switch mode {
+	case "default":
+		msg += "（兼容别名：Build · Ask）"
+	case "yolo":
+		msg += "（兼容别名：Build · Auto）"
+	case "goal":
+		msg += "（兼容别名：Loop · 旧 goal 自检/check）"
+	}
 	if mode == "goal" {
 		if len(extra) > 0 {
 			obj := strings.Join(extra, " ")
@@ -3679,11 +3721,14 @@ func (r *REPL) reportSnapshotError() {
 	r.out.Flush()
 }
 
-// modeChoices 是 /mode 的合法参数（顺序即帮助里的展示顺序）。
-var modeChoices = []string{"plan", "default", "yolo", "goal", "loop"}
+// modeChoices 是 /mode 交互菜单展示的三模式预设（plan | build | loop）。
+var modeChoices = []string{"plan", "build", "loop"}
 
-// permChoices 是 /perm 的合法参数。
-var permChoices = []string{"workspace", "global"}
+// modeAllChoices 包含新三模式与旧五模式兼容别名，供 /mode <prefix> 展开使用。
+var modeAllChoices = []string{"plan", "build", "loop", "default", "yolo", "goal"}
+
+// permChoices 是 /perm 的合法参数（操作范围与审批策略）。
+var permChoices = []string{"workspace", "global", "ask", "auto"}
 
 // expandPrefix 把唯一前缀展开成完整值；无匹配或多义时原样返回。
 //

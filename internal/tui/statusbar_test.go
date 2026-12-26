@@ -1,9 +1,13 @@
 package tui
 
 import (
+	"bufio"
+	"bytes"
 	"strings"
 	"testing"
 	"time"
+
+	"happy-agent/internal/core"
 )
 
 // renderBottomBar 应把供应商、模型、思考深度、吞吐、上下文、缓存都渲染进一行。
@@ -229,5 +233,57 @@ func TestRenderBarLines_UnknownWidthOneLine(t *testing.T) {
 	lines := renderBarLines(d, 0)
 	if len(lines) != 1 {
 		t.Fatalf("未知宽度应为 1 行，实得 %d", len(lines))
+	}
+}
+
+func TestStatusData_UpdateFromResultPct(t *testing.T) {
+	var d statusData
+	d.CacheHitPct = -1
+	d.updateFromResultPct(4000, 100, 75, 2*time.Second)
+	if d.CacheHitPct != 75 || d.ContextUsed != 4000 || d.TokPerSec != 50 {
+		t.Fatalf("unexpected statusData: %+v", d)
+	}
+	d.updateFromResultPct(4000, 100, 150, 2*time.Second)
+	if d.CacheHitPct != 100 {
+		t.Fatalf("expected clamp to 100, got %d", d.CacheHitPct)
+	}
+	d.CacheHitPct = -1
+	d.updateFromResultPct(2000, 50, -1, time.Second)
+	if d.CacheHitPct != 0 {
+		t.Fatalf("expected unknown pct with input tokens to become 0, got %d", d.CacheHitPct)
+	}
+}
+
+func TestREPLEventSinkPreservesCacheHitPct(t *testing.T) {
+	var buf bytes.Buffer
+	r := &REPL{
+		out:       bufio.NewWriter(&buf),
+		bar:       statusData{CacheHitPct: -1},
+		turnStart: time.Now().Add(-time.Second),
+	}
+	sink := r.EventSink()
+	sink(core.Event{
+		Kind: core.EvUsage,
+		Turn: 1,
+		Usage: &core.UsageInfo{
+			InputTokens:     1000,
+			OutputTokens:    100,
+			CacheReadTokens: 750,
+			CacheHit:        true,
+		},
+	})
+	if r.bar.CacheHitPct != 75 {
+		t.Fatalf("EvUsage 后期望 CacheHitPct=75，实得 %d", r.bar.CacheHitPct)
+	}
+	sink(core.Event{
+		Kind: core.EvTurnFinished,
+		Finished: &core.TurnResult{
+			Reason:       "completed",
+			InputTokens:  1000,
+			OutputTokens: 100,
+		},
+	})
+	if r.bar.CacheHitPct != 75 {
+		t.Fatalf("EvTurnFinished 后不应把真实命中率 75%% 覆写成 %d%%", r.bar.CacheHitPct)
 	}
 }

@@ -53,7 +53,7 @@ func TestCommandWorkspaceOutsideDenied(t *testing.T) {
 	}
 }
 
-// global 边界下，普通工作区外路径写入应放行（非系统保护）。
+// global 边界下，普通工作区外路径写入扩大范围不等于自动批准，Ask 与 Auto 均必须人工确认。
 func TestCommandGlobalOutsideAllowed(t *testing.T) {
 	base := t.TempDir()
 	root := filepath.Join(base, "root")
@@ -61,9 +61,17 @@ func TestCommandGlobalOutsideAllowed(t *testing.T) {
 	outside := filepath.Join(t.TempDir(), "outside.txt")
 	for _, mode := range []Mode{ModeDefault, ModeYolo, ModeGoal} {
 		g, _ := NewGuard(Policy{Root: root, Boundary: BoundaryGlobal})
-		gate := NewGate(g, nil, mode) // nil approver：若触发询问会失败
+		nilGate := NewGate(g, nil, mode)
+		if err := nilGate.CheckCommand(t.Context(), `New-Item `+outside); err == nil {
+			t.Errorf("%s/global 下无审批器时越界写必须被拒绝", mode)
+		}
+		ap := &tierCountingApprover{choice: ChoiceYes}
+		gate := NewGate(g, ap, mode)
 		if err := gate.CheckCommand(t.Context(), `New-Item `+outside); err != nil {
-			t.Errorf("%s/global 下非系统保护越界写应放行，实得: %v", mode, err)
+			t.Errorf("%s/global 下经人工确认的越界写应放行，实得: %v", mode, err)
+		}
+		if len(ap.reqs) != 1 || !ap.reqs[0].MustApprove {
+			t.Errorf("%s/global 下越界写命令必须触发 MustApprove 审批，实得 %+v", mode, ap.reqs)
 		}
 	}
 }

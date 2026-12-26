@@ -95,10 +95,27 @@ func (h *webHost) eventSink(e core.Event) {
 			h.stepStart = now
 		}
 	case core.EvUsage:
-		if e.Usage != nil && e.Usage.OutputTokens > 0 && !h.stepStart.IsZero() {
-			if dur := now.Sub(h.stepStart); dur > 15*time.Millisecond {
-				stepTPS = round1(float64(e.Usage.OutputTokens) / dur.Seconds())
-				h.tokPerSec = stepTPS
+		if e.Usage != nil {
+			if e.Usage.OutputTokens > 0 && !h.stepStart.IsZero() {
+				if dur := now.Sub(h.stepStart); dur > 15*time.Millisecond {
+					stepTPS = round1(float64(e.Usage.OutputTokens) / dur.Seconds())
+					h.tokPerSec = stepTPS
+				}
+			}
+			if e.Usage.InputTokens > 0 {
+				var stepCachePct int
+				if e.Usage.CacheReadTokens > 0 {
+					stepCachePct = core.CacheHitPercent(e.Usage.InputTokens, e.Usage.CacheReadTokens)
+				} else if e.Usage.CacheHit {
+					stepCachePct = 100
+				}
+				h.cacheHitPct = stepCachePct
+				h.lastCacheRead = e.Usage.CacheReadTokens
+				h.lastInputTokens = e.Usage.InputTokens
+				h.turnInputTokens += e.Usage.InputTokens
+				h.turnCacheRead += e.Usage.CacheReadTokens
+			} else if e.Usage.CacheHit {
+				h.cacheHitPct = 100
 			}
 		}
 	}
@@ -149,9 +166,24 @@ func webEventFromCore(e core.Event) (webEvent, bool) {
 		if e.Usage == nil {
 			return webEvent{}, false
 		}
-		return webEvent{"usage", map[string]any{
-			"in": e.Usage.InputTokens, "out": e.Usage.OutputTokens, "cacheHit": e.Usage.CacheHit,
-		}}, true
+		d := map[string]any{
+			"in":        e.Usage.InputTokens,
+			"out":       e.Usage.OutputTokens,
+			"cacheRead": e.Usage.CacheReadTokens,
+			"cacheHit":  e.Usage.CacheHit || e.Usage.CacheReadTokens > 0,
+		}
+		if e.Usage.InputTokens > 0 {
+			if e.Usage.CacheReadTokens > 0 {
+				d["cacheHitPct"] = core.CacheHitPercent(e.Usage.InputTokens, e.Usage.CacheReadTokens)
+			} else if e.Usage.CacheHit {
+				d["cacheHitPct"] = 100
+			} else {
+				d["cacheHitPct"] = 0
+			}
+		} else if e.Usage.CacheHit {
+			d["cacheHitPct"] = 100
+		}
+		return webEvent{"usage", d}, true
 	case core.EvTurnFinished:
 		d := map[string]any{}
 		if e.Finished != nil {

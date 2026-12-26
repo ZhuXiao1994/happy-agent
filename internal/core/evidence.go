@@ -27,9 +27,13 @@ const (
 
 // TaskSpec 保存原始任务目标、验收项与用户不可变约束（压缩时永不丢弃）。
 type TaskSpec struct {
-	OriginalPrompt string   `json:"original_prompt"`
-	Acceptance     []string `json:"acceptance,omitempty"`
-	Constraints    []string `json:"constraints,omitempty"`
+	OriginalPrompt  string           `json:"original_prompt"`
+	Objective       string           `json:"objective,omitempty"`
+	ContractVersion int              `json:"contract_version,omitempty"`
+	Acceptance      []string         `json:"acceptance,omitempty"`
+	AcceptanceItems []AcceptanceItem `json:"acceptance_items,omitempty"`
+	Constraints     []string         `json:"constraints,omitempty"`
+	Revisions       []GoalRevision   `json:"revisions,omitempty"`
 }
 
 // FileEvidence 记录跨模块文件的读取/修改版本轨迹。
@@ -54,6 +58,7 @@ type ValidationEvidence struct {
 	ExplicitCheck        bool      `json:"explicit_check,omitempty"`
 	Summary              string    `json:"summary"`
 	CodeVersion          string    `json:"code_version"`
+	ContractVersion      int       `json:"contract_version,omitempty"`
 	WorkspaceFingerprint string    `json:"workspace_fingerprint,omitempty"`
 	LogRef               string    `json:"log_ref,omitempty"`
 	Turn                 int       `json:"turn"`
@@ -83,6 +88,7 @@ type PendingWorkItem struct {
 type TaskCheckpoint struct {
 	Phase                string  `json:"phase"`
 	CandidateVersion     string  `json:"candidate_version"`
+	ContractVersion      int     `json:"contract_version,omitempty"`
 	WorkspaceFingerprint string  `json:"workspace_fingerprint,omitempty"`
 	WorkspaceUnknown     bool    `json:"workspace_unknown,omitempty"`
 	WorkspaceUnknownWhy  string  `json:"workspace_unknown_why,omitempty"`
@@ -469,6 +475,9 @@ func (l *EvidenceLedger) RecordValidation(v ValidationEvidence, rawLog string) V
 	if v.WorkspaceFingerprint == "" {
 		v.WorkspaceFingerprint = l.checkpoint.WorkspaceFingerprint
 	}
+	if v.ContractVersion <= 0 && l.spec.ContractVersion > 0 {
+		v.ContractVersion = l.spec.ContractVersion
+	}
 	l.validations = append(l.validations, v)
 	if len(l.validations) > 20 {
 		l.validations = l.validations[len(l.validations)-20:]
@@ -499,25 +508,62 @@ func validationFreshnessFor(cp TaskCheckpoint, v ValidationEvidence) string {
 	if cp.WorkspaceFingerprint != "" && v.WorkspaceFingerprint != "" && v.WorkspaceFingerprint != cp.WorkspaceFingerprint {
 		return "STALE"
 	}
+	if cp.ContractVersion > 0 && v.ContractVersion > 0 && v.ContractVersion != cp.ContractVersion {
+		return "STALE"
+	}
 	return "CURRENT"
 }
 
-// SetTaskSpec 显式设置任务规格（原始目标、验收项与不可变约束）。
+// SetTaskSpec 显式设置任务规格（原始目标、验收项与不可变约束），自动规范化并确保默认 R1。
 func (l *EvidenceLedger) SetTaskSpec(spec TaskSpec) {
 	if l == nil {
 		return
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	merged := l.spec
 	if strings.TrimSpace(spec.OriginalPrompt) != "" {
-		l.spec.OriginalPrompt = strings.TrimSpace(spec.OriginalPrompt)
+		merged.OriginalPrompt = strings.TrimSpace(spec.OriginalPrompt)
+	}
+	if strings.TrimSpace(spec.Objective) != "" {
+		merged.Objective = strings.TrimSpace(spec.Objective)
+	}
+	if spec.ContractVersion > merged.ContractVersion {
+		merged.ContractVersion = spec.ContractVersion
 	}
 	for _, a := range spec.Acceptance {
-		l.spec.Acceptance = appendUniqueTrimmed(l.spec.Acceptance, a)
+		merged.Acceptance = appendUniqueTrimmed(merged.Acceptance, a)
+	}
+	for _, it := range spec.AcceptanceItems {
+		merged.AcceptanceItems = append(merged.AcceptanceItems, it)
 	}
 	for _, c := range spec.Constraints {
-		l.spec.Constraints = appendUniqueTrimmed(l.spec.Constraints, c)
+		merged.Constraints = appendUniqueTrimmed(merged.Constraints, c)
 	}
+	if len(spec.Revisions) > len(merged.Revisions) {
+		merged.Revisions = append([]GoalRevision(nil), spec.Revisions...)
+	}
+	l.spec = NormalizeTaskSpec(merged)
+	if l.spec.ContractVersion > 0 {
+		l.checkpoint.ContractVersion = l.spec.ContractVersion
+	}
+}
+
+// ReviseTaskSpec 显式修订任务目标（追加必达验收项/约束、递增契约版本并使旧验证失效）。
+func (l *EvidenceLedger) ReviseTaskSpec(reason, amendObjective string, addAcceptance, addConstraints []string) int {
+	if l == nil {
+		return 0
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	updated, changed := ApplyGoalRevision(l.spec, reason, amendObjective, addAcceptance, addConstraints)
+	if !changed {
+		return l.spec.ContractVersion
+	}
+	l.spec = updated
+	l.checkpoint.ContractVersion = updated.ContractVersion
+	l.advanceCodeVersionLocked()
+	return updated.ContractVersion
 }
 
 // CaptureUserPrompt 首次收到非合成真人消息时锁定原始任务目标，并自动抽取明显约束与验收项。
@@ -758,6 +804,7 @@ func (l *EvidenceLedger) RecordTool(turn int, call ToolCall, out ToolOutcome) {
 			Passed:               !out.IsError,
 			Summary:              summarizeValidationOutput(out.Content, out.IsError),
 			CodeVersion:          ver,
+			ContractVersion:      l.spec.ContractVersion,
 			WorkspaceFingerprint: fp,
 			LogRef:               ref,
 			Turn:                 turn,
@@ -828,9 +875,13 @@ func (l *EvidenceLedger) Snapshot() EvidenceSnapshot {
 	defer l.mu.RUnlock()
 	snap := EvidenceSnapshot{
 		Spec: TaskSpec{
-			OriginalPrompt: l.spec.OriginalPrompt,
-			Acceptance:     append([]string(nil), l.spec.Acceptance...),
-			Constraints:    append([]string(nil), l.spec.Constraints...),
+			OriginalPrompt:  l.spec.OriginalPrompt,
+			Objective:       l.spec.Objective,
+			ContractVersion: l.spec.ContractVersion,
+			Acceptance:      append([]string(nil), l.spec.Acceptance...),
+			AcceptanceItems: append([]AcceptanceItem(nil), l.spec.AcceptanceItems...),
+			Constraints:     append([]string(nil), l.spec.Constraints...),
+			Revisions:       append([]GoalRevision(nil), l.spec.Revisions...),
 		},
 		Validations: append([]ValidationEvidence(nil), l.validations...),
 		Decisions:   append([]DecisionEvidence(nil), l.decisions...),
@@ -922,14 +973,43 @@ func (l *EvidenceLedger) RenderBrief(maxBytes int) string {
 	var coreSec strings.Builder
 	coreSec.WriteString("<task_evidence>\n")
 	coreSec.WriteString("## TaskSpec（不可因压缩丢失）\n")
+	if snap.Spec.ContractVersion > 0 {
+		fmt.Fprintf(&coreSec, "- 契约版本: v%d\n", snap.Spec.ContractVersion)
+	}
 	if snap.Spec.OriginalPrompt != "" {
 		coreSec.WriteString("- 原始目标: " + snap.Spec.OriginalPrompt + "\n")
 	}
-	for _, a := range snap.Spec.Acceptance {
-		coreSec.WriteString("- 验收项: " + a + "\n")
+	if len(snap.Spec.AcceptanceItems) > 0 {
+		for _, it := range snap.Spec.AcceptanceItems {
+			line := fmt.Sprintf("- 验收项 %s: %s", it.ID, it.Text)
+			if it.EvidenceRef != "" {
+				line += " [evidence:" + it.EvidenceRef + "]"
+			}
+			coreSec.WriteString(line + "\n")
+		}
+	} else {
+		for _, a := range snap.Spec.Acceptance {
+			coreSec.WriteString("- 验收项: " + a + "\n")
+		}
 	}
-	for _, c := range snap.Spec.Constraints {
-		coreSec.WriteString("- 不可变约束: " + c + "\n")
+	for i, c := range snap.Spec.Constraints {
+		fmt.Fprintf(&coreSec, "- 不可变约束 C%d: %s\n", i+1, c)
+	}
+	for _, rev := range snap.Spec.Revisions {
+		parts := []string{}
+		if rev.Reason != "" {
+			parts = append(parts, rev.Reason)
+		}
+		if rev.AmendedObjective != "" {
+			parts = append(parts, "补充目标: "+rev.AmendedObjective)
+		}
+		if len(rev.AddedAcceptance) > 0 {
+			parts = append(parts, "新增验收: "+strings.Join(rev.AddedAcceptance, "; "))
+		}
+		if len(rev.AddedConstraints) > 0 {
+			parts = append(parts, "新增约束: "+strings.Join(rev.AddedConstraints, "; "))
+		}
+		fmt.Fprintf(&coreSec, "- 变更 v%d: %s\n", rev.Version, strings.Join(parts, " | "))
 	}
 
 	var rest strings.Builder
@@ -1039,6 +1119,11 @@ func (l *EvidenceLedger) RenderCriticEvidence(maxBytes int) string {
 	snap := l.Snapshot()
 	var b strings.Builder
 	b.WriteString(l.RenderBrief(maxBytes / 2))
+
+	if sec := FormatTestAuditSection(AuditTestFileChanges(snap)); sec != "" {
+		b.WriteString("\n\n")
+		b.WriteString(sec)
+	}
 
 	// 附加已修改文件的关键 diff 片段，让 Critic 能核查真实改动而非只看文字自述。
 	var diffs []string
@@ -1164,21 +1249,116 @@ func appendUniqueTrimmed(dst []string, s string) []string {
 	return append(dst, s)
 }
 
+var (
+	constraintLabels = []string{"constraints：", "constraints:", "constraint：", "constraint:", "约束：", "约束:"}
+	acceptanceLabels = []string{"acceptance：", "acceptance:", "验收：", "验收:"}
+	clauseSplitHeads = []string{"不得", "禁止", "不要", "不可", "不能", "严禁", "保持", "兼容", "仅", "must not", "do not", "don't", "never ", "keep "}
+)
+
+func findEarliestLabel(line string, labels []string) (idx, labelLen int, ok bool) {
+	low := strings.ToLower(line)
+	bestIdx := -1
+	bestLen := 0
+	for _, lb := range labels {
+		i := strings.Index(low, strings.ToLower(lb))
+		if i >= 0 && (bestIdx < 0 || i < bestIdx || (i == bestIdx && len(lb) > bestLen)) {
+			bestIdx = i
+			bestLen = len(lb)
+		}
+	}
+	if bestIdx < 0 {
+		return 0, 0, false
+	}
+	return bestIdx, bestLen, true
+}
+
+func extractLabeledSegment(line string, selfLabels, otherLabels []string) (string, bool) {
+	idx, lbLen, ok := findEarliestLabel(line, selfLabels)
+	if !ok {
+		return "", false
+	}
+	rest := line[idx+lbLen:]
+	if otherIdx, _, hasOther := findEarliestLabel(rest, otherLabels); hasOther {
+		rest = rest[:otherIdx]
+	}
+	return strings.Trim(strings.TrimSpace(rest), "。.;；、"), true
+}
+
+func startsWithClauseHead(s string) bool {
+	t := strings.TrimSpace(s)
+	low := strings.ToLower(t)
+	for _, h := range clauseSplitHeads {
+		if strings.HasPrefix(low, strings.ToLower(h)) {
+			return true
+		}
+	}
+	return false
+}
+
+func splitConstraintClauses(seg string) []string {
+	var out []string
+	semiParts := strings.FieldsFunc(seg, func(r rune) bool { return r == '；' || r == ';' })
+	for _, part := range semiParts {
+		p := strings.Trim(strings.TrimSpace(part), "。.,，、")
+		if p == "" {
+			continue
+		}
+		commaParts := strings.FieldsFunc(p, func(r rune) bool { return r == '，' || r == ',' })
+		if len(commaParts) <= 1 {
+			out = append(out, p)
+			continue
+		}
+		cur := strings.TrimSpace(commaParts[0])
+		for _, cp := range commaParts[1:] {
+			trimmed := strings.TrimSpace(cp)
+			if trimmed == "" {
+				continue
+			}
+			if startsWithClauseHead(trimmed) {
+				if curCleaned := strings.Trim(cur, "。.,，、"); curCleaned != "" {
+					out = append(out, curCleaned)
+				}
+				cur = trimmed
+			} else {
+				cur += "，" + trimmed
+			}
+		}
+		if curCleaned := strings.Trim(cur, "。.,，、"); curCleaned != "" {
+			out = append(out, curCleaned)
+		}
+	}
+	return out
+}
+
 func extractSpecHints(prompt string) (acceptance, constraints []string) {
 	for _, raw := range strings.Split(strings.ReplaceAll(prompt, "\r\n", "\n"), "\n") {
 		line := strings.TrimSpace(strings.TrimLeft(strings.TrimSpace(raw), "-*• "))
 		if line == "" {
 			continue
 		}
+		hasLabeled := false
+		if seg, ok := extractLabeledSegment(line, constraintLabels, acceptanceLabels); ok {
+			hasLabeled = true
+			for _, c := range splitConstraintClauses(seg) {
+				constraints = appendUniqueTrimmed(constraints, clampInline(c, 200))
+			}
+		}
+		if seg, ok := extractLabeledSegment(line, acceptanceLabels, constraintLabels); ok {
+			hasLabeled = true
+			if cleaned := clampInline(seg, 200); cleaned != "" {
+				acceptance = appendUniqueTrimmed(acceptance, cleaned)
+			}
+		}
+		if hasLabeled {
+			continue
+		}
 		low := strings.ToLower(line)
 		switch {
 		case strings.Contains(line, "约束") || strings.Contains(line, "不得") ||
 			strings.Contains(line, "禁止") || strings.Contains(line, "不要破坏") ||
-			strings.Contains(line, "零外部依赖") || strings.Contains(low, "must not") ||
-			strings.Contains(low, "constraint:"):
+			strings.Contains(line, "零外部依赖") || strings.Contains(low, "must not"):
 			constraints = appendUniqueTrimmed(constraints, clampInline(line, 200))
-		case strings.Contains(line, "验收") || strings.Contains(low, "acceptance:") ||
-			strings.Contains(low, "must pass"):
+		case strings.Contains(line, "验收") || strings.Contains(low, "must pass"):
 			acceptance = appendUniqueTrimmed(acceptance, clampInline(line, 200))
 		}
 	}
@@ -1195,13 +1375,40 @@ func summarizeValidationOutput(out string, isErr bool) string {
 	}
 	lines := strings.Split(strings.ReplaceAll(s, "\r\n", "\n"), "\n")
 	var kept []string
-	for i := len(lines) - 1; i >= 0 && len(kept) < 3; i-- {
-		ln := strings.TrimSpace(lines[i])
-		if ln != "" {
-			kept = append([]string{ln}, kept...)
+	if isErr {
+		for _, raw := range lines {
+			ln := strings.TrimSpace(raw)
+			if ln == "" {
+				continue
+			}
+			low := strings.ToLower(ln)
+			if strings.Contains(ln, "--- FAIL") || strings.Contains(low, "fail:") ||
+				strings.Contains(low, "panic:") || strings.Contains(low, "undefined:") ||
+				strings.Contains(low, "error:") {
+				kept = append(kept, ln)
+				if len(kept) >= 2 {
+					break
+				}
+			}
 		}
 	}
-	return clampInline(strings.Join(kept, " ; "), 180)
+	for i := len(lines) - 1; i >= 0 && len(kept) < 3; i-- {
+		ln := strings.TrimSpace(lines[i])
+		if ln == "" {
+			continue
+		}
+		dup := false
+		for _, k := range kept {
+			if k == ln {
+				dup = true
+				break
+			}
+		}
+		if !dup {
+			kept = append(kept, ln)
+		}
+	}
+	return clampInline(strings.Join(kept, " ; "), 220)
 }
 
 func trimAfterColon(s string) string {

@@ -43,6 +43,9 @@ type liveSession struct {
 	// plan 模式下写命令会走 default 的询问路径（用户实测弹权限框），
 	// 反向切换则会一直按 plan 拒绝写。
 	permMode func(mode string)
+	// permApproval 把显式批准档位覆盖（read-only/ask/auto）同步给权限层。
+	// 切换 Plan ↔ Build ↔ Loop 时不会清除已保存的批准档位。
+	permApproval func(level core.PermissionLevel)
 
 	// permBoundary 把新的边界档位同步给权限守卫（里程碑 220）。
 	//
@@ -50,6 +53,9 @@ type liveSession struct {
 	// （底栏显示"所有目录"），perm.Guard 仍拿着启动时的 workspace，
 	// 于是 Read / Bash 继续按 workspace 拒绝。这里必须立刻改判定侧。
 	permBoundary func(boundary string)
+
+	// grantedDirs 返回当前工作区内已通过“本目录允许”授权的目录列表。
+	grantedDirs func() []string
 
 	// rebuildSystem 在破甲开关变化时重建会话（用重新拼好的含/不含破甲 persona 的
 	// system prompt）。里程碑 204：原来 /pojia on 只装 guard（事后补救），从不把
@@ -162,7 +168,8 @@ type liveSession struct {
 	billingHome      string // 独立账单根目录（<home>/billing/）
 	usageSummary     func() core.TaskUsageSummary
 	criticTools      core.ToolRunner      // 继承主 Gate/Guard 边界的只读工具集（V113-I03）
-	approvalOverride core.PermissionLevel // 可选正交审批覆盖（--approval）
+	approvalOverride core.PermissionLevel // 可选正交审批覆盖（--approval / 运行时切换）
+	savedApproval    core.PermissionLevel // 非 plan 状态下保存的批准策略（ask | auto）
 
 	// 会话统计（底栏展示）：累计轮次/步数/模型用时/工具用时/TTFT。
 	// 由 Run 与 RecordToolEvent 在事件流里增量累计。
@@ -303,6 +310,15 @@ func (l *liveSession) Run(ctx context.Context, text string) core.TurnResult {
 	}
 
 	if mode == "goal" {
+		effApp := appOverride
+		if effApp == "" {
+			l.mu.Lock()
+			effApp = l.savedApproval
+			l.mu.Unlock()
+		}
+		if effApp == "" {
+			effApp = core.PermAuto
+		}
 		obj := goalObj
 		if obj == "" {
 			obj = text
@@ -328,7 +344,7 @@ func (l *liveSession) Run(ctx context.Context, text string) core.TurnResult {
 			SessionID:        sessID,
 			Mode:             "goal",
 			Boundary:         boundary,
-			ApprovalOverride: appOverride,
+			ApprovalOverride: effApp,
 			UserPrompt:       text,
 			Objective:        obj,
 			Check:            checkSpec,
@@ -353,7 +369,14 @@ func (l *liveSession) Run(ctx context.Context, text string) core.TurnResult {
 		maxRounds := l.loopMaxRounds
 		maxMin := l.loopMaxMinutes
 		focus := l.loopFocus
+		effApp := l.savedApproval
 		l.mu.Unlock()
+		if appOverride != "" {
+			effApp = appOverride
+		}
+		if effApp == "" {
+			effApp = core.PermAuto
+		}
 		var maxDur time.Duration
 		if maxMin > 0 {
 			maxDur = time.Duration(maxMin) * time.Minute
@@ -365,8 +388,9 @@ func (l *liveSession) Run(ctx context.Context, text string) core.TurnResult {
 			SessionID:        sessID,
 			Mode:             "loop",
 			Boundary:         boundary,
-			ApprovalOverride: appOverride,
+			ApprovalOverride: effApp,
 			UserPrompt:       text,
+			Objective:        text,
 			Focus:            focus,
 			Check:            checkSpec,
 			CriticTools:      criticTools,
@@ -1247,7 +1271,20 @@ func (l *liveSession) ResumeTask(ctx context.Context, prefix string, allowDrift,
 }
 
 // ResumeTaskWithOptions 允许显式分别控制是否允许漂移、确认半完成写操作重试与确认中断 check 重跑（V113.2）。
+// GoalRevisionOptions 描述恢复任务时来自用户的显式目标修订（可选）。
+type GoalRevisionOptions struct {
+	ReviseObjective string
+	AddAcceptance   []string
+	AddConstraints  []string
+	RevisionReason  string
+}
+
 func (l *liveSession) ResumeTaskWithOptions(ctx context.Context, prefix string, allowDrift, confirmPartial, confirmCheckRetry bool) (core.TurnResult, error) {
+	return l.ResumeTaskWithRevision(ctx, prefix, allowDrift, confirmPartial, confirmCheckRetry, GoalRevisionOptions{})
+}
+
+// ResumeTaskWithRevision 在恢复检查点时同时支持显式修订任务目标/追加必达项/约束，递增契约版本并废止旧 PASS。
+func (l *liveSession) ResumeTaskWithRevision(ctx context.Context, prefix string, allowDrift, confirmPartial, confirmCheckRetry bool, rev GoalRevisionOptions) (core.TurnResult, error) {
 	l.mu.Lock()
 	st := l.store
 	s := l.sess
@@ -1318,6 +1355,10 @@ func (l *liveSession) ResumeTaskWithOptions(ctx context.Context, prefix string, 
 		permModeFn(modeForPerm(effPerm))
 		defer permModeFn(prevMode)
 	}
+	if l.permApproval != nil {
+		l.permApproval(effPerm)
+		defer l.permApproval(appOverride)
+	}
 	if permBoundaryFn != nil {
 		permBoundaryFn(effBoundary)
 		defer permBoundaryFn(prevBoundary)
@@ -1362,6 +1403,10 @@ func (l *liveSession) ResumeTaskWithOptions(ctx context.Context, prefix string, 
 		AllowWorkspaceDrift:   allowDrift,
 		ConfirmPartialRetry:   confirmPartial,
 		ConfirmCheckRetry:     confirmCheckRetry,
+		ReviseObjective:       rev.ReviseObjective,
+		AddAcceptance:         rev.AddAcceptance,
+		AddConstraints:        rev.AddConstraints,
+		RevisionReason:        rev.RevisionReason,
 		RecoveredUsageRecords: billingRecs,
 		BillingLoadErr:        billingErr,
 		OnStagePersist: func(stage core.TaskStage, _ core.DurableCheckpoint) {
@@ -1495,18 +1540,150 @@ func (l *liveSession) UsageSummaryByScopeWithErr(homeDir, scope string) (core.Ta
 	return sum, cnt, uErr
 }
 
-// SetMode 切换模式并重建。
+// SetMode 切换模式并重建（统一解析 plan/build/loop 与旧别名 default/yolo/goal）。
+// 切换 plan ↔ build ↔ loop 不静默提权或覆盖已保存的批准策略。
 func (l *liveSession) SetMode(mode string) {
 	l.mu.Lock()
-	l.mode = mode
+	curSaved := l.savedApproval
+	if curSaved == "" {
+		if l.approvalOverride == core.PermFull || l.approvalOverride == core.PermAuto || l.approvalOverride == core.PermAsk {
+			curSaved = l.approvalOverride
+		} else if l.mode == "yolo" || l.mode == "goal" || l.mode == "loop" {
+			curSaved = core.PermAuto
+		} else {
+			curSaved = core.PermAsk
+		}
+	}
+	boundary := l.boundary
+	if boundary == "" {
+		boundary = "workspace"
+	}
+	rm, err := core.ResolveModeTransition(mode, curSaved, boundary, false)
+	nextMode := mode
+	if err == nil {
+		if rm.LegacyGoal {
+			nextMode = "goal"
+		} else {
+			nextMode = rm.CanonicalMode
+		}
+		l.savedApproval = rm.SavedApproval
+		l.approvalOverride = rm.SavedApproval
+	}
+	l.mode = nextMode
+	effApproval := l.savedApproval
+	if nextMode == "plan" {
+		effApproval = core.PermReadOnly
+	}
 	// 先同步权限层，再重建会话：任何一步失败都不该让权限判定停留在旧模式。
 	if l.permMode != nil {
-		l.permMode(mode)
+		l.permMode(nextMode)
+	}
+	if err == nil && l.permApproval != nil {
+		l.permApproval(l.savedApproval)
 	}
 	if l.rebuild != nil {
-		l.sess = l.rebuild(mode)
+		l.sess = l.rebuild(nextMode)
 	}
+	s := l.sess
 	l.mu.Unlock()
+	if s != nil {
+		_ = s.SetPlanMode(effApproval == core.PermReadOnly)
+	}
+}
+
+// SetApprovalLevel 设置显式批准档位（read-only/ask/auto），不改变工作流与边界。
+// 若当前处于 plan 模式，底层 Gate 仍强制生效为 read-only，退出 plan 后恢复保存值。
+func (l *liveSession) SetApprovalLevel(level core.PermissionLevel) {
+	l.mu.Lock()
+	l.approvalOverride = level
+	if level == core.PermAsk || level == core.PermAuto || level == core.PermFull {
+		l.savedApproval = level
+	}
+	fn := l.permApproval
+	mode := l.mode
+	s := l.sess
+	l.mu.Unlock()
+	if fn != nil {
+		fn(level)
+	}
+	if s != nil {
+		_ = s.SetPlanMode(mode == "plan" || level == core.PermReadOnly)
+	}
+}
+
+// SetApproval 供 TUI 等不直接依赖 core 的调用方通过字符串设置批准档位。
+func (l *liveSession) SetApproval(level string) bool {
+	lvl, ok := core.ParsePermissionLevel(level)
+	if !ok {
+		return false
+	}
+	l.SetApprovalLevel(lvl)
+	return true
+}
+
+// Approval 返回当前生效的批准档位字符串（"read-only" | "ask" | "auto"）。
+func (l *liveSession) Approval() string {
+	return string(l.ApprovalLevel())
+}
+
+// ApprovalLevel 返回当前生效的批准档位（plan 强制 read-only）。
+func (l *liveSession) ApprovalLevel() core.PermissionLevel {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.mode == "plan" {
+		return core.PermReadOnly
+	}
+	if l.approvalOverride == core.PermReadOnly {
+		return core.PermReadOnly
+	}
+	if l.savedApproval == core.PermAsk || l.savedApproval == core.PermAuto || l.savedApproval == core.PermFull {
+		return l.savedApproval
+	}
+	return currentPermLevel(l.mode, l.approvalOverride)
+}
+
+// SavedApprovalLevel 返回非 plan 状态下保存的批准档位（ask | auto | full）。
+func (l *liveSession) SavedApprovalLevel() core.PermissionLevel {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.savedApproval == core.PermAsk || l.savedApproval == core.PermAuto || l.savedApproval == core.PermFull {
+		return l.savedApproval
+	}
+	if l.approvalOverride == core.PermAsk || l.approvalOverride == core.PermAuto || l.approvalOverride == core.PermFull {
+		return l.approvalOverride
+	}
+	if l.mode == "yolo" || l.mode == "goal" || l.mode == "loop" {
+		return core.PermAuto
+	}
+	return core.PermAsk
+}
+
+// CanonicalMode 返回对外归一的三模式名：plan | build | loop。
+func (l *liveSession) CanonicalMode() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if cm := core.CanonicalMode(l.mode); cm != "" {
+		return cm
+	}
+	return "build"
+}
+
+// LegacyGoal 报告当前是否处于旧 goal 兼容模式（不静默升级 Judge）。
+func (l *liveSession) LegacyGoal() bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return strings.EqualFold(strings.TrimSpace(l.mode), "goal")
+}
+
+// GrantedDirs 返回当前已通过“本目录允许”授权的工作区内目录。
+func (l *liveSession) GrantedDirs() []string {
+	l.mu.Lock()
+	fn := l.grantedDirs
+	l.mu.Unlock()
+	if fn == nil {
+		return nil
+	}
+	return fn()
 }
 
 // Mode 返回当前模式。

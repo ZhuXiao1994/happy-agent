@@ -167,13 +167,21 @@ func TestGate_YoloSkipsAsk(t *testing.T) {
 	}
 }
 
-// Gate: default 模式工作区内写入直接放行（新规格：当前目录内增删改查全允许，不逐次询问）
+// Gate: default（Ask）模式工作区内写入须询问（MustApprove=false）。
 func TestGate_DefaultAllowsInsideWorkspace(t *testing.T) {
 	root := t.TempDir()
 	g, _ := NewGuard(Policy{Root: root, Boundary: BoundaryWorkspace})
-	gate := NewGate(g, nil, ModeDefault)
-	if err := gate.CheckWrite(context.Background(), "Edit", "a.go", ""); err != nil {
-		t.Fatalf("default 模式工作区内写应直接放行，实得: %v", err)
+	nilGate := NewGate(g, nil, ModeDefault)
+	if err := nilGate.CheckWrite(context.Background(), "Edit", "a.go", ""); err == nil {
+		t.Fatal("default（Ask）模式无审批器时工作区内写应要求确认")
+	}
+	ap := &tierCountingApprover{choice: ChoiceYes}
+	askGate := NewGate(g, ap, ModeDefault)
+	if err := askGate.CheckWrite(context.Background(), "Edit", "a.go", ""); err != nil {
+		t.Fatalf("default（Ask）模式经确认后工作区内写应放行，实得: %v", err)
+	}
+	if len(ap.reqs) != 1 || ap.reqs[0].MustApprove {
+		t.Fatalf("default（Ask）模式工作区内写应触发普通审批（MustApprove=false），实得 %+v", ap.reqs)
 	}
 }
 

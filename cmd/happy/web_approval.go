@@ -53,6 +53,8 @@ func approvalData(pa *webApproval) map[string]any {
 	return map[string]any{
 		"id": pa.ID, "tool": pa.Req.Tool, "target": pa.Req.Target,
 		"reason": pa.Req.Reason, "preview": pa.Req.Preview, "risk": pa.Req.Risk,
+		"mustApprove":  pa.Req.MustApprove,
+		"canAlwaysDir": !pa.Req.MustApprove && pa.Req.Tool != "Bash",
 	}
 }
 

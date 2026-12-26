@@ -32,18 +32,27 @@ func TestEnvVarPathAsksNotAllowed(t *testing.T) {
 	}
 }
 
-// 不含环境变量的普通工作区内路径不应被误拦。
+// 不含环境变量的普通工作区内路径在 Auto 档下不应被误拦，在 Ask 档下也不应因环境变量原因触发 MustApprove。
 func TestPlainPathInsideNotAskedForEnvReason(t *testing.T) {
 	root := t.TempDir()
 	g, _ := NewGuard(Policy{Root: root, Boundary: BoundaryWorkspace})
-	gate := NewGate(g, nil, ModeDefault) // nil approver：被询问即失败
+	autoGate := NewGate(g, nil, ModeYolo) // Auto：普通工作区内非只读命令直接放行
+	ap := &tierCountingApprover{choice: ChoiceYes}
+	askGate := NewGate(g, ap, ModeDefault) // Ask：仅普通审批（MustApprove=false）
 	for _, cmd := range []string{
 		`javac -d tools\java\build Triangle.java`,
 		`go build ./...`,
 		`echo hi > out.txt`,
 	} {
-		if err := gate.CheckCommand(context.Background(), cmd); err != nil {
-			t.Errorf("普通工作区内命令 %q 不应被询问，实得: %v", cmd, err)
+		if err := autoGate.CheckCommand(context.Background(), cmd); err != nil {
+			t.Errorf("Auto 档普通工作区内命令 %q 不应被询问，实得: %v", cmd, err)
+		}
+		ap.reqs = nil
+		if err := askGate.CheckCommand(context.Background(), cmd); err != nil {
+			t.Errorf("Ask 档经确认后普通工作区内命令 %q 应放行，实得: %v", cmd, err)
+		}
+		if len(ap.reqs) != 1 || ap.reqs[0].MustApprove {
+			t.Errorf("Ask 档普通工作区内命令 %q 不应触发 MustApprove，实得: %+v", cmd, ap.reqs)
 		}
 	}
 }
@@ -72,7 +81,7 @@ func TestEnvVarPathsExtraction(t *testing.T) {
 func TestPowerShellExpressionsNotFalsePositiveAsked(t *testing.T) {
 	root := t.TempDir()
 	g, _ := NewGuard(Policy{Root: root, Boundary: BoundaryWorkspace})
-	gate := NewGate(g, nil, ModeDefault) // nil approver：一旦触发弹窗即失败
+	gate := NewGate(g, nil, ModeYolo) // Auto 档：不含 $(...) 的合法工作区内命令直接放行
 
 	cmds := []string{
 		`go tool nm .\happy.exe 2>$null | Select-String -Pattern 'happy-agent/' | ForEach-Object { ($_ -split '\s+')[-1] }`,
@@ -82,9 +91,19 @@ func TestPowerShellExpressionsNotFalsePositiveAsked(t *testing.T) {
 		`try { Get-Item .\a.txt } catch { $_.Exception.GetType().Name }`,
 		`git status 2>&1`,
 	}
-	for _, cmd := range cmds {
+	for i, cmd := range cmds {
 		if got := EnvVarPaths(cmd); len(got) > 0 {
 			t.Errorf("不应将普通 PowerShell 表达式误判为环境变量路径:\n  cmd: %s\n  got: %q", cmd, got)
+		}
+		if i == 3 {
+			// 含 $(...) 子表达式替换的命令：不命中 EnvVarPaths，但按 v1.14 规则走不确定副作用确认。
+			ap := &tierCountingApprover{choice: ChoiceNo}
+			subGate := NewGate(g, ap, ModeYolo)
+			_ = subGate.CheckCommand(context.Background(), cmd)
+			if len(ap.reqs) != 1 || !ap.reqs[0].MustApprove || ap.reqs[0].Reason != "命令含子表达式替换 $(...)，副作用无法静态确定" {
+				t.Errorf("含 $(...) 命令应仅因不确定副作用触发确认，实得 reqs=%+v", ap.reqs)
+			}
+			continue
 		}
 		if err := gate.CheckCommand(context.Background(), cmd); err != nil {
 			t.Errorf("工作区内合法 PowerShell 命令不应弹确认框:\n  cmd: %s\n  err: %v", cmd, err)

@@ -52,27 +52,19 @@ func cmdMatrix() []cmdCase {
 			}
 
 			// --- 写命令，工作区内 ---
-			// 新规格：workspace 内增删改查全部允许；只有 plan 只读模式拒绝。
+			// v1.14 规格：plan 只读拒绝；default（Ask）无审批器时拒绝（需询问）；yolo/goal（Auto）直接放行。
 			add(`Set-Content a.txt "x"`,
 				func() string {
-					if mode == ModePlan {
-						return "err" // plan 只读
+					if mode == ModePlan || mode == ModeDefault {
+						return "err"
 					}
-					return "ok" // default/yolo/goal 均直接放行，不再逐次询问
-				}(), "plan 拒；其它模式工作区内写直接放行")
+					return "ok"
+				}(), "plan 拒；default 需询问；yolo/goal 工作区内写直接放行")
 
 			// --- 写命令，工作区外 ---
-			// plan：只读拒绝；workspace：Deny；global：允许（非系统保护）
+			// v1.14 规格：无审批器时 plan/workspace 硬拒，global 也须人工确认（MustApprove）。
 			add(`Set-Content C:/Users/Public/x.txt "x"`,
-				func() string {
-					if mode == ModePlan {
-						return "err" // plan 只读，任何写都拒
-					}
-					if b == BoundaryWorkspace {
-						return "err" // 当前目录限定，越界拒绝
-					}
-					return "ok" // global：所有非系统保护目录允许
-				}(), "越界写：plan 拒；workspace 拒；global 允许")
+				"err", "越界写无审批器时：plan/workspace 拒；global 亦须人工确认")
 
 			// --- 写系统目录 ---
 			add(`Remove-Item C:\Windows\win.ini -Force`, "err",

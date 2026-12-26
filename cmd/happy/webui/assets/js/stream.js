@@ -1,8 +1,8 @@
 /* happy · 消息流引擎、状态同步、轮次上下文勾选与 SSE 事件分发 */
 import {
   $, $$, esc, MD, ICONS, I18N, MAX_DOM_MSGS, store, el, t,
-  thinkLabel, permLabel, toolKind, estimateTokens, formatNum,
-  toast, copyText, renderSpeed, updateCostPill, updateContextPill, setBusy,
+  thinkLabel, permLabel, approvalShortLabel, toolKind, estimateTokens, formatNum,
+  toast, copyText, renderSpeed, renderCachePill, updateCostPill, updateContextPill, setBusy,
 } from './state.js';
 import { bridge } from './bridge.js';
 import { reportWebNotifyReady, notifyBrowser } from './notify.js';
@@ -53,23 +53,96 @@ export function applyState(s) {
 
   const bnd = s.boundary === 'global' ? 'global' : 'workspace';
   const isGlobal = bnd === 'global';
+  const curMode = s.mode === 'plan' || s.mode === 'loop' ? s.mode : 'build';
+  const effApproval = curMode === 'plan' ? 'read-only' : (s.approval || s.savedApproval || 'ask');
+  const savedApp = s.savedApproval === 'full' ? 'full' : (s.savedApproval === 'auto' ? 'auto' : 'ask');
   const pName = permLabel(bnd);
-  el.boundaryLabel.textContent = t('tb.permPrefix') + pName;
+  const aName = approvalShortLabel(effApproval);
+  const combinedPerm = `${pName} · ${aName}`;
+  el.boundaryLabel.textContent = t('tb.permPrefix') + combinedPerm;
   el.boundaryBtn.classList.toggle('global', isGlobal);
-  el.permLabel.textContent = t('perm.prefix') + pName;
-  el.permBtn.classList.toggle('warn-pill', isGlobal);
+  el.permLabel.textContent = t('perm.prefix') + combinedPerm;
+  const isFull = effApproval === 'full';
+  el.permBtn.classList.toggle('full-pill', isFull);
+  el.permBtn.classList.toggle('warn-pill', isGlobal && !isFull);
+  const envW = s.envWrite || null;
+  const envLow = !!(envW && envW.lowIntegrity);
+  const envDirRO = !!(envW && !envLow && envW.workspaceProbed && !envW.workspaceWritable);
+  const envBlocked = envLow || envDirRO;
+  el.permBtn.classList.toggle('env-blocked', envBlocked);
+  if (envBlocked) {
+    const titleText = envLow ? t('env.lowIntegrityTitle') : t('env.dirReadOnlyTitle');
+    el.permBtn.title = `${t('perm.tip')}\n⚠ ${titleText}`;
+  } else {
+    el.permBtn.title = t('perm.tip');
+  }
+  if (el.envBanner) {
+    el.envBanner.classList.toggle('hidden', !envBlocked);
+    if (envBlocked) {
+      const titleText = envLow ? t('env.lowIntegrityTitle') : t('env.dirReadOnlyTitle');
+      const descText = envLow ? t('env.lowIntegrityDesc') : t('env.dirReadOnlyDesc');
+      const hint = envW.fixHint ? ` <code>${esc(envW.fixHint)}</code>` : '';
+      el.envBanner.innerHTML = `<strong>⚠ ${esc(titleText)}</strong><span>${esc(descText)}</span>${hint}`;
+    } else {
+      el.envBanner.innerHTML = '';
+    }
+  }
+  if (el.permEnvWarn) {
+    el.permEnvWarn.classList.toggle('hidden', !envBlocked);
+    if (envBlocked) {
+      const warnText = envLow ? t('env.permWarnLow') : t('env.permWarnDir');
+      const hint = envW.fixHint ? `<div><code>${esc(envW.fixHint)}</code></div>` : '';
+      el.permEnvWarn.innerHTML = `<strong>⚠ ${esc(warnText)}</strong>${hint}`;
+    } else {
+      el.permEnvWarn.innerHTML = '';
+    }
+  }
   $$('button[data-perm]', el.permMenu).forEach((b) => {
     b.classList.toggle('active', b.dataset.perm === bnd);
   });
+  $$('button[data-approval]', el.permMenu).forEach((b) => {
+    b.classList.toggle('active', b.dataset.approval === savedApp);
+  });
+  if (el.permPlanNote) {
+    el.permPlanNote.classList.toggle('hidden', curMode !== 'plan');
+  }
+  if (el.permInfoPop && !el.permInfoPop.classList.contains('hidden') && el.permInfoPop.dataset.key) {
+    const infoKey = el.permInfoPop.dataset.key;
+    const infoMap = {
+      workspace: ['perm.wsOpt', 'perm.auditWorkspace'],
+      global: ['perm.glOpt', 'perm.auditGlobal'],
+      ask: ['perm.askOpt', 'perm.auditAsk'],
+      auto: ['perm.autoOpt', 'perm.auditAuto'],
+      full: ['perm.fullOpt', 'perm.auditFull'],
+    };
+    const pair = infoMap[infoKey];
+    if (pair) {
+      if (el.permInfoTitle) el.permInfoTitle.textContent = t(pair[0]);
+      if (el.permInfoBody) {
+        let body = t(pair[1]);
+        if (curMode === 'plan' && (infoKey === 'ask' || infoKey === 'auto' || infoKey === 'full')) {
+          body += '\n\n' + t('perm.auditPlan');
+        }
+        el.permInfoBody.textContent = body;
+      }
+    }
+  }
+  if (el.permGranted) {
+    const gDirs = Array.isArray(s.grantedDirs) ? s.grantedDirs : [];
+    el.permGranted.classList.toggle('hidden', gDirs.length === 0);
+    if (gDirs.length > 0) {
+      el.permGranted.textContent = t('perm.grantedPrefix') + gDirs.join(', ');
+    }
+  }
 
   el.modelProvider.textContent = s.provider || '';
   el.modelName.textContent = s.model || t('input.selectModel');
   $$('button[data-mode]', el.modeSeg).forEach((b) => {
-    b.classList.toggle('active', b.dataset.mode === store.appState.mode);
+    b.classList.toggle('active', b.dataset.mode === curMode);
   });
   if (el.loopAnchor && el.loopRoundsBtn) {
-    const isLoop = store.appState.mode === 'loop';
-    const rounds = Number(store.appState.loopRounds) || 3;
+    const isLoop = curMode === 'loop';
+    const rounds = Number(store.appState.loopRounds) || 5;
     const chk = String(store.appState.loopCheck || '').trim();
     el.loopAnchor.classList.toggle('hidden', !isLoop);
     el.loopRoundsBtn.textContent = chk ? `×${rounds}·✓` : `×${rounds}`;
@@ -78,6 +151,9 @@ export function applyState(s) {
       $$('button[data-loop-rounds]', el.loopRoundsSeg).forEach((b) => {
         b.classList.toggle('active', Number(b.dataset.loopRounds) === rounds);
       });
+    }
+    if (el.loopRoundsInput && document.activeElement !== el.loopRoundsInput) {
+      el.loopRoundsInput.value = String(rounds);
     }
     if (el.loopCheckInput && document.activeElement !== el.loopCheckInput) {
       el.loopCheckInput.value = chk;
@@ -99,6 +175,7 @@ export function applyState(s) {
     renderSpeed(s.tokPerSec, false);
   }
 
+  renderCachePill(false);
   updateCostPill(store.appState.usage);
   updateContextPill(s.contextTokens, s.contextSize);
 
@@ -707,6 +784,7 @@ function finishCurrentTurn(d) {
     store.appState.tokPerSec = d.tokPerSec;
     renderSpeed(d.tokPerSec, false);
   }
+  renderCachePill(false);
   if (store.curTurn) {
     const ct = store.curTurn;
     sealTextSeg(ct);
@@ -732,6 +810,9 @@ function finishCurrentTurn(d) {
     if (d.tokPerSec > 0) {
       const tpsDisp = d.tokPerSec >= 100 ? Math.round(d.tokPerSec) : Number(d.tokPerSec).toFixed(1).replace(/\.0$/, '');
       chips.push(`<span class="tps">⚡ ${tpsDisp} tok/s</span>`);
+    }
+    if (typeof d.cacheHitPct === 'number' && d.cacheHitPct >= 0) {
+      chips.push(`<span class="cache-hit${d.cacheHitPct >= 50 ? ' good' : ''}">${esc(t('turn.cacheHit', { pct: d.cacheHitPct }))}</span>`);
     }
     if (d.ms) chips.push(`<span>${(d.ms / 1000).toFixed(1)}s</span>`);
     if (d.reason && d.reason !== 'completed') chips.push(`<span class="chip bad">${esc(d.reason)}</span>`);
@@ -815,6 +896,12 @@ export function handleEvent(ev) {
       if (d.tokPerSec > 0) {
         store.appState.tokPerSec = d.tokPerSec;
         renderSpeed(d.tokPerSec, true);
+      }
+      if (typeof d.cacheHitPct === 'number' && d.cacheHitPct >= 0) {
+        store.appState.cacheHitPct = d.cacheHitPct;
+        store.appState.lastCacheRead = Number(d.cacheRead) || 0;
+        store.appState.lastInputTokens = Number(d.in) || 0;
+        renderCachePill(true);
       }
       break;
     case 'pojia': {

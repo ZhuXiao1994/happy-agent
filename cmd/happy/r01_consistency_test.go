@@ -112,4 +112,15 @@ func TestR01_CLITUIWebStartupAndSwitchConsistent(t *testing.T) {
 			}
 		}
 	}
+
+	// v1.14：确认 Ask(default) 与 Auto(yolo) 在工作区内普通写操作上确实拉开差距，
+	// 且 Global 边界越界写在 Ask/Auto 下都必须询问（MustApprove=true）。
+	askRes := eval(perm.ModeDefault, false, perm.ChoiceYes)
+	autoRes := eval(perm.ModeYolo, false, perm.ChoiceYes)
+	if !askRes["inside_ordinary_write"].asked || !askRes["inside_ordinary_write"].allowed {
+		t.Errorf("Ask(default) 下工作区内写入应询问并在同意后放行，实得 %+v", askRes["inside_ordinary_write"])
+	}
+	if autoRes["inside_ordinary_write"].asked || !autoRes["inside_ordinary_write"].allowed {
+		t.Errorf("Auto(yolo) 下工作区内写入应免询问直接放行，实得 %+v", autoRes["inside_ordinary_write"])
+	}
 }

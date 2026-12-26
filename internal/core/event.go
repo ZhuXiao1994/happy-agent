@@ -1,6 +1,9 @@
 package core
 
-import "time"
+import (
+	"math"
+	"time"
+)
 
 // EventKind 是 core 发往 UI 的事件类型。
 type EventKind int
@@ -60,9 +63,25 @@ type ToolEndInfo struct {
 
 // UsageInfo 是 token 用量。
 type UsageInfo struct {
-	InputTokens  int
-	OutputTokens int
-	CacheHit     bool
+	InputTokens      int
+	OutputTokens     int
+	CacheReadTokens  int
+	CacheWriteTokens int
+	CacheHit         bool
+}
+
+// CacheHitPercent 计算提示词缓存命中率（0-100）；inTokens<=0 返回 -1（未知）。
+func CacheHitPercent(inTokens, cacheRead int) int {
+	if inTokens <= 0 {
+		return -1
+	}
+	if cacheRead <= 0 {
+		return 0
+	}
+	if cacheRead >= inTokens {
+		return 100
+	}
+	return int(math.Round(float64(cacheRead) * 100 / float64(inTokens)))
 }
 
 // VerifyStatus 表示结果验证状态，与任务终止原因 Reason 独立记录（R-03）。
@@ -78,13 +97,15 @@ const (
 
 // LoopProgressInfo 描述 loop 模式一轮审稿与打磨的进度（docs/design/23-loop-mode.md）。
 type LoopProgressInfo struct {
-	Phase     string   // "reviewing" | "revise" | "pass" | "unknown" | "blocked" | "max_rounds" | "timeout" | "canceled"
-	Round     int      // 当前审稿/优化轮次（1-based）
-	MaxRounds int      // 允许的最大优化轮数
-	Verdict   string   // "PASS" | "REVISE" | "FAIL" | "UNKNOWN" | "BLOCKED" | ""
-	Verified  bool     // 当前交付候选是否已经过有效审稿验证
-	Summary   string   // 本轮审稿一句话结论
-	Issues    []string // REVISE 时的具体改进清单
+	Phase      string   // "reviewing" | "revise" | "pass" | "unknown" | "blocked" | "max_rounds" | "timeout" | "canceled"
+	Round      int      // 当前审稿/优化轮次（1-based）
+	MaxRounds  int      // 允许的最大优化轮数
+	Verdict    string   // "PASS" | "REVISE" | "FAIL" | "UNKNOWN" | "BLOCKED" | ""
+	Verified   bool     // 当前交付候选是否已经过有效审稿验证
+	Summary    string   // 本轮审稿一句话结论
+	Issues     []string // REVISE 时的具体改进清单
+	Optional   []string // 可选建议（不触发额外轮次）
+	VerifyKind string   // "programmatic+review" | "review-only" | ""
 }
 
 // TurnResult 描述一轮结束的原因与验证状态。
@@ -197,7 +218,18 @@ func errorEvent(turn int, err error) Event {
 
 // usageEvent 报告一次模型调用的 token 用量。
 func usageEvent(turn int, in, out int) Event {
-	return Event{Kind: EvUsage, Turn: turn, Usage: &UsageInfo{InputTokens: in, OutputTokens: out}}
+	return usageEventWithCache(turn, in, out, 0, 0)
+}
+
+// usageEventWithCache 报告一次模型调用的 token 用量（含缓存命中/写入量）。
+func usageEventWithCache(turn, in, out, cacheRead, cacheWrite int) Event {
+	return Event{Kind: EvUsage, Turn: turn, Usage: &UsageInfo{
+		InputTokens:      in,
+		OutputTokens:     out,
+		CacheReadTokens:  cacheRead,
+		CacheWriteTokens: cacheWrite,
+		CacheHit:         cacheRead > 0,
+	}}
 }
 
 // textDoneEvent 报告一段流式文本结束。

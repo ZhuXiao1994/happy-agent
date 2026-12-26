@@ -15,15 +15,25 @@ export const THEMES = ['light', 'dark', 'slate'];
 
 export const thinkLabel = (k) => t('think.' + (k || 'off'));
 export const permLabel = (k) => t(k === 'global' ? 'perm.global' : 'perm.workspace');
+export const approvalShortLabel = (k) => {
+  if (k === 'read-only') return t('perm.roShort');
+  if (k === 'full') return t('perm.fullShort');
+  if (k === 'auto') return t('perm.autoShort');
+  return t('perm.askShort');
+};
 
 // 单一可变运行时 Store，供各 ES Module 共享
 export const store = {
   appState: {
-    mode: 'default',
-    loopRounds: 3,
+    mode: 'build',
+    approval: 'ask',
+    savedApproval: 'ask',
+    legacyGoal: false,
+    loopRounds: 5,
     loopCheck: '',
     usage: null,
     boundary: 'workspace',
+    grantedDirs: [],
     thinking: 'off',
     lang: 'zh',
     pojia: false,
@@ -36,6 +46,9 @@ export const store = {
     contextTokens: 0,
     contextSize: 0,
     tokPerSec: 0,
+    cacheHitPct: -1,
+    lastCacheRead: 0,
+    lastInputTokens: 0,
   },
   expandedProjects: new Set(),
   archived: [],
@@ -79,6 +92,8 @@ export const el = {
   boundaryLabel: $('#boundary-label'),
   speedPill: $('#speed-pill'),
   speedText: $('#speed-text'),
+  cachePill: $('#cache-pill'),
+  cacheText: $('#cache-text'),
   costPill: $('#cost-pill'),
   costText: $('#cost-text'),
   ctxRing: $('#ctx-ring'),
@@ -87,6 +102,7 @@ export const el = {
   btnExport: $('#btn-export'),
   themeSwitch: $('#theme-switch'),
   connBanner: $('#conn-banner'),
+  envBanner: $('#env-banner'),
   scroller: $('#scroller'),
   stream: $('#stream'),
   welcomeWs: $('#welcome-ws'),
@@ -104,11 +120,20 @@ export const el = {
   loopRoundsBtn: $('#loop-rounds-btn'),
   loopMenu: $('#loop-menu'),
   loopRoundsSeg: $('#loop-rounds-seg'),
+  loopRoundsInput: $('#loop-rounds-input'),
+  loopRoundsSave: $('#loop-rounds-save'),
   loopCheckInput: $('#loop-check-input'),
   loopCheckSave: $('#loop-check-save'),
   permBtn: $('#perm-btn'),
   permLabel: $('#perm-label'),
   permMenu: $('#perm-menu'),
+  permEnvWarn: $('#perm-env-warn'),
+  permPlanNote: $('#perm-plan-note'),
+  permInfoPop: $('#perm-info-pop'),
+  permInfoTitle: $('#perm-info-title'),
+  permInfoBody: $('#perm-info-body'),
+  permInfoClose: $('#perm-info-close'),
+  permGranted: $('#perm-granted'),
   thinkBtn: $('#think-btn'),
   thinkLabel: $('#think-label'),
   thinkMenu: $('#think-menu'),
@@ -177,6 +202,50 @@ export function formatUSD(v) {
   return '$' + n.toFixed(2);
 }
 
+export function calcCachePct(inTok, cacheTok) {
+  const inp = Number(inTok) || 0;
+  if (inp <= 0) return -1;
+  const cached = Number(cacheTok) || 0;
+  if (cached <= 0) return 0;
+  return Math.min(100, Math.round((cached / inp) * 100));
+}
+
+export function renderCachePill(isLive = false) {
+  if (!el.cachePill || !el.cacheText) return;
+  const usage = store.appState.usage;
+  const sessIn = usage ? Number(usage.input_tokens) || 0 : 0;
+  const sessCache = usage ? Number(usage.cache_read_tokens) || 0 : 0;
+  const sessPct = calcCachePct(sessIn, sessCache);
+  const stepPct = typeof store.appState.cacheHitPct === 'number' ? store.appState.cacheHitPct : -1;
+  const pct = stepPct >= 0 ? stepPct : sessPct;
+  if (pct < 0) {
+    el.cachePill.classList.add('hidden');
+    return;
+  }
+  el.cachePill.classList.remove('hidden');
+  el.cacheText.textContent = t('tb.cacheVal', { pct });
+  el.cachePill.classList.toggle('good', pct >= 50);
+  el.cachePill.classList.toggle('mid', pct > 0 && pct < 50);
+  el.cachePill.classList.toggle('live', isLive && pct >= 0);
+  const tips = [];
+  if (store.appState.lastInputTokens > 0) {
+    tips.push(t('tb.cacheStepDetail', {
+      pct: stepPct >= 0 ? stepPct : calcCachePct(store.appState.lastInputTokens, store.appState.lastCacheRead),
+      cache: formatNum(store.appState.lastCacheRead),
+      in: formatNum(store.appState.lastInputTokens),
+    }));
+  }
+  if (sessIn > 0) {
+    tips.push(t('tb.cacheSessDetail', {
+      pct: sessPct,
+      cache: formatNum(sessCache),
+      in: formatNum(sessIn),
+    }));
+  }
+  tips.push(t('tb.cacheTip'));
+  el.cachePill.title = tips.join(' · ');
+}
+
 export function updateCostPill(usage) {
   if (!el.costPill || !el.costText) return;
   const calls = usage ? Number(usage.calls) || 0 : 0;
@@ -194,11 +263,14 @@ export function updateCostPill(usage) {
   } else {
     el.costText.textContent = t('tb.costUnknown', { n: calls });
   }
+  const inTok = usage.input_tokens || 0;
+  const cacheTok = usage.cache_read_tokens || 0;
   const detail = t('tb.costDetail', {
     calls,
-    in: formatNum(usage.input_tokens || 0),
+    in: formatNum(inTok),
     out: formatNum(usage.output_tokens || 0),
-    cache: formatNum(usage.cache_read_tokens || 0),
+    cache: formatNum(cacheTok),
+    cachePct: inTok > 0 ? calcCachePct(inTok, cacheTok) : 0,
   });
   el.costPill.title = detail + ' · ' + t('tb.costTip');
 }
@@ -312,8 +384,19 @@ export function setBusy(running) {
   syncSendDisabled();
 }
 
+export function closePermInfo() {
+  if (el.permInfoPop) {
+    el.permInfoPop.classList.add('hidden');
+    delete el.permInfoPop.dataset.key;
+  }
+  if (el.permMenu) {
+    $$('.perm-info-btn.open', el.permMenu).forEach((b) => b.classList.remove('open'));
+  }
+}
+
 export function closeAllPopMenus() {
   el.thinkMenu.classList.add('hidden');
   el.permMenu.classList.add('hidden');
+  closePermInfo();
   if (el.loopMenu) el.loopMenu.classList.add('hidden');
 }

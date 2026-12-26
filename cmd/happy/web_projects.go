@@ -184,6 +184,11 @@ func (h *webHost) handleSessions(w http.ResponseWriter, r *http.Request) {
 func (h *webHost) afterSessionChange() {
 	h.mu.Lock()
 	h.tokPerSec = 0
+	h.cacheHitPct = -1
+	h.lastCacheRead = 0
+	h.lastInputTokens = 0
+	h.turnInputTokens = 0
+	h.turnCacheRead = 0
 	h.mu.Unlock()
 	h.syncRoundsFromSession()
 	h.publish(webEvent{"reset", map[string]any{}})

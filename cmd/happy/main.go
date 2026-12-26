@@ -158,6 +158,18 @@ func applyPermMode(gate *perm.Gate, guard *perm.Guard, mode string) {
 	}
 }
 
+// applyPermModePreservingApproval 切换模式但保留已显式保存的批准档位：
+// 进入 plan 时强制 Guard.ReadOnly=true；退出 plan 后恢复保存的批准档位。
+func applyPermModePreservingApproval(gate *perm.Gate, guard *perm.Guard, mode string) {
+	if gate != nil {
+		gate.SetModePreservingApproval(perm.Mode(mode))
+		return
+	}
+	if guard != nil {
+		guard.SetReadOnly(mode == "plan")
+	}
+}
+
 // run 是 happy 的**总装配入口**：解析参数、加载配置、按配置把各内部组件
 // （provider / 工具注册表 / MCP / 权限守卫 / 快照 / 钩子 / 破甲 / repo map /
 // 会话存储 / 预算）逐个装配起来，最后分两条路径之一启动：
@@ -446,15 +458,21 @@ func run(args []string) int {
 		return 1
 	}
 	var approvalOverride core.PermissionLevel
-	if approvalArg != "" {
-		lvl, ok := core.ParsePermissionLevel(approvalArg)
+	rawApproval := approvalArg
+	if rawApproval == "" && strings.TrimSpace(cfg.Approval) != "" {
+		rawApproval = cfg.Approval
+	}
+	if rawApproval != "" {
+		lvl, ok := core.ParsePermissionLevel(rawApproval)
 		if !ok {
-			fmt.Fprintf(os.Stderr, "未知批准档位 %q，可用: read-only | ask | auto\n", approvalArg)
+			fmt.Fprintf(os.Stderr, "未知批准档位 %q，可用: read-only | ask | auto\n", rawApproval)
 			return 1
 		}
 		approvalOverride = lvl
 	}
 
+	// 记录用户/持久配置/环境是否显式指定了权限/模式约束（区分系统默认值与用户明确选择）
+	explicitPermSpec := modeArg != "" || yoloArg || approvalArg != "" || cfg.ModeExplicit || cfg.ApprovalExplicit
 	if dumpCfg {
 		dump(cfg, root, boundaryArg)
 		return 0
@@ -665,7 +683,23 @@ func run(args []string) int {
 	var curGuard *perm.Guard
 	syncPermMode := func(mode string) {
 		curMode = mode
+		if approvalOverride != "" {
+			applyPermModePreservingApproval(curGate, curGuard, mode)
+			return
+		}
 		applyPermMode(curGate, curGuard, mode)
+	}
+	syncPermApproval := func(level core.PermissionLevel) {
+		approvalOverride = level
+		if curGate != nil {
+			if level == "" {
+				applyPermMode(curGate, curGuard, curMode)
+			} else {
+				curGate.SetApprovalLevel(perm.ApprovalLevel(level))
+			}
+		} else if curGuard != nil {
+			curGuard.SetReadOnly(curMode == "plan" || level == core.PermReadOnly)
+		}
 	}
 	// 边界同样要能在运行时切（里程碑 220）：/perm global|workspace 之前只改了
 	// liveSession 的展示字段，Guard 一直用启动时的 --boundary。这里与 curMode 对称，
@@ -958,8 +992,10 @@ func run(args []string) int {
 		if cp.Objective != "" && (cp.Profile.Verifier == core.VerifierSelf || cp.Profile.Verifier == core.VerifierCheck) {
 			taskSystem = core.BuildGoalSystem(system, cp.Objective)
 		}
-		// 权限与边界交集：恢复绝不高于原检查点授权或当前启动策略。
-		effPerm := intersectPermission(cp.Profile.Permission, currentPermLevel(curMode, approvalOverride))
+		// 权限与边界交集：未显式指定 CLI 权限/模式时保留检查点原授权（防止 default 回落误降级 auto）；
+		// 显式指定了权限/模式（或配置强制 plan）时取更严格交集，绝不提权。
+		// 边界始终与当前启动边界（默认 workspace）取交集。
+		effPerm := resolveResumePermission(cp.Profile.Permission, explicitPermSpec, curMode, approvalOverride)
 		effBoundary := intersectBoundary(cp.Profile.Boundary, curBoundary)
 		cp.Profile.Permission = effPerm
 		cp.Profile.Boundary = effBoundary
@@ -1211,6 +1247,7 @@ func run(args []string) int {
 				Boundary:         boundaryArg,
 				ApprovalOverride: approvalOverride,
 				UserPrompt:       single,
+				Objective:        single,
 				Check:            checkSpec,
 				CriticTools:      criticTools,
 				MaxRounds:        cfg.LoopMaxRounds,
@@ -1288,6 +1325,17 @@ func run(args []string) int {
 	// 最后 repl.Loop() 进入交互循环。这些回调是 REPL 包与 main 装配逻辑之间的**边界**：
 	// REPL 只管输入与渲染，任何"要碰 core/main 内部状态"的动作都通过这里的闭包注入。
 	// 基础状态：mode/boundary/破甲/undo/store 等直接注入 liveSession。
+	// 初始非 plan 保存的批准策略：显式 approval 优先，其次兼容旧模式 presets（yolo/goal/loop -> auto），其余默认 ask。
+	initSavedApproval := core.PermAsk
+	switch approvalOverride {
+	case core.PermFull, core.PermAuto, core.PermAsk:
+		initSavedApproval = approvalOverride
+	case "":
+		switch strings.ToLower(strings.TrimSpace(cfg.Mode)) {
+		case "yolo", "goal", "loop":
+			initSavedApproval = core.PermAuto
+		}
+	}
 	live := &liveSession{
 		mode: cfg.Mode, boundary: boundaryArg, pojia: pojiaState.Enabled,
 		undo: undo, store: store, goalMaxMinutes: cfg.GoalMaxMinutes,
@@ -1298,6 +1346,7 @@ func run(args []string) int {
 		costTracker:      costTracker,
 		criticTools:      criticTools,
 		approvalOverride: approvalOverride,
+		savedApproval:    initSavedApproval,
 		thinking:         loadThinking(), // /think 跨重启记忆
 		bashChanges:      &bashChanges,
 		wsRoot:           wsPath,
@@ -1654,6 +1703,13 @@ func run(args []string) int {
 	}
 	// 模式切换时把新模式推给权限层，并记住它供工作区重建使用。
 	live.permMode = syncPermMode
+	live.permApproval = syncPermApproval
+	live.grantedDirs = func() []string {
+		if curGuard == nil {
+			return nil
+		}
+		return curGuard.GrantedDirs()
+	}
 	// 边界切换同样立刻生效（里程碑 220），并记住它供工作区重建使用。
 	live.permBoundary = syncPermBoundary
 	// 破甲开关变化时：按新状态重算 system（含/不含 persona+anchor），保留历史重建会话。
@@ -2231,6 +2287,9 @@ func run(args []string) int {
 			_ = w.Close()
 		}
 	}()
+	if envSt := inspectEnvWriteStatus(wsPath, false); envSt.LowIntegrity {
+		fmt.Fprintf(os.Stderr, "\n[警告] %s\n       修复命令（普通终端执行后重启）：%s\n\n", envSt.Reason, envSt.FixHint)
+	}
 	if web != nil {
 		if err := web.Serve(ctx, webPort, !noBrowser); err != nil {
 			fmt.Fprintf(os.Stderr, "Web 错误: %v\n", err)
@@ -2659,9 +2718,10 @@ func printHelp() {
 用法:
   happy                 进入交互模式
   happy "任务"          单次任务后退出
-  happy --mode <m>      指定模式: plan | default | yolo | goal | loop
+  happy --mode <m>      指定模式: plan | build | loop（兼容别名: default | yolo | goal）
+  happy --approval <a>  批准策略: ask | auto | full | read-only（独立于工作流与边界）
   happy --plan          等价于 --mode plan（只读）
-  happy --yolo          跳过权限确认（越界写与危险命令仍拦截）
+  happy --yolo          等价于 Build + Auto（越界写、敏感命令与硬禁止仍拦截）
   happy --workspace <path>  指定启动工作区（默认当前目录；运行中可用 /cd、/workspace 切换）
   happy --boundary <b>  路径边界: workspace（默认）| global
   happy --provider <n>  指定使用哪个已配置的 provider
@@ -2889,10 +2949,10 @@ func ensureDataDir(dir string) error {
 // REPL 的 /mode 和命令行的 --mode 都走这里。
 func validateMode(m string) error {
 	switch m {
-	case "plan", "default", "yolo", "goal", "loop":
+	case "plan", "build", "loop", "default", "yolo", "goal":
 		return nil
 	}
-	return fmt.Errorf("未知模式 %q，可用: plan | default | yolo | goal | loop", m)
+	return fmt.Errorf("未知模式 %q，可用: plan | build | loop（兼容别名: default | yolo | goal）", m)
 }
 
 // validBoundary 校验路径边界取值。

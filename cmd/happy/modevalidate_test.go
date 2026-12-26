@@ -13,7 +13,7 @@ import (
 // 行为偏保守（不会放开权限），但**显示与实际不一致**——
 // 用户以为自己切到了 yolo，实际每次写都要确认。
 func TestValidateMode(t *testing.T) {
-	valid := []string{"plan", "default", "yolo", "goal", "loop"}
+	valid := []string{"plan", "build", "loop", "default", "yolo", "goal"}
 	for _, m := range valid {
 		if err := validateMode(m); err != nil {
 			t.Errorf("%q 应被接受，实得 %v", m, err)

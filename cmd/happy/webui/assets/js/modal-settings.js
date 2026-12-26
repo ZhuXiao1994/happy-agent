@@ -414,6 +414,10 @@ export async function openSettingsModal(initialTab = 'providers', { applyLangUI,
         : t('usage.scopeHintMulti', { n: sessionsCnt });
       const emptyMsg = t('usage.empty.' + usageScope);
 
+      const cachePct = inTok > 0 ? Math.min(100, Math.round((cacheTok / inTok) * 100)) : -1;
+      const cacheSub = inTok > 0
+        ? (cacheTok > 0 ? t('usage.cachePct', { pct: cachePct, n: formatNum(cacheTok) }) : t('usage.cacheZero'))
+        : '';
       html += `<div class="set-bar" style="margin-top:8px">
         <div class="pref-section-title" style="margin:0">${esc(t('usage.secTitle'))}</div>
         <div class="pref-controls">
@@ -428,7 +432,7 @@ export async function openSettingsModal(initialTab = 'providers', { applyLangUI,
       <div class="set-bar"><p>${esc(scopeHint)}</p></div>
       <div class="usage-kpis">
         <div class="usage-kpi"><span>${esc(t('usage.calls'))}</span><strong>${calls}</strong></div>
-        <div class="usage-kpi"><span>${esc(t('usage.tokens'))}</span><strong>${formatNum(inTok)} / ${formatNum(outTok)}</strong>${cacheTok > 0 ? `<small>${esc(t('usage.cache', { n: formatNum(cacheTok) }))}</small>` : ''}</div>
+        <div class="usage-kpi"><span>${esc(t('usage.tokens'))}</span><strong>${formatNum(inTok)} / ${formatNum(outTok)}</strong>${cacheSub ? `<small>${esc(cacheSub)}</small>` : ''}</div>
         <div class="usage-kpi"><span>${esc(t('usage.cost'))}</span><strong>${esc(costMain)}</strong>${costSub ? `<small>${esc(costSub)}</small>` : ''}</div>
         <div class="usage-kpi"><span>${esc(t('usage.errors'))}</span><strong>${infraErr + modelErr}</strong><small>${esc(t('usage.errorsSub', { infra: infraErr, model: modelErr }))}</small></div>
       </div>`;
@@ -440,8 +444,15 @@ export async function openSettingsModal(initialTab = 'providers', { applyLangUI,
         const stCost = (s.unknown_cost_calls >= s.calls && !s.actual_cost_usd)
           ? t('usage.costUnknown')
           : formatUSD(s.actual_cost_usd || 0) + (s.unknown_cost_calls > 0 ? '+' : '');
+        const stCachePct = (s.cache_read_tokens > 0 && s.input_tokens > 0)
+          ? Math.min(100, Math.round((s.cache_read_tokens / s.input_tokens) * 100))
+          : 0;
         const tokStr = `${formatNum(s.input_tokens || 0)} / ${formatNum(s.output_tokens || 0)}` +
-          (s.cache_read_tokens > 0 ? ` (${formatNum(s.cache_read_tokens)})` : '');
+          (s.cache_read_tokens > 0
+            ? (s.input_tokens > 0
+              ? ` (${stCachePct}% · ${formatNum(s.cache_read_tokens)})`
+              : ` (${formatNum(s.cache_read_tokens)})`)
+            : '');
         return `<tr>
           <td>${esc(t('usage.stage.' + st))}</td>
           <td class="num">${s.calls}</td>

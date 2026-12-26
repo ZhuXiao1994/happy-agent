@@ -63,7 +63,7 @@ var (
 		{regexp.MustCompile(`(?i)\bRemove-Item\b[^|;&]*\s[a-z]:\\?\*?`), "删除盘根内容"},
 	}
 
-	// 强制确认（不可"记住"）。
+	// 强制确认（不可"记住"，TierMustApprove：Ask 与 Auto 下均必须询问）。
 	confirmPatterns = []struct {
 		re  *regexp.Regexp
 		why string
@@ -73,8 +73,60 @@ var (
 		{regexp.MustCompile(`(?i)\b(npm|cargo|pip|gem)\s+publish`), "发布包"},
 		{regexp.MustCompile(`(?i)\bdocker\s+(system\s+prune|rm\s+-f)`), "docker 清理"},
 		{regexp.MustCompile(`(?i)\bdel\b.*\s/s`), "批量删除"},
+		// 动态执行 / 外部进程启动（副作用无法静态确定）
+		{regexp.MustCompile(`(?i)\beval\b`), "动态执行 eval，副作用无法静态确定"},
+		{regexp.MustCompile(`(?i)\bStart-Process\b`), "启动外部进程，副作用无法静态确定"},
+		// 远程主机与网络写入
+		{regexp.MustCompile(`(?i)\b(ssh|scp|sftp|rsync)\b`), "远程主机/文件传输操作"},
+		{regexp.MustCompile(`(?i)\bcurl\b[^|;&]*(?:\s-(?:X|-request)\s+(?:POST|PUT|DELETE|PATCH)\b|\s-(?:d|F|T)\b|--(?:data|data-raw|data-binary|form|upload-file)\b)`), "网络写入/上传请求"},
+		{regexp.MustCompile(`(?i)\b(?:Invoke-WebRequest|Invoke-RestMethod|iwr|irm)\b[^|;&]*-Method\s+(?:Post|Put|Delete|Patch)\b`), "网络写入请求"},
+		// 集群 / 基础设施 / 远程仓库 / 全局包管理变更
+		{regexp.MustCompile(`(?i)\b(?:kubectl|helm)\s+(?:apply|delete|patch|replace|rollout|scale)\b`), "集群变更操作"},
+		{regexp.MustCompile(`(?i)\bterraform\s+(?:apply|destroy)\b`), "基础设施变更操作"},
+		{regexp.MustCompile(`(?i)\bgh\s+(?:pr|issue|release)\s+(?:create|merge|close|delete|edit)\b`), "远程仓库变更操作"},
+		{regexp.MustCompile(`(?i)\b(?:winget|choco|scoop|brew|apt|apt-get|yum|dnf|pacman|msiexec)\s+(?:install|uninstall|remove|upgrade)\b`), "系统级包管理变更"},
+		{regexp.MustCompile(`(?i)\bnpm\s+(?:i|install|uninstall)\b[^|;&]*(?:\s-g\b|--global\b)`), "全局 npm 包变更"},
 	}
+
+	// 非只读命令中的嵌套 shell 执行器（副作用难以静态确定）
+	uncertainShellWrapperRe = regexp.MustCompile(`(?i)\b(?:(?:bash|sh|zsh)\s+-[a-z]*c|(?:pwsh|powershell)(?:\.exe)?\s+(?:-[a-z]*c|-command)|cmd(?:\.exe)?\s+/[ck])\b`)
 )
+
+// HasUncertainSideEffect 检查非只读命令是否包含嵌套 shell 执行器或命令替换，
+// 这类命令无法静态确定副作用，不应在 Auto 档位静默自动批准。
+func HasUncertainSideEffect(cmd string) (bool, string) {
+	c := strings.TrimSpace(cmd)
+	if c == "" {
+		return false, ""
+	}
+	if uncertainShellWrapperRe.MatchString(c) {
+		return true, "嵌套 shell 执行命令，副作用无法静态确定"
+	}
+	// 仅检测引号外的反引号或 $(...) 命令替换（单引号内为字面量）
+	inSingle, inDouble := false, false
+	for i := 0; i < len(c); i++ {
+		ch := c[i]
+		switch ch {
+		case '\'':
+			if !inDouble {
+				inSingle = !inSingle
+			}
+		case '"':
+			if !inSingle {
+				inDouble = !inDouble
+			}
+		case '`':
+			if !inSingle {
+				return true, "命令含反引号替换，副作用无法静态确定"
+			}
+		case '$':
+			if !inSingle && i+1 < len(c) && c[i+1] == '(' {
+				return true, "命令含子表达式替换 $(...)，副作用无法静态确定"
+			}
+		}
+	}
+	return false, ""
+}
 
 // AnalyzeCommand 分析一条命令，返回判定与原因。
 func AnalyzeCommand(cmd string) CommandDecision {

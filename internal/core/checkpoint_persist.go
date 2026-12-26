@@ -62,6 +62,7 @@ type PassedCheckRecord struct {
 	Round                int              `json:"round"`
 	Command              string           `json:"command"`
 	CodeVersion          string           `json:"code_version,omitempty"`
+	ContractVersion      int              `json:"contract_version,omitempty"`
 	WorkspaceFingerprint string           `json:"workspace_fingerprint,omitempty"`
 	RetryPolicy          CheckRetryPolicy `json:"retry_policy,omitempty"`
 	FinishedAt           time.Time        `json:"finished_at"`
@@ -69,53 +70,60 @@ type PassedCheckRecord struct {
 
 // DurableCheckpoint 是可落盘、可校验、可恢复的完整任务检查点。
 type DurableCheckpoint struct {
-	TaskID                string              `json:"task_id"`
-	SessionID             string              `json:"session_id,omitempty"`
-	WorkspaceRoot         string              `json:"workspace_root,omitempty"`
-	Profile               ExecutionProfile    `json:"profile"`
-	UserPrompt            string              `json:"user_prompt"`
-	Objective             string              `json:"objective,omitempty"`
-	Focus                 string              `json:"focus,omitempty"`
-	Acceptance            []string            `json:"acceptance,omitempty"`
-	Check                 *CheckSpec          `json:"check,omitempty"`
-	Stage                 TaskStage           `json:"stage"`
-	Round                 int                 `json:"round"`
-	MaxRounds             int                 `json:"max_rounds"`
-	StopReason            string              `json:"stop_reason,omitempty"`
-	VerifyStatus          VerifyStatus        `json:"verify_status,omitempty"`
-	GoalStatus            string              `json:"goal_status,omitempty"` // "met" | "not_met" | "blocked" | "unknown"
-	GoalEvidence          string              `json:"goal_evidence,omitempty"`
-	GoalRound             int                 `json:"goal_round,omitempty"`
-	GoalCandidateVersion  string              `json:"goal_candidate_version,omitempty"`
-	BestCandidate         string              `json:"best_candidate,omitempty"`
-	PrevCandidate         string              `json:"prev_candidate,omitempty"`
-	CandidateVersion      string              `json:"candidate_version,omitempty"`
-	VerifiedVersion       string              `json:"verified_version,omitempty"`
-	WorkspaceFingerprint  string              `json:"workspace_fingerprint,omitempty"`
-	WorkspaceUnknown      bool                `json:"workspace_unknown,omitempty"`
-	WorkspaceHashes       map[string]string   `json:"workspace_hashes,omitempty"`
-	CompletedOps          []string            `json:"completed_ops,omitempty"`
-	PartialMutations      []string            `json:"partial_mutations,omitempty"`
-	InFlightOp            *InFlightToolOp     `json:"in_flight_op,omitempty"`
-	InFlightCheck         *InFlightCheckOp    `json:"in_flight_check,omitempty"`
-	LastPassedCheck       *PassedCheckRecord  `json:"last_passed_check,omitempty"`
-	NextPrompt            string              `json:"next_prompt,omitempty"`
-	BudgetUSD             float64             `json:"budget_usd,omitempty"`
-	SpentUSD              float64             `json:"spent_usd,omitempty"`
-	EstimatedSpentUSD     float64             `json:"estimated_spent_usd,omitempty"`
-	UnknownUsageCalls     int                 `json:"unknown_usage_calls,omitempty"`
-	UnknownCostCalls      int                 `json:"unknown_cost_calls,omitempty"`
-	UnknownBudgetPolicy   UnknownBudgetPolicy `json:"unknown_budget_policy,omitempty"`
-	BudgetCallIDs         []string            `json:"budget_call_ids,omitempty"`
-	BudgetUncertain       bool                `json:"budget_uncertain,omitempty"`
-	BudgetUncertainReason string              `json:"budget_uncertain_reason,omitempty"`
-	MaxDurationMs         int64               `json:"max_duration_ms,omitempty"`
-	ElapsedMs             int64               `json:"elapsed_ms,omitempty"`
-	TokensIn              int                 `json:"tokens_in"`
-	TokensOut             int                 `json:"tokens_out"`
-	Evidence              EvidenceSnapshot    `json:"evidence"`
-	Reviews               []LoopReviewRecord  `json:"reviews,omitempty"`
-	UpdatedAt             time.Time           `json:"updated_at"`
+	TaskID                  string              `json:"task_id"`
+	SessionID               string              `json:"session_id,omitempty"`
+	WorkspaceRoot           string              `json:"workspace_root,omitempty"`
+	Profile                 ExecutionProfile    `json:"profile"`
+	UserPrompt              string              `json:"user_prompt"`
+	Objective               string              `json:"objective,omitempty"`
+	Focus                   string              `json:"focus,omitempty"`
+	Acceptance              []string            `json:"acceptance,omitempty"`
+	Constraints             []string            `json:"constraints,omitempty"`
+	ContractVersion         int                 `json:"contract_version,omitempty"`
+	VerifiedContractVersion int                 `json:"verified_contract_version,omitempty"`
+	GoalRevisions           []GoalRevision      `json:"goal_revisions,omitempty"`
+	Check                   *CheckSpec          `json:"check,omitempty"`
+	Stage                   TaskStage           `json:"stage"`
+	Round                   int                 `json:"round"`
+	MaxRounds               int                 `json:"max_rounds"`
+	StopReason              string              `json:"stop_reason,omitempty"`
+	VerifyStatus            VerifyStatus        `json:"verify_status,omitempty"`
+	GoalStatus              string              `json:"goal_status,omitempty"` // "met" | "not_met" | "blocked" | "unknown"
+	GoalEvidence            string              `json:"goal_evidence,omitempty"`
+	GoalRound               int                 `json:"goal_round,omitempty"`
+	GoalCandidateVersion    string              `json:"goal_candidate_version,omitempty"`
+	BestCandidate           string              `json:"best_candidate,omitempty"`
+	PrevCandidate           string              `json:"prev_candidate,omitempty"`
+	CandidateVersion        string              `json:"candidate_version,omitempty"`
+	VerifiedVersion         string              `json:"verified_version,omitempty"`
+	WorkspaceFingerprint    string              `json:"workspace_fingerprint,omitempty"`
+	WorkspaceUnknown        bool                `json:"workspace_unknown,omitempty"`
+	WorkspaceHashes         map[string]string   `json:"workspace_hashes,omitempty"`
+	CompletedOps            []string            `json:"completed_ops,omitempty"`
+	PartialMutations        []string            `json:"partial_mutations,omitempty"`
+	InFlightOp              *InFlightToolOp     `json:"in_flight_op,omitempty"`
+	InFlightCheck           *InFlightCheckOp    `json:"in_flight_check,omitempty"`
+	LastPassedCheck         *PassedCheckRecord  `json:"last_passed_check,omitempty"`
+	NextPrompt              string              `json:"next_prompt,omitempty"`
+	BudgetUSD               float64             `json:"budget_usd,omitempty"`
+	SpentUSD                float64             `json:"spent_usd,omitempty"`
+	EstimatedSpentUSD       float64             `json:"estimated_spent_usd,omitempty"`
+	UnknownUsageCalls       int                 `json:"unknown_usage_calls,omitempty"`
+	UnknownCostCalls        int                 `json:"unknown_cost_calls,omitempty"`
+	UnknownBudgetPolicy     UnknownBudgetPolicy `json:"unknown_budget_policy,omitempty"`
+	BudgetCallIDs           []string            `json:"budget_call_ids,omitempty"`
+	BudgetUncertain         bool                `json:"budget_uncertain,omitempty"`
+	BudgetUncertainReason   string              `json:"budget_uncertain_reason,omitempty"`
+	MaxDurationMs           int64               `json:"max_duration_ms,omitempty"`
+	ElapsedMs               int64               `json:"elapsed_ms,omitempty"`
+	TokensIn                int                 `json:"tokens_in"`
+	TokensOut               int                 `json:"tokens_out"`
+	Evidence                EvidenceSnapshot    `json:"evidence"`
+	Reviews                 []LoopReviewRecord  `json:"reviews,omitempty"`
+	LastFailureSig          string              `json:"last_failure_sig,omitempty"`
+	ConsecutiveSameFail     int                 `json:"consecutive_same_fail,omitempty"`
+	ReanalyzePrompted       bool                `json:"reanalyze_prompted,omitempty"`
+	UpdatedAt               time.Time           `json:"updated_at"`
 }
 
 // WorkspaceDriftError 在恢复检查点发现工作区文件字节与检查点不一致时返回。

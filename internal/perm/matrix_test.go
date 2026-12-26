@@ -143,9 +143,13 @@ func TestGateModeMatrix(t *testing.T) {
 				continue
 			}
 
-			// 工作区内：所有非 plan 模式直接放行（不再询问）。
+			// 工作区内：Auto（yolo/goal）直接放行；Ask（default）无审批器时拒绝（需询问）。
 			if err := gate.CheckWrite(t.Context(), "Write", filepath.Join(root, inside), ""); err != nil {
-				t.Errorf("%s 写工作区内应放行，实得 %v", label, err)
+				if mode != ModeDefault {
+					t.Errorf("%s 写工作区内应放行，实得 %v", label, err)
+				}
+			} else if mode == ModeDefault {
+				t.Errorf("%s 写工作区内无审批器时应拒绝（需询问）", label)
 			}
 
 			// 系统目录：任何模式任何边界都拒。
@@ -153,14 +157,20 @@ func TestGateModeMatrix(t *testing.T) {
 				t.Errorf("%s 写系统目录应被拒", label)
 			}
 
-			// 外部路径：workspace 拒；global 允许（非系统保护）。
+			// 外部路径：workspace 硬拒；global 扩大范围但仍需人工确认（无审批器时拒绝）。
 			err := gate.CheckWrite(t.Context(), "Write", out, "")
-			if b == BoundaryWorkspace {
-				if err == nil {
-					t.Errorf("%s 写工作区外应被拒", label)
+			if err == nil {
+				t.Errorf("%s 无审批器时写工作区外应被拒", label)
+			}
+			if b == BoundaryGlobal {
+				ap := &tierCountingApprover{choice: ChoiceYes}
+				askGate := NewGate(g, ap, mode)
+				if err := askGate.CheckWrite(t.Context(), "Write", out, ""); err != nil {
+					t.Errorf("%s global 下经确认写工作区外应放行，实得 %v", label, err)
 				}
-			} else if err != nil {
-				t.Errorf("%s global 下写工作区外应放行，实得 %v", label, err)
+				if len(ap.reqs) != 1 || !ap.reqs[0].MustApprove {
+					t.Errorf("%s global 下写工作区外必须触发 MustApprove，实得 %+v", label, ap.reqs)
+				}
 			}
 		}
 	}

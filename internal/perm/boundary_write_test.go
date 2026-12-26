@@ -14,15 +14,25 @@ import (
 //
 // 以下断言逐条对应这套规格。
 
-// global 边界下工作区外写入应放行（global = 所有目录允许）。
+// global 边界下工作区外写入：扩大范围不等于自动批准，Ask 与 Auto 均必须人工确认（TierMustApprove）。
 func TestGlobalAllowsOutOfWorkspaceWrite(t *testing.T) {
 	root := t.TempDir()
 	g, _ := NewGuard(Policy{Root: root, Boundary: BoundaryGlobal})
 	for _, mode := range []Mode{ModeDefault, ModeYolo, ModeGoal, ModeLoop} {
-		gate := NewGate(g, nil, mode)
 		outside := filepath.Join(t.TempDir(), "x.txt")
+		// 无审批器时必须拒绝
+		nilGate := NewGate(g, nil, mode)
+		if err := nilGate.CheckWrite(context.Background(), "Write", outside, ""); err == nil {
+			t.Fatalf("%s/global 下工作区外写无审批器时必须拒绝", mode)
+		}
+		// 有审批器时必须标注 MustApprove=true
+		ap := &tierCountingApprover{choice: ChoiceYes}
+		gate := NewGate(g, ap, mode)
 		if err := gate.CheckWrite(context.Background(), "Write", outside, ""); err != nil {
-			t.Fatalf("%s/global 下工作区外写应放行，实得: %v", mode, err)
+			t.Fatalf("%s/global 下经人工确认后工作区外写应放行，实得: %v", mode, err)
+		}
+		if len(ap.reqs) != 1 || !ap.reqs[0].MustApprove {
+			t.Fatalf("%s/global 下工作区外写必须触发 MustApprove 审批，实得 reqs=%+v", mode, ap.reqs)
 		}
 	}
 }
@@ -40,27 +50,43 @@ func TestWorkspaceDeniesOutOfWorkspaceWrite(t *testing.T) {
 	}
 }
 
-// workspace 边界下工作区内写入直接放行（不再逐次询问）。
+// workspace 边界下工作区内写入：Auto 档（yolo/goal/loop）直接放行；Ask 档（default）需询问。
 func TestWorkspaceAllowsInsideNoAsk(t *testing.T) {
 	root := t.TempDir()
 	g, _ := NewGuard(Policy{Root: root, Boundary: BoundaryWorkspace})
-	for _, mode := range []Mode{ModeDefault, ModeYolo, ModeGoal, ModeLoop} {
+	for _, mode := range []Mode{ModeYolo, ModeGoal, ModeLoop} {
 		gate := NewGate(g, nil, mode) // nil approver：若触发询问会报错
 		if err := gate.CheckWrite(context.Background(), "Write", "a.txt", ""); err != nil {
 			t.Fatalf("%s/workspace 下工作区内写应直接放行（不询问），实得: %v", mode, err)
 		}
 	}
+	ap := &tierCountingApprover{choice: ChoiceYes}
+	askGate := NewGate(g, ap, ModeDefault)
+	if err := askGate.CheckWrite(context.Background(), "Write", "a.txt", ""); err != nil {
+		t.Fatalf("default/workspace 下经确认的工作区内写应放行，实得: %v", err)
+	}
+	if len(ap.reqs) != 1 || ap.reqs[0].MustApprove {
+		t.Fatalf("default/workspace 下工作区内写应触发普通审批（MustApprove=false），实得 %+v", ap.reqs)
+	}
 }
 
-// global 边界下工作区内写入也直接放行。
+// global 边界下工作区内写入：Auto 档直接放行；Ask 档需询问。
 func TestGlobalAllowsInsideNoAsk(t *testing.T) {
 	root := t.TempDir()
 	g, _ := NewGuard(Policy{Root: root, Boundary: BoundaryGlobal})
-	for _, mode := range []Mode{ModeDefault, ModeYolo, ModeGoal, ModeLoop} {
+	for _, mode := range []Mode{ModeYolo, ModeGoal, ModeLoop} {
 		gate := NewGate(g, nil, mode)
 		if err := gate.CheckWrite(context.Background(), "Write", "a.txt", ""); err != nil {
 			t.Fatalf("%s/global 下工作区内写应放行，实得: %v", mode, err)
 		}
+	}
+	ap := &tierCountingApprover{choice: ChoiceYes}
+	askGate := NewGate(g, ap, ModeDefault)
+	if err := askGate.CheckWrite(context.Background(), "Write", "a.txt", ""); err != nil {
+		t.Fatalf("default/global 下经确认的工作区内写应放行，实得: %v", err)
+	}
+	if len(ap.reqs) != 1 || ap.reqs[0].MustApprove {
+		t.Fatalf("default/global 下工作区内写应触发普通审批（MustApprove=false），实得 %+v", ap.reqs)
 	}
 }
 

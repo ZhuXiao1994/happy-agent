@@ -14,7 +14,8 @@ type statusData struct {
 	Provider    string  // 供应商名（如 opendesign）
 	Model       string  // 模型名（如 deepseek-v4.1-flash）
 	Thinking    string  // 思考深度（如 high / off；未知则空）
-	Mode        string  // 运行模式（plan/default/yolo/goal；default 不显示）
+	Mode        string  // 运行模式（plan/build/loop，兼容 default/yolo/goal）
+	Approval    string  // 有效审批策略（read-only/ask/auto；空则省略后缀）
 	Pojia       bool    // 破甲是否开启
 	Workspace   string  // 当前工作区（basename 展示，如 happy-agent；空则不显示，T5）
 	Boundary    string  // 权限边界（workspace / global；空则按 workspace 显示）
@@ -72,19 +73,31 @@ func renderBottomBar(d statusData) string {
 		segs = append(segs, style.FG(style.Accent, "📁 "+d.Workspace))
 	}
 
-	// 权限边界：workspace=限制在当前目录（灰，常态）；global=所有目录（橙，需醒目）。
-	// 始终显示，让用户随时看清当前写入范围，不必去翻 /perm。
+	// 权限边界 + 有效审批策略：workspace=限制在当前目录，global=所有目录（越界写仍需确认）。
+	permSuffix := ""
+	switch d.Approval {
+	case "read-only":
+		permSuffix = "·只读"
+	case "full":
+		permSuffix = "·完全"
+	case "auto":
+		permSuffix = "·自动"
+	case "ask":
+		permSuffix = "·询问"
+	}
 	switch d.Boundary {
 	case "global":
-		segs = append(segs, style.FG(style.Warn, i18n.T("status.perm.global")))
+		segs = append(segs, style.FG(style.Warn, i18n.T("status.perm.global")+permSuffix))
 	default:
-		segs = append(segs, style.FG(style.Muted, i18n.T("status.perm.workspace")))
+		segs = append(segs, style.FG(style.Muted, i18n.T("status.perm.workspace")+permSuffix))
 	}
 
-	// 运行模式（default 是常态，不显示以省空间；其它模式醒目标出）。
+	// 运行模式（plan / build / loop，兼容旧 default / yolo / goal）。
 	switch d.Mode {
 	case "plan":
 		segs = append(segs, style.FG(style.Plan, "📝plan"))
+	case "build":
+		segs = append(segs, style.FG(style.Accent, "🔨build"))
 	case "yolo":
 		segs = append(segs, style.BG(style.Yolo, " yolo "))
 	case "goal":
@@ -158,15 +171,28 @@ func barSegments(d statusData) (identity, metrics []string) {
 	if d.Workspace != "" {
 		identity = append(identity, style.FG(style.Accent, "📁 "+d.Workspace))
 	}
+	permSuffix := ""
+	switch d.Approval {
+	case "read-only":
+		permSuffix = "·只读"
+	case "full":
+		permSuffix = "·完全"
+	case "auto":
+		permSuffix = "·自动"
+	case "ask":
+		permSuffix = "·询问"
+	}
 	switch d.Boundary {
 	case "global":
-		identity = append(identity, style.FG(style.Warn, i18n.T("status.perm.global")))
+		identity = append(identity, style.FG(style.Warn, i18n.T("status.perm.global")+permSuffix))
 	default:
-		identity = append(identity, style.FG(style.Muted, i18n.T("status.perm.workspace")))
+		identity = append(identity, style.FG(style.Muted, i18n.T("status.perm.workspace")+permSuffix))
 	}
 	switch d.Mode {
 	case "plan":
 		identity = append(identity, style.FG(style.Plan, "📝plan"))
+	case "build":
+		identity = append(identity, style.FG(style.Accent, "🔨build"))
 	case "yolo":
 		identity = append(identity, style.BG(style.Yolo, " yolo "))
 	case "goal":
@@ -322,6 +348,22 @@ func (s *statusData) updateFromResult(inTokens, outTokens int, cacheHit bool, du
 	if cacheHit {
 		s.CacheHitPct = 100
 	} else {
+		s.CacheHitPct = 0
+	}
+}
+
+// updateFromResultPct 用一轮的结果与真实缓存命中率百分比（0-100；<0 表示未知）更新状态栏。
+func (s *statusData) updateFromResultPct(inTokens, outTokens, cacheHitPct int, dur time.Duration) {
+	s.ContextUsed = inTokens
+	if dur > 0 && outTokens > 0 {
+		s.TokPerSec = float64(outTokens) / dur.Seconds()
+	}
+	if cacheHitPct >= 0 {
+		if cacheHitPct > 100 {
+			cacheHitPct = 100
+		}
+		s.CacheHitPct = cacheHitPct
+	} else if inTokens > 0 {
 		s.CacheHitPct = 0
 	}
 }

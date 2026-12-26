@@ -257,7 +257,7 @@ func (s *Session) callModel(ctx context.Context, req ModelRequest, turn int) (re
 				CacheReadTokens:  d.CacheRead,
 				CacheWriteTokens: d.CacheWrite,
 			}
-			s.emit(usageEvent(turn, d.UsageIn, d.UsageOut))
+			s.emit(usageEventWithCache(turn, d.UsageIn, d.UsageOut, d.CacheRead, d.CacheWrite))
 		}
 		if d.Stop != "" {
 			res.Stop = mergeCoreStop(res.Stop, d.Stop)

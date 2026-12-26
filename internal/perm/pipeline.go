@@ -53,6 +53,7 @@ type Mode string
 
 const (
 	ModePlan    Mode = "plan"
+	ModeBuild   Mode = "build"
 	ModeDefault Mode = "default"
 	ModeYolo    Mode = "yolo"
 	ModeGoal    Mode = "goal"
@@ -66,6 +67,7 @@ const (
 	LevelReadOnly ApprovalLevel = "read-only"
 	LevelAsk      ApprovalLevel = "ask"
 	LevelAuto     ApprovalLevel = "auto"
+	LevelFull     ApprovalLevel = "full"
 )
 
 // Gate 把守卫、模式、审批统一成一次判定。
@@ -121,7 +123,8 @@ func (g *Gate) Mode() Mode {
 }
 
 // SetMode 更新运行模式（/mode 切换时调用，并发安全）。
-// 切换预设模式时清除独立的 approvalLevel 覆盖，恢复预设展开语义。
+// 切换预设模式时清除独立的 approvalLevel 覆盖，恢复预设展开语义，
+// 并同步 Guard.ReadOnly 状态。
 func (g *Gate) SetMode(m Mode) {
 	if g == nil {
 		return
@@ -130,24 +133,29 @@ func (g *Gate) SetMode(m Mode) {
 	g.mode = m
 	g.approvalLevel = ""
 	g.mu.Unlock()
+	if g.Guard != nil {
+		g.Guard.SetReadOnly(m == ModePlan)
+	}
 }
 
-// SetApprovalLevel 显式覆盖批准档位（read-only / ask / auto），用于高级正交组合（阶段四）。
-// 同步维护 Guard.ReadOnly 状态，不改变 Boundary 与硬拒绝/必须批准底线。
-func (g *Gate) SetApprovalLevel(level ApprovalLevel) {
+// SetModePreservingApproval 更新运行模式但不清除显式保存的批准策略，
+// 保证 Plan ↔ Build ↔ Loop 切换不会静默提权或覆盖用户偏好。
+// 处于 ModePlan 时 Guard.ReadOnly 强制为 true，退出后按保存的批准策略恢复。
+func (g *Gate) SetModePreservingApproval(m Mode) {
 	if g == nil {
 		return
 	}
 	g.mu.Lock()
-	g.approvalLevel = level
+	g.mode = m
+	ro := m == ModePlan || g.approvalLevel == LevelReadOnly
 	g.mu.Unlock()
 	if g.Guard != nil {
-		g.Guard.SetReadOnly(level == LevelReadOnly)
+		g.Guard.SetReadOnly(ro)
 	}
 }
 
-// ApprovalLevel 返回当前生效的批准档位（优先显式覆盖，否则由 Mode 推导）。
-func (g *Gate) ApprovalLevel() ApprovalLevel {
+// SavedApprovalLevel 返回底层保存的批准档位（不受 Plan 临时强制只读影响）。
+func (g *Gate) SavedApprovalLevel() ApprovalLevel {
 	if g == nil {
 		return LevelAsk
 	}
@@ -159,8 +167,46 @@ func (g *Gate) ApprovalLevel() ApprovalLevel {
 		return lvl
 	}
 	switch m {
-	case ModePlan:
+	case ModeYolo, ModeGoal, ModeLoop:
+		return LevelAuto
+	default:
+		return LevelAsk
+	}
+}
+
+// SetApprovalLevel 显式覆盖批准档位（read-only / ask / auto），用于高级正交组合（阶段四）。
+// 同步维护 Guard.ReadOnly 状态；若当前为 ModePlan 则始终保持 ReadOnly=true（退出 Plan 后才按保存值恢复）。
+// 不改变 Boundary 与硬拒绝/必须批准底线。
+func (g *Gate) SetApprovalLevel(level ApprovalLevel) {
+	if g == nil {
+		return
+	}
+	g.mu.Lock()
+	g.approvalLevel = level
+	ro := g.mode == ModePlan || level == LevelReadOnly
+	g.mu.Unlock()
+	if g.Guard != nil {
+		g.Guard.SetReadOnly(ro)
+	}
+}
+
+// ApprovalLevel 返回当前生效的批准档位。
+// ModePlan 优先级最高：即使保存了 Auto/Ask，有效档位也强制为 LevelReadOnly。
+func (g *Gate) ApprovalLevel() ApprovalLevel {
+	if g == nil {
+		return LevelAsk
+	}
+	g.mu.RLock()
+	lvl := g.approvalLevel
+	m := g.mode
+	g.mu.RUnlock()
+	if m == ModePlan {
 		return LevelReadOnly
+	}
+	if lvl != "" {
+		return lvl
+	}
+	switch m {
 	case ModeYolo, ModeGoal, ModeLoop:
 		return LevelAuto
 	default:
@@ -182,20 +228,18 @@ func (g *Gate) CheckWrite(ctx context.Context, tool, path, preview string) error
 	case Deny:
 		return fmt.Errorf("权限拒绝：%s 不可写入（越界或系统保护目录）", path)
 	case Allow:
-		// 工作区内（或已授权目录）：按边界语义直接放行，不再逐次询问。
-		// 权限语义（用户规格）：
-		//   - workspace：当前目录内的增删改查全部允许
-		//   - global：所有非系统保护目录全部允许
-		// 系统保护目录已在上面的 Deny 分支永久拦截（连 global 也不放行）。
-		return nil
-	case Ask:
-		// 走到这里是"工作区外写入"。按边界语义：
-		//   - global：所有目录都允许（系统保护目录已在 Write 里 Deny），直接放行
-		//   - workspace：越界写入拒绝（Write 正常情况下已返回 Deny，这里是兜底）
-		if g.Guard.PolicyBoundary() == BoundaryGlobal {
+		// 工作区内写入：
+		//   - 已通过"本目录允许"显式授权：直接放行；
+		//   - Auto 档位：自动通过；
+		//   - Ask 档位：询问用户（可选择"本目录允许"）。
+		if g.Guard.IsGranted(path) {
 			return nil
 		}
-		return g.askTier(ctx, TierMustApprove, tool, path, "工作区外写入", preview, "high")
+		return g.askTier(ctx, TierAutoApprovable, tool, path, "工作区内写入文件", preview, "low")
+	case Ask:
+		// 工作区外写入（Global 边界）：扩大范围不等于自动批准，
+		// Ask 与 Auto 档位下都必须经人工确认（TierMustApprove）。
+		return g.askTier(ctx, TierMustApprove, tool, path, "工作区外写入（Global 边界仍需人工确认）", preview, "high")
 	}
 	return nil
 }
@@ -241,6 +285,7 @@ func (g *Gate) CheckCommand(ctx context.Context, cmd string) error {
 	//
 	// docs/05 §3.5 说得很清楚：越界写属于路径守卫，**即使 yolo 也要 Ask**。
 	readOnly := IsReadOnlyCommand(cmd)
+	mustApproved := false
 
 	// 环境变量路径的保守处理（防 %TEMP% 等绕过 workspace 边界）。
 	//
@@ -260,6 +305,7 @@ func (g *Gate) CheckCommand(ctx context.Context, cmd string) error {
 				"命令含环境变量路径，真实落点无法静态确认，请在确认前核实", cmd, "high"); err != nil {
 				return err
 			}
+			mustApproved = true
 		}
 	}
 
@@ -284,34 +330,38 @@ func (g *Gate) CheckCommand(ctx context.Context, cmd string) error {
 				}
 				continue
 			}
-			// 写越界（Ask）：按边界语义处理。
-			//   - global：所有非系统保护目录都允许 → 直接放行
-			//     （系统保护目录已在 Write 里 Deny，前面的 Deny 分支会拦住）
-			//   - workspace：越界写入需逐次授权（Write 通常已 Deny，这里是兜底）
-			if g.Guard.PolicyBoundary() == BoundaryGlobal {
-				continue
-			}
-			if err := g.askTier(ctx, TierMustApprove, "Bash", p, "写入工作区外路径", cmd, "high"); err != nil {
+			// 写越界（Global 边界下 Guard.Write 返回 Ask）：
+			// Global 只扩大可申请范围，不等于自动批准，Ask 与 Auto 都必须人工确认。
+			if err := g.askTier(ctx, TierMustApprove, "Bash", p, "写入工作区外路径（Global 边界仍需人工确认）", cmd, "high"); err != nil {
 				return err
 			}
+			mustApproved = true
 		}
 	}
 
 	switch dec.Decision {
 	case Ask:
-		// 新规格：路径边界已在上面逐条把关（系统保护 Deny、workspace 越界拒、
-		// global 越界放行）。
-		//
-		// 这里再区分 Ask 的两种来源：
-		//   1) confirmPatterns 命中（git reset --hard / git push / npm publish 等
-		//      破坏性或不可逆操作）→ 属于 TierMustApprove，任何档位（含 yolo/goal/loop）
-		//      都必须人工批准，绝不静默放行。
-		//   2) 兜底"命令执行需确认"（普通写命令，如 echo>/Set-Content/go build）→
-		//      按用户规格（当前目录/所有目录内增删改查全允许）直接放行，不再逐次询问。
-		if dec.Reason == confirmReasonDefault {
+		// 1) confirmPatterns 命中（破坏性/不可逆/远程/动态执行等）→ TierMustApprove，
+		//    Ask 与 Auto 下都必须人工批准，绝不静默放行。
+		if dec.Reason != confirmReasonDefault {
+			return g.askTier(ctx, TierMustApprove, "Bash", cmd, dec.Reason, cmd, "high")
+		}
+		// 2) 授权范围内的只读命令：Ask 与 Auto 下均直接通过。
+		if readOnly {
 			return nil
 		}
-		return g.askTier(ctx, TierMustApprove, "Bash", cmd, dec.Reason, cmd, "high")
+		// 3) 副作用无法静态确定的嵌套 shell / 命令替换（非只读）：TierMustApprove。
+		if !mustApproved {
+			if uncertain, why := HasUncertainSideEffect(cmd); uncertain {
+				return g.askTier(ctx, TierMustApprove, "Bash", cmd, why, cmd, "high")
+			}
+		}
+		// 若本条命令已通过 TierMustApprove 确认（如环境变量路径或工作区外写入），避免重复弹窗。
+		if mustApproved {
+			return nil
+		}
+		// 4) 工作区内普通非只读命令：TierAutoApprovable（Ask 询问，Auto 自动通过）。
+		return g.askTier(ctx, TierAutoApprovable, "Bash", cmd, "工作区内非只读命令", cmd, "medium")
 	}
 	return nil
 }
@@ -323,13 +373,20 @@ const confirmReasonDefault = "命令执行需确认"
 // isAutoMode 报告当前是否处于自动放行档（仅对 TierAutoApprovable 生效，
 // 永不跳过 TierHardDeny 或 TierMustApprove）。
 func (g *Gate) isAutoMode() bool {
-	return g.ApprovalLevel() == LevelAuto
+	lvl := g.ApprovalLevel()
+	return lvl == LevelAuto || lvl == LevelFull
+}
+
+// isFullMode 报告当前是否处于完全自动档（放行当前 Boundary 内的 TierMustApprove，
+// 但永不跳过 TierHardDeny、系统保护目录与 Workspace 越界写；Plan 模式下恒为 false）。
+func (g *Gate) isFullMode() bool {
+	return g.ApprovalLevel() == LevelFull
 }
 
 // askTier 按三类权限决策统一执行审批逻辑（R-01）：
-//   - TierHardDeny：直接拒绝，不弹窗
-//   - TierAutoApprovable：auto 档位静默放行，ask 档位询问审批器
-//   - TierMustApprove：任何模式均不得自动跳过，必须经由人工审批器明确允许
+//   - TierHardDeny：直接拒绝，不弹窗（任何档位含 Full 都不可绕过）
+//   - TierAutoApprovable：auto / full 档位静默放行，ask 档位询问审批器
+//   - TierMustApprove：仅 full 档位静默放行，ask / auto 均须经人工审批器明确允许
 func (g *Gate) askTier(ctx context.Context, tier ApprovalTier, tool, target, reason, preview, risk string) error {
 	switch tier {
 	case TierHardDeny:
@@ -343,6 +400,9 @@ func (g *Gate) askTier(ctx context.Context, tier ApprovalTier, tool, target, rea
 			MustApprove: false,
 		})
 	default: // TierMustApprove
+		if g.isFullMode() {
+			return nil
+		}
 		return g.askRequest(ctx, ApprovalRequest{
 			Tool: tool, Target: target, Reason: reason, Preview: preview, Risk: risk,
 			MustApprove: true,
@@ -361,7 +421,7 @@ func (g *Gate) askRequest(ctx context.Context, req ApprovalRequest) error {
 	case ChoiceYes:
 		return nil
 	case ChoiceAlwaysDir:
-		if !req.MustApprove {
+		if !req.MustApprove && req.Tool != "Bash" {
 			g.Guard.GrantDir(dirOf(req.Target))
 		}
 		return nil

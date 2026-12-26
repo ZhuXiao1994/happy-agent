@@ -44,10 +44,13 @@ func (h *webHost) handleMode(w http.ResponseWriter, r *http.Request) {
 	}
 	h.pushState()
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":         true,
-		"mode":       h.live.Mode(),
-		"loopRounds": h.live.LoopRounds(),
-		"loopCheck":  h.live.LoopCheckCmd(),
+		"ok":            true,
+		"mode":          h.live.CanonicalMode(),
+		"approval":      string(h.live.ApprovalLevel()),
+		"savedApproval": string(h.live.SavedApprovalLevel()),
+		"legacyGoal":    h.live.LegacyGoal(),
+		"loopRounds":    h.live.LoopRounds(),
+		"loopCheck":     h.live.LoopCheckCmd(),
 	})
 }
 
@@ -153,6 +156,27 @@ func (h *webHost) handleBoundary(w http.ResponseWriter, r *http.Request) {
 	h.live.SetBoundary(req.Boundary)
 	h.pushState()
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (h *webHost) handleApproval(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Approval string `json:"approval"`
+	}
+	if !readJSON(w, r, &req) {
+		return
+	}
+	lvl, ok := core.ParsePermissionLevel(req.Approval)
+	if !ok {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "未知审批策略，可用 ask | auto | read-only"})
+		return
+	}
+	h.live.SetApprovalLevel(lvl)
+	h.pushState()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":            true,
+		"approval":      string(h.live.ApprovalLevel()),
+		"savedApproval": string(h.live.SavedApprovalLevel()),
+	})
 }
 
 func (h *webHost) handleProviders(w http.ResponseWriter, r *http.Request) {
@@ -515,15 +539,24 @@ func (h *webHost) handleCheckpointGet(w http.ResponseWriter, r *http.Request) {
 
 func (h *webHost) handleCheckpointResume(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Prefix            string `json:"prefix"`
-		AllowDrift        bool   `json:"allowDrift"`
-		ConfirmPartial    bool   `json:"confirmPartial"`
-		ConfirmCheckRetry bool   `json:"confirmCheckRetry"`
+		Prefix            string   `json:"prefix"`
+		AllowDrift        bool     `json:"allowDrift"`
+		ConfirmPartial    bool     `json:"confirmPartial"`
+		ConfirmCheckRetry bool     `json:"confirmCheckRetry"`
+		ReviseObjective   string   `json:"reviseObjective"`
+		AddAcceptance     []string `json:"addAcceptance"`
+		AddConstraints    []string `json:"addConstraints"`
+		RevisionReason    string   `json:"revisionReason"`
 	}
 	if !readJSON(w, r, &req) {
 		return
 	}
-	res, err := h.live.ResumeTaskWithOptions(h.baseCtx, req.Prefix, req.AllowDrift, req.ConfirmPartial, req.ConfirmCheckRetry)
+	res, err := h.live.ResumeTaskWithRevision(h.baseCtx, req.Prefix, req.AllowDrift, req.ConfirmPartial, req.ConfirmCheckRetry, GoalRevisionOptions{
+		ReviseObjective: req.ReviseObjective,
+		AddAcceptance:   req.AddAcceptance,
+		AddConstraints:  req.AddConstraints,
+		RevisionReason:  req.RevisionReason,
+	})
 	if err != nil {
 		writeJSON(w, http.StatusConflict, map[string]any{
 			"ok":     false,

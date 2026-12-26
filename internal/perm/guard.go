@@ -220,15 +220,85 @@ func (g *Guard) isExtraWritableLocked(abs string) bool {
 	return false
 }
 
-// GrantDir 记录一个可写目录（"本目录允许"）。
-func (g *Guard) GrantDir(dir string) {
+// IsGranted 报告 path 是否落在已通过“本目录允许”显式授权的工作区内目录。
+// 仅用于 TierAutoApprovable 的 workspace 写操作去重询问；
+// 越界路径、软链接/junction 逃逸、系统保护目录以及 TierMustApprove 绝不会被豁免。
+func (g *Guard) IsGranted(path string) bool {
 	if g == nil {
+		return false
+	}
+	abs, inRoot, err := g.resolve(path)
+	if err != nil || !inRoot || isSystemProtected(abs) {
+		return false
+	}
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	return g.isExtraWritableLocked(abs)
+}
+
+// GrantDir 记录一个已授权可写的工作区内目录（"本目录允许"）。
+// 仅允许工作区内、非系统保护的真实目录（自动解析相对路径、软链接与 Windows junction）；
+// 越界路径或系统保护路径将被静默拒绝，绝不扩大边界。
+func (g *Guard) GrantDir(dir string) {
+	if g == nil || strings.TrimSpace(dir) == "" {
 		return
 	}
-	abs, _ := filepath.Abs(dir)
+	abs, inRoot, err := g.resolve(dir)
+	if err != nil || !inRoot || isSystemProtected(abs) {
+		return
+	}
 	g.mu.Lock()
+	defer g.mu.Unlock()
+	for _, existing := range g.policy.ExtraWritableDirs {
+		if strings.EqualFold(existing, abs) {
+			return
+		}
+	}
 	g.policy.ExtraWritableDirs = append(g.policy.ExtraWritableDirs, abs)
-	g.mu.Unlock()
+}
+
+// GrantedDirs 返回当前已通过“本目录允许”授权的工作区内目录（相对工作区根，'/' 分隔，已去重排序）。
+func (g *Guard) GrantedDirs() []string {
+	if g == nil {
+		return nil
+	}
+	g.mu.RLock()
+	raw := append([]string(nil), g.policy.ExtraWritableDirs...)
+	g.mu.RUnlock()
+	if len(raw) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(raw))
+	out := make([]string, 0, len(raw))
+	for _, d := range raw {
+		abs, inRoot, err := g.resolve(d)
+		if err != nil || !inRoot || isSystemProtected(abs) {
+			continue
+		}
+		rel, rerr := filepath.Rel(g.root, abs)
+		if rerr != nil {
+			continue
+		}
+		rel = filepath.ToSlash(rel)
+		if rel == "" {
+			rel = "."
+		}
+		key := strings.ToLower(rel)
+		if _, ok := seen[key]; ok {
+			continue
+		}
+		seen[key] = struct{}{}
+		out = append(out, rel)
+	}
+	// 简单选择排序避免新增 import
+	for i := 0; i < len(out); i++ {
+		for j := i + 1; j < len(out); j++ {
+			if out[j] < out[i] {
+				out[i], out[j] = out[j], out[i]
+			}
+		}
+	}
+	return out
 }
 
 // evalSymlinksForTarget 对目标求符号链接；目标不存在时对最近存在的祖先求值

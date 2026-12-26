@@ -25,6 +25,11 @@ type ResumableTaskConfig struct {
 	Objective             string
 	Focus                 string
 	Acceptance            []string
+	Constraints           []string
+	ReviseObjective       string
+	AddAcceptance         []string
+	AddConstraints        []string
+	RevisionReason        string
 	Check                 *CheckSpec
 	CheckRunner           CheckRunner
 	CriticTools           ToolRunner
@@ -56,6 +61,7 @@ func (s *Session) RunResumableTask(ctx context.Context, cfg ResumableTaskConfig)
 		Objective:     cfg.Objective,
 		Focus:         cfg.Focus,
 		Acceptance:    append([]string(nil), cfg.Acceptance...),
+		Constraints:   append([]string(nil), cfg.Constraints...),
 		Check:         cfg.Check,
 		Stage:         StageAwaitingModel,
 		Round:         1,
@@ -88,7 +94,7 @@ func (s *Session) RunResumableTask(ctx context.Context, cfg ResumableTaskConfig)
 	priorElapsedMs := int64(0)
 	runStart := now()
 	var effMaxDur time.Duration
-	wsUnknown, wsDrifted, wsMissingFP, evidenceIntact := false, false, false, true
+	wsUnknown, wsDrifted, wsMissingFP, evidenceIntact, goalRevised := false, false, false, true, false
 
 	if resuming {
 		cp = *cfg.ResumeFrom
@@ -281,26 +287,69 @@ func (s *Session) RunResumableTask(ctx context.Context, cfg ResumableTaskConfig)
 				s.ledger = restoredLedger
 			}
 		}
+		// 若调用方显式提供了用户目标修订，递增契约版本并立即废止旧 PASS 与旧验证缓存（M10）。
+		s.Ledger().SetTaskSpec(TaskSpec{
+			OriginalPrompt:  cp.UserPrompt,
+			Objective:       cp.Objective,
+			ContractVersion: cp.ContractVersion,
+			Acceptance:      cp.Acceptance,
+			Constraints:     cp.Constraints,
+			Revisions:       cp.GoalRevisions,
+		})
+		if strings.TrimSpace(cfg.ReviseObjective) != "" || len(cfg.AddAcceptance) > 0 || len(cfg.AddConstraints) > 0 {
+			prevVer := s.Ledger().Snapshot().Spec.ContractVersion
+			newVer := s.Ledger().ReviseTaskSpec(cfg.RevisionReason, cfg.ReviseObjective, cfg.AddAcceptance, cfg.AddConstraints)
+			if newVer > prevVer {
+				goalRevised = true
+				spec := s.Ledger().Snapshot().Spec
+				cp.Acceptance = append([]string(nil), spec.Acceptance...)
+				cp.Constraints = append([]string(nil), spec.Constraints...)
+				cp.ContractVersion = spec.ContractVersion
+				cp.GoalRevisions = append([]GoalRevision(nil), spec.Revisions...)
+				cp.VerifyStatus = VerifyUnknown
+				cp.VerifiedVersion = ""
+				cp.VerifiedContractVersion = 0
+				cp.LastPassedCheck = nil
+				cp.GoalStatus = ""
+				cp.GoalEvidence = ""
+				cp.GoalRound = 0
+				cp.GoalCandidateVersion = ""
+				cp.LastFailureSig = ""
+				cp.ConsecutiveSameFail = 0
+				cp.ReanalyzePrompted = false
+				if cp.Stage == StageCompleted || completedSet[fmt.Sprintf("round-%d:execute", cp.Round)] {
+					cp.Round++
+					if cp.Round > cp.MaxRounds {
+						cp.MaxRounds = cp.Round
+					}
+				}
+				cp.Stage = StageAwaitingModel
+				cp.StopReason = ""
+				cp.NextPrompt = buildGoalRevisionPrompt(spec)
+			}
+		}
 		s.RestoreReviewHistory(cp.Reviews)
 		// 检查证据完整性：最新验证记录若已 STALE/UNKNOWN，则不能复用旧 PASS
-		evidenceIntact = !evDrifted && !evUnknown && !cp.Evidence.Checkpoint.WorkspaceUnknown
+		evidenceIntact = !evDrifted && !evUnknown && !goalRevised && !cp.Evidence.Checkpoint.WorkspaceUnknown
 		if vals := s.Ledger().Snapshot().Validations; len(vals) > 0 {
 			if s.Ledger().ValidationFreshness(vals[len(vals)-1]) != "CURRENT" {
 				evidenceIntact = false
 			}
 		}
+		contractIntact := cp.ContractVersion <= 1 || cp.VerifiedContractVersion == cp.ContractVersion
 
-		// 若已完成且工作区与证据完全一致（未漂移、非未知、不缺指纹），幂等返回旧 PASS
+		// 若已完成且工作区、契约版本与证据完全一致（未漂移、非未知、不缺指纹、未修订目标），幂等返回旧 PASS
 		if cp.Stage == StageCompleted && cp.VerifyStatus == VerifyPass {
-			if !wsUnknown && !wsDrifted && !wsMissingFP && evidenceIntact {
+			if !wsUnknown && !wsDrifted && !wsMissingFP && evidenceIntact && contractIntact && !goalRevised {
 				r := newTurnResult("completed", cp.Round, cp.TokensIn, cp.TokensOut)
 				r.VerifyStatus = VerifyPass
 				r.Final = cp.BestCandidate
 				return r, cp, nil
 			}
-			// 漂移/未知/缺指纹/证据失效：立即废止旧 PASS、旧判据与旧校验缓存
+			// 漂移/未知/缺指纹/证据失效/目标修订：立即废止旧 PASS、旧判据与旧校验缓存
 			cp.VerifyStatus = VerifyUnknown
 			cp.VerifiedVersion = ""
+			cp.VerifiedContractVersion = 0
 			cp.LastPassedCheck = nil
 			cp.GoalStatus = ""
 			cp.GoalEvidence = ""
@@ -356,13 +405,35 @@ func (s *Session) RunResumableTask(ctx context.Context, cfg ResumableTaskConfig)
 	}
 	cp.WorkspaceRoot = wsRoot
 
-	// 同步任务规格进证据账本
+	// 同步任务规格进证据账本，并确保首次落盘前已固化默认 R1、自动抽取的约束与契约版本（M05）。
+	if strings.TrimSpace(cp.Objective) == "" && strings.TrimSpace(cp.UserPrompt) != "" {
+		cp.Objective = strings.TrimSpace(cp.UserPrompt)
+	}
+	initAcc := append([]string(nil), cp.Acceptance...)
+	initCons := append([]string(nil), cp.Constraints...)
+	if strings.TrimSpace(cp.UserPrompt) != "" {
+		hintAcc, hintCons := extractSpecHints(cp.UserPrompt)
+		for _, a := range hintAcc {
+			initAcc = appendUniqueTrimmed(initAcc, a)
+		}
+		for _, c := range hintCons {
+			initCons = appendUniqueTrimmed(initCons, c)
+		}
+	}
 	s.Ledger().SetTaskSpec(TaskSpec{
-		OriginalPrompt: cp.UserPrompt,
-		Acceptance:     cp.Acceptance,
+		OriginalPrompt:  cp.UserPrompt,
+		Objective:       cp.Objective,
+		ContractVersion: cp.ContractVersion,
+		Acceptance:      initAcc,
+		Constraints:     initCons,
+		Revisions:       cp.GoalRevisions,
 	})
-	if cp.Objective != "" {
-		s.Ledger().AddAcceptance(cp.Objective)
+	if specSnap := s.Ledger().Snapshot().Spec; specSnap.ContractVersion > 0 {
+		cp.Objective = specSnap.Objective
+		cp.Acceptance = append([]string(nil), specSnap.Acceptance...)
+		cp.Constraints = append([]string(nil), specSnap.Constraints...)
+		cp.ContractVersion = specSnap.ContractVersion
+		cp.GoalRevisions = append([]GoalRevision(nil), specSnap.Revisions...)
 	}
 
 	collectFiles := func() []string {
@@ -492,6 +563,7 @@ func (s *Session) RunResumableTask(ctx context.Context, cfg ResumableTaskConfig)
 					Round:                round,
 					Command:              spec.Command,
 					CodeVersion:          cr.CodeVersion,
+					ContractVersion:      cp.ContractVersion,
 					WorkspaceFingerprint: cr.WorkspaceFingerprint,
 					RetryPolicy:          pol,
 					FinishedAt:           now(),
@@ -724,12 +796,13 @@ func (s *Session) RunResumableTask(ctx context.Context, cfg ResumableTaskConfig)
 				}))
 			}
 			curSnap := s.Ledger().Snapshot().Checkpoint
-			canReusePassed := !wsDrifted && !wsUnknown && !wsMissingFP && evidenceIntact &&
+			canReusePassed := !wsDrifted && !wsUnknown && !wsMissingFP && !goalRevised && evidenceIntact &&
 				cp.LastPassedCheck != nil &&
 				cp.LastPassedCheck.Round == round &&
 				cp.LastPassedCheck.Command == cp.Check.Command &&
 				cp.LastPassedCheck.CodeVersion != "" &&
 				cp.LastPassedCheck.CodeVersion == curSnap.CandidateVersion &&
+				(cp.LastPassedCheck.ContractVersion == 0 || cp.LastPassedCheck.ContractVersion == cp.ContractVersion) &&
 				cp.LastPassedCheck.WorkspaceFingerprint != "" &&
 				cp.LastPassedCheck.WorkspaceFingerprint == curSnap.WorkspaceFingerprint
 			var cr CheckResult
@@ -783,6 +856,29 @@ func (s *Session) RunResumableTask(ctx context.Context, cfg ResumableTaskConfig)
 					Summary: fmt.Sprintf("check 失败(exit=%d)", cr.ExitCode),
 					Issues:  []string{issue}, CheckPassed: &p, CheckCodeVersion: cr.CodeVersion,
 				})
+				var stagAct StagnationAction
+				sig := BuildFailureSignature("check", fmt.Sprintf("exit=%d %s", cr.ExitCode, summarizeValidationOutput(cr.Output, true)), cr.CodeVersion)
+				cp.LastFailureSig, cp.ConsecutiveSameFail, cp.ReanalyzePrompted, stagAct = AdvanceStagnation(
+					cp.LastFailureSig, cp.ConsecutiveSameFail, cp.ReanalyzePrompted, sig,
+				)
+				if stagAct == StagnationStop {
+					summary := "连续多次同一程序化验证失败且无进展，已停止"
+					if isJudgeFlow {
+						s.emit(loopProgressEvent(s.turn, &LoopProgressInfo{
+							Phase: "no_progress", Round: round, MaxRounds: cp.MaxRounds,
+							Verdict: "FAIL", Verified: false, Summary: summary, Issues: []string{issue},
+						}))
+					} else if isGoalFlow {
+						s.emit(goalProgressEvent(s.turn, fmt.Sprintf("🎯 goal 进度 [turn %d/%d] %s：%s",
+							round, cp.MaxRounds, summary, issue)))
+					}
+					pErr := persist(StageCompleted, "no-progress", VerifyFail)
+					r := newTurnResult("no-progress", totalTurns, cp.TokensIn, cp.TokensOut)
+					r.VerifyStatus = VerifyFail
+					r.Final = cp.BestCandidate
+					s.UsageLedger().SetTaskVerifyStatus(cp.TaskID, VerifyFail)
+					return r, cp, pErr
+				}
 				if isJudgeFlow {
 					s.emit(loopProgressEvent(s.turn, &LoopProgressInfo{
 						Phase: "revise", Round: round, MaxRounds: cp.MaxRounds,
@@ -804,11 +900,15 @@ func (s *Session) RunResumableTask(ctx context.Context, cfg ResumableTaskConfig)
 					s.UsageLedger().SetTaskVerifyStatus(cp.TaskID, VerifyFail)
 					return r, cp, pErr
 				}
-				cp.NextPrompt = buildRefinePrompt(LoopReview{
+				nextPrompt := buildRefinePrompt(LoopReview{
 					Verdict: "FAIL",
 					Summary: "程序化验证命令未通过",
 					Issues:  []string{issue},
 				}, round, cp.MaxRounds)
+				if stagAct == StagnationReanalyze {
+					nextPrompt = BuildReanalyzeDirective("check", issue) + nextPrompt
+				}
+				cp.NextPrompt = nextPrompt
 				continue
 			}
 			cp.VerifiedVersion = cr.CodeVersion
@@ -844,7 +944,7 @@ func (s *Session) RunResumableTask(ctx context.Context, cfg ResumableTaskConfig)
 				s.UsageLedger().SetTaskVerifyStatus(cp.TaskID, VerifyUnknown)
 				return r, cp, pErr
 			}
-			ev := s.Ledger().RenderCriticEvidence(4000)
+			ev := FormatCheckContextForJudge(needCheck, checkRes) + s.Ledger().RenderCriticEvidence(4000)
 			if cmp := buildComparisonSection(cp.PrevCandidate, cp.BestCandidate); cmp != "" {
 				ev = cmp + ev
 			}
@@ -903,14 +1003,33 @@ func (s *Session) RunResumableTask(ctx context.Context, cfg ResumableTaskConfig)
 				s.UsageLedger().SetTaskVerifyStatus(cp.TaskID, VerifyUnknown)
 				return r, cp, pErr
 			}
+			if rev.Verdict == "UNKNOWN" {
+				summary := firstNonEmptyText(rev.Summary, "审稿判定证据不足（UNKNOWN），当前版本未经验证")
+				s.appendReviewRecord(LoopReviewRecord{
+					Round: round, CandidateVersion: curVer, Verdict: "UNKNOWN", VerifyStatus: VerifyUnknown,
+					Summary: summary, Issues: rev.Issues, Optional: rev.Optional, Criteria: rev.Criteria,
+				})
+				s.emit(loopProgressEvent(s.turn, &LoopProgressInfo{
+					Phase: "unknown", Round: round, MaxRounds: cp.MaxRounds,
+					Verdict: string(VerifyUnknown), Verified: false, Summary: summary,
+					Issues: rev.Issues, Optional: rev.Optional,
+				}))
+				pErr := persist(StageCompleted, "completed", VerifyUnknown)
+				r := newTurnResult("completed", totalTurns, cp.TokensIn, cp.TokensOut)
+				r.VerifyStatus = VerifyUnknown
+				r.Final = cp.BestCandidate
+				s.UsageLedger().SetTaskVerifyStatus(cp.TaskID, VerifyUnknown)
+				return r, cp, pErr
+			}
 			if rev.Verdict == "BLOCKED" {
 				s.appendReviewRecord(LoopReviewRecord{
 					Round: round, CandidateVersion: curVer, Verdict: "BLOCKED", VerifyStatus: VerifyBlocked,
-					Summary: rev.Summary, Issues: rev.Issues,
+					Summary: rev.Summary, Issues: rev.Issues, Optional: rev.Optional, Criteria: rev.Criteria,
 				})
 				s.emit(loopProgressEvent(s.turn, &LoopProgressInfo{
 					Phase: "blocked", Round: round, MaxRounds: cp.MaxRounds,
-					Verdict: string(VerifyBlocked), Verified: false, Summary: rev.Summary, Issues: rev.Issues,
+					Verdict: string(VerifyBlocked), Verified: false, Summary: rev.Summary,
+					Issues: rev.Issues, Optional: rev.Optional,
 				}))
 				pErr := persist(StageCompleted, "blocked", VerifyBlocked)
 				r := newTurnResult("blocked", totalTurns, cp.TokensIn, cp.TokensOut)
@@ -988,16 +1107,30 @@ func (s *Session) RunResumableTask(ctx context.Context, cfg ResumableTaskConfig)
 					cpBool = &b
 					checkVer = checkRes.CodeVersion
 				}
-				summary := firstNonEmptyText(rev.Summary, "审稿通过，无实质短板")
+				verifyKind := "review-only"
+				if needCheck && checkRes != nil && checkRes.Passed {
+					verifyKind = "programmatic+review"
+				}
+				defaultSummary := "审稿通过，无实质短板"
+				if verifyKind == "review-only" {
+					defaultSummary = "审查通过（未运行程序化检查）"
+				}
+				summary := firstNonEmptyText(rev.Summary, defaultSummary)
 				s.appendReviewRecord(LoopReviewRecord{
 					Round: round, CandidateVersion: curVer, Verdict: "PASS", VerifyStatus: VerifyPass,
-					Verified: true, Summary: summary, CheckPassed: cpBool, CheckCodeVersion: checkVer,
+					Verified: true, Summary: summary, Optional: rev.Optional, Criteria: rev.Criteria,
+					VerifyKind: verifyKind, CheckPassed: cpBool, CheckCodeVersion: checkVer,
 				})
 				s.emit(loopProgressEvent(s.turn, &LoopProgressInfo{
 					Phase: "pass", Round: round, MaxRounds: cp.MaxRounds,
 					Verdict: string(VerifyPass), Verified: true, Summary: summary,
+					Optional: rev.Optional, VerifyKind: verifyKind,
 				}))
+				cp.LastFailureSig = ""
+				cp.ConsecutiveSameFail = 0
+				cp.ReanalyzePrompted = false
 				cp.VerifiedVersion = curVer
+				cp.VerifiedContractVersion = cp.ContractVersion
 				pErr := persist(StageCompleted, "completed", VerifyPass)
 				r := newTurnResult("completed", totalTurns, cp.TokensIn, cp.TokensOut)
 				r.VerifyStatus = VerifyPass
@@ -1007,14 +1140,24 @@ func (s *Session) RunResumableTask(ctx context.Context, cfg ResumableTaskConfig)
 			}
 			// REVISE / FAIL
 			if len(rev.Issues) == 0 {
-				summary := firstNonEmptyText(rev.Summary, "审稿未给出具体可执行改进清单，当前版本未经验证")
+				summary := strings.TrimSpace(rev.Summary)
+				if len(rev.Optional) > 0 {
+					if summary == "" {
+						summary = "审稿仅提出可选建议且无必须修复项，未触发额外轮次"
+					} else {
+						summary += "（仅含可选建议，无必须修复项，未触发额外轮次）"
+					}
+				} else if summary == "" {
+					summary = "审稿未给出具体可执行改进清单，当前版本未经验证"
+				}
 				s.appendReviewRecord(LoopReviewRecord{
 					Round: round, CandidateVersion: curVer, Verdict: "UNKNOWN", VerifyStatus: VerifyUnknown,
-					Summary: summary,
+					Summary: summary, Optional: rev.Optional, Criteria: rev.Criteria,
 				})
 				s.emit(loopProgressEvent(s.turn, &LoopProgressInfo{
 					Phase: "unknown", Round: round, MaxRounds: cp.MaxRounds,
 					Verdict: string(VerifyUnknown), Verified: false, Summary: summary,
+					Optional: rev.Optional,
 				}))
 				pErr := persist(StageCompleted, "completed", VerifyUnknown)
 				r := newTurnResult("completed", totalTurns, cp.TokensIn, cp.TokensOut)
@@ -1025,11 +1168,30 @@ func (s *Session) RunResumableTask(ctx context.Context, cfg ResumableTaskConfig)
 			}
 			s.appendReviewRecord(LoopReviewRecord{
 				Round: round, CandidateVersion: curVer, Verdict: rev.Verdict, VerifyStatus: VerifyFail,
-				Summary: rev.Summary, Issues: rev.Issues,
+				Summary: rev.Summary, Issues: rev.Issues, Optional: rev.Optional, Criteria: rev.Criteria,
 			})
+			var stagAct StagnationAction
+			sig := BuildFailureSignature("judge", strings.Join(rev.Issues, "; "), curVer)
+			cp.LastFailureSig, cp.ConsecutiveSameFail, cp.ReanalyzePrompted, stagAct = AdvanceStagnation(
+				cp.LastFailureSig, cp.ConsecutiveSameFail, cp.ReanalyzePrompted, sig,
+			)
+			if stagAct == StagnationStop {
+				summary := firstNonEmptyText(rev.Summary, "连续多次同一审稿问题且无进展，已停止")
+				s.emit(loopProgressEvent(s.turn, &LoopProgressInfo{
+					Phase: "no_progress", Round: round, MaxRounds: cp.MaxRounds,
+					Verdict: "FAIL", Verified: false, Summary: summary, Issues: rev.Issues, Optional: rev.Optional,
+				}))
+				pErr := persist(StageCompleted, "no-progress", VerifyFail)
+				r := newTurnResult("no-progress", totalTurns, cp.TokensIn, cp.TokensOut)
+				r.VerifyStatus = VerifyFail
+				r.Final = cp.BestCandidate
+				s.UsageLedger().SetTaskVerifyStatus(cp.TaskID, VerifyFail)
+				return r, cp, pErr
+			}
 			s.emit(loopProgressEvent(s.turn, &LoopProgressInfo{
 				Phase: "revise", Round: round, MaxRounds: cp.MaxRounds,
-				Verdict: rev.Verdict, Verified: false, Summary: rev.Summary, Issues: rev.Issues,
+				Verdict: rev.Verdict, Verified: false, Summary: rev.Summary,
+				Issues: rev.Issues, Optional: rev.Optional,
 			}))
 			if round == cp.MaxRounds || reverifyOnlyFromCompleted {
 				if reverifyOnlyFromCompleted {
@@ -1052,13 +1214,18 @@ func (s *Session) RunResumableTask(ctx context.Context, cfg ResumableTaskConfig)
 				s.UsageLedger().SetTaskVerifyStatus(cp.TaskID, VerifyUnknown)
 				return r, cp, pErr
 			}
-			cp.NextPrompt = buildRefinePrompt(rev, round, cp.MaxRounds)
+			nextPrompt := buildRefinePrompt(rev, round, cp.MaxRounds)
+			if stagAct == StagnationReanalyze {
+				nextPrompt = BuildReanalyzeDirective("judge", rev.Summary) + nextPrompt
+			}
+			cp.NextPrompt = nextPrompt
 			continue
 		}
 
 		// 仅程序化 check（goal + check）且 check 通过 → 必须同时核验 Goal 判据！
 		if needCheck && checkRes != nil && checkRes.Passed {
 			if !isGoalFlow {
+				cp.VerifiedContractVersion = cp.ContractVersion
 				pErr := persist(StageCompleted, "completed", VerifyPass)
 				r := newTurnResult("completed", totalTurns, cp.TokensIn, cp.TokensOut)
 				r.VerifyStatus = VerifyPass
@@ -1071,6 +1238,7 @@ func (s *Session) RunResumableTask(ctx context.Context, cfg ResumableTaskConfig)
 			}
 			switch goalStatus {
 			case "met":
+				cp.VerifiedContractVersion = cp.ContractVersion
 				pErr := persist(StageCompleted, "completed", VerifyPass)
 				r := newTurnResult("completed", totalTurns, cp.TokensIn, cp.TokensOut)
 				r.VerifyStatus = VerifyPass
@@ -1141,6 +1309,7 @@ func (s *Session) RunResumableTask(ctx context.Context, cfg ResumableTaskConfig)
 					s.UsageLedger().SetTaskVerifyStatus(cp.TaskID, VerifyUnknown)
 					return r, cp, pErr
 				}
+				cp.VerifiedContractVersion = cp.ContractVersion
 				pErr := persist(StageCompleted, "completed", VerifyPass)
 				r := newTurnResult("completed", totalTurns, cp.TokensIn, cp.TokensOut)
 				r.VerifyStatus = VerifyPass

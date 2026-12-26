@@ -127,9 +127,180 @@
   box-shadow: 0 1px 2px rgba(0, 0, 0, .07);
 }
 .mode-seg button[data-mode="plan"].active { color: var(--violet); }
-.mode-seg button[data-mode="yolo"].active { color: var(--accent); }
-.mode-seg button[data-mode="goal"].active { color: var(--warn); }
+.mode-seg button[data-mode="build"].active { color: var(--accent); }
 .mode-seg button[data-mode="loop"].active { color: var(--ok); }
+.pop-menu.perm-menu { width: 312px; }
+.perm-sec-title {
+  padding: 5px 8px 3px;
+  font-size: 10.5px;
+  font-weight: 650;
+  color: var(--text-faint);
+  letter-spacing: .02em;
+}
+.perm-sec-sep {
+  height: 1px;
+  margin: 4px 6px;
+  background: var(--border);
+}
+.perm-note {
+  margin: 4px 6px 2px;
+  padding: 5px 7px;
+  border-radius: 6px;
+  font-size: 11px;
+  line-height: 1.35;
+  color: var(--violet);
+  background: color-mix(in srgb, var(--violet) 10%, transparent);
+}
+.perm-granted {
+  margin: 4px 6px 2px;
+  padding: 4px 7px;
+  border-radius: 6px;
+  font-size: 11px;
+  font-family: var(--mono);
+  color: var(--text-dim);
+  background: var(--surface-2);
+  word-break: break-all;
+}
+.perm-env-warn {
+  margin: 4px 6px 6px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--warn);
+  background: var(--warn-soft);
+  border: 1px solid color-mix(in srgb, var(--warn) 35%, transparent);
+  word-break: break-word;
+}
+.perm-env-warn code {
+  display: inline-block;
+  margin-top: 3px;
+  padding: 1px 4px;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--surface) 75%, transparent);
+  font-family: var(--mono);
+  font-size: 10.5px;
+  user-select: all;
+  word-break: break-all;
+}
+.tool-pill.env-blocked {
+  background: var(--warn-soft);
+  color: var(--warn);
+  border-color: color-mix(in srgb, var(--warn) 45%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--warn) 35%, transparent);
+}
+.tool-pill.full-pill {
+  background: var(--danger-soft);
+  color: var(--danger);
+  font-weight: 560;
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--danger) 35%, transparent);
+}
+.perm-full-opt.active {
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+.perm-full-opt.active small {
+  color: color-mix(in srgb, var(--danger) 82%, var(--text-dim));
+}
+.perm-opt-row {
+  position: relative;
+  display: flex;
+  align-items: stretch;
+}
+.perm-opt-row > button[data-perm],
+.perm-opt-row > button[data-approval] {
+  width: 100%;
+  padding-right: 30px;
+}
+.perm-menu .perm-info-btn {
+  position: absolute;
+  right: 7px;
+  top: 8px;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1;
+  color: var(--text-faint);
+  background: color-mix(in srgb, var(--surface-2) 70%, transparent);
+  border: 1px solid var(--border);
+  z-index: 2;
+  transition: background .14s, color .14s, border-color .14s;
+}
+.perm-menu .perm-info-btn:hover,
+.perm-menu .perm-info-btn.open {
+  color: var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--border));
+  background: var(--accent-soft);
+}
+.perm-opt-row:has(.perm-full-opt) .perm-info-btn:hover,
+.perm-opt-row:has(.perm-full-opt) .perm-info-btn.open {
+  color: var(--danger);
+  border-color: color-mix(in srgb, var(--danger) 45%, var(--border));
+  background: var(--danger-soft);
+}
+.perm-info-pop {
+  position: absolute;
+  left: calc(100% + 8px);
+  bottom: 0;
+  width: 268px;
+  padding: 9px 11px;
+  border-radius: 10px;
+  background: var(--surface);
+  border: 1px solid var(--border-strong);
+  box-shadow: var(--modal-shadow);
+  z-index: 26;
+  cursor: default;
+}
+.perm-info-pop.flip-left {
+  left: auto;
+  right: calc(100% + 8px);
+}
+.perm-info-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 5px;
+}
+.perm-info-head strong {
+  font-size: 12px;
+  font-weight: 650;
+  color: var(--text);
+}
+.perm-menu .perm-info-close {
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  justify-content: center;
+  border-radius: 5px;
+  font-size: 14px;
+  color: var(--text-faint);
+  flex: none;
+}
+.perm-menu .perm-info-close:hover {
+  background: var(--surface-2);
+  color: var(--text);
+}
+.perm-info-body {
+  font-size: 11.2px;
+  line-height: 1.5;
+  color: var(--text-dim);
+  white-space: pre-line;
+}
+@media (max-width: 720px) {
+  .perm-info-pop {
+    left: 0;
+    right: auto;
+    bottom: calc(100% + 8px);
+    width: 100%;
+  }
+}
 .mode-seg .loop-rounds-btn {
   margin-left: 2px;
   padding: 2px 5px;
