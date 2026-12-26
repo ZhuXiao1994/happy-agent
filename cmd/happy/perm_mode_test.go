@@ -101,7 +101,10 @@ func TestLiveSessionSetModeSyncsPermMode(t *testing.T) {
 	}
 
 	l.SetMode("default")
-	if len(called) != 2 || called[1] != "default" {
-		t.Fatalf("切回 default 也应通知权限层，实际 %v", called)
+	if l.Mode() != "build" || l.SavedApprovalLevel() != core.PermAsk {
+		t.Fatalf("default 别名应归一为 build+ask，实得 mode=%q saved=%q", l.Mode(), l.SavedApprovalLevel())
+	}
+	if len(called) != 2 || called[1] != "build" {
+		t.Fatalf("切回 default(build) 也应通知权限层，实际 %v", called)
 	}
 }

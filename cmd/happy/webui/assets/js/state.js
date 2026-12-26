@@ -15,15 +15,24 @@ export const THEMES = ['light', 'dark', 'slate'];
 
 export const thinkLabel = (k) => t('think.' + (k || 'off'));
 export const permLabel = (k) => t(k === 'global' ? 'perm.global' : 'perm.workspace');
+export const approvalShortLabel = (k) => {
+  if (k === 'read-only') return t('perm.roShort');
+  if (k === 'auto') return t('perm.autoShort');
+  return t('perm.askShort');
+};
 
 // 单一可变运行时 Store，供各 ES Module 共享
 export const store = {
   appState: {
-    mode: 'default',
-    loopRounds: 3,
+    mode: 'build',
+    approval: 'ask',
+    savedApproval: 'ask',
+    legacyGoal: false,
+    loopRounds: 5,
     loopCheck: '',
     usage: null,
     boundary: 'workspace',
+    grantedDirs: [],
     thinking: 'off',
     lang: 'zh',
     pojia: false,
@@ -104,11 +113,15 @@ export const el = {
   loopRoundsBtn: $('#loop-rounds-btn'),
   loopMenu: $('#loop-menu'),
   loopRoundsSeg: $('#loop-rounds-seg'),
+  loopRoundsInput: $('#loop-rounds-input'),
+  loopRoundsSave: $('#loop-rounds-save'),
   loopCheckInput: $('#loop-check-input'),
   loopCheckSave: $('#loop-check-save'),
   permBtn: $('#perm-btn'),
   permLabel: $('#perm-label'),
   permMenu: $('#perm-menu'),
+  permPlanNote: $('#perm-plan-note'),
+  permGranted: $('#perm-granted'),
   thinkBtn: $('#think-btn'),
   thinkLabel: $('#think-label'),
   thinkMenu: $('#think-menu'),

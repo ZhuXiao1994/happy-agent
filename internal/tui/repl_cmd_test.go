@@ -1162,7 +1162,10 @@ func TestREPLModeMenuSelects(t *testing.T) {
 	var seenTitle string
 	r.menuFn = func(title string, options []string, def int) (int, bool) {
 		seenTitle = title
-		// modeChoices = plan,default,yolo,goal → 选 2 (yolo)
+		if len(options) != 3 {
+			t.Errorf("三模式菜单应只有 3 项（plan/build/loop），实得 %d: %v", len(options), options)
+		}
+		// modeChoices = plan,build,loop → 选 2 (loop)
 		return 2, true
 	}
 	r.Loop(context.Background())
@@ -1170,10 +1173,10 @@ func TestREPLModeMenuSelects(t *testing.T) {
 	if !strings.Contains(seenTitle, "选择模式") {
 		t.Errorf("菜单标题应包含“选择模式”，实际: %q", seenTitle)
 	}
-	if fs.mode != "yolo" {
-		t.Errorf("应切换到 yolo，实际 %q", fs.mode)
+	if fs.mode != "loop" {
+		t.Errorf("应切换到 loop，实际 %q", fs.mode)
 	}
-	if !strings.Contains(out.String(), "模式已切换为 yolo") {
+	if !strings.Contains(out.String(), "模式已切换为 loop") {
 		t.Errorf("应提示已切换，实际输出:\n%s", out.String())
 	}
 }
@@ -1196,18 +1199,14 @@ func TestREPLModeMenuFallsBackToNumber(t *testing.T) {
 	}
 }
 
-// 无参 /mode 菜单路径选 goal：应切换并设置 awaitGoalCriteria（追问判据），
-// 随后下一条消息被当作判据。这里只验证切到 goal 且提示追问。
+// 旧别名 /mode goal 仍兼容并设置 awaitGoalCriteria（追问判据），不出现在三模式主菜单中。
 func TestREPLModeMenuGoalAsksCriteria(t *testing.T) {
 	fs := &fakeSession{mode: "default", boundary: "workspace"}
-	r, out := newTestREPL(fs, "/mode\n/quit\n")
-	r.menuFn = func(title string, options []string, def int) (int, bool) {
-		return 3, true // goal
-	}
+	r, out := newTestREPL(fs, "/mode goal\n/quit\n")
 	r.Loop(context.Background())
 
 	if fs.mode != "goal" {
-		t.Errorf("应切到 goal，实际 %q", fs.mode)
+		t.Errorf("应切到 goal 兼容模式，实际 %q", fs.mode)
 	}
 	if !r.awaitGoalCriteria {
 		t.Error("切到 goal 后应置 awaitGoalCriteria 等待判据")

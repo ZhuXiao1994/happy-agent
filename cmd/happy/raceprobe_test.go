@@ -137,7 +137,7 @@ func TestRaceProbe_LiveSessionConcurrentModeBoundary(t *testing.T) {
 	live := &liveSession{mode: "default", boundary: "workspace"}
 	modes := []string{"plan", "default", "yolo", "goal", "loop"}
 	boundaries := []string{"workspace", "global"}
-	validMode := map[string]bool{"plan": true, "default": true, "yolo": true, "goal": true, "loop": true}
+	validMode := map[string]bool{"plan": true, "build": true, "default": true, "yolo": true, "goal": true, "loop": true}
 	validBoundary := map[string]bool{"workspace": true, "global": true}
 
 	var wg sync.WaitGroup

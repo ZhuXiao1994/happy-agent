@@ -33,8 +33,8 @@ type LoopReview struct {
 }
 
 const (
-	defaultLoopMaxRounds   = 3
-	maxLoopRoundsCap       = 10
+	defaultLoopMaxRounds   = 5
+	maxLoopRoundsCap       = 20
 	defaultLoopMaxDuration = 20 * time.Minute
 	criticFirstTokenWait   = 90 * time.Second
 	criticMaxToolSummary   = 2400

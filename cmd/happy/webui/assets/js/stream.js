@@ -1,7 +1,7 @@
 /* happy · 消息流引擎、状态同步、轮次上下文勾选与 SSE 事件分发 */
 import {
   $, $$, esc, MD, ICONS, I18N, MAX_DOM_MSGS, store, el, t,
-  thinkLabel, permLabel, toolKind, estimateTokens, formatNum,
+  thinkLabel, permLabel, approvalShortLabel, toolKind, estimateTokens, formatNum,
   toast, copyText, renderSpeed, updateCostPill, updateContextPill, setBusy,
 } from './state.js';
 import { bridge } from './bridge.js';
@@ -53,23 +53,41 @@ export function applyState(s) {
 
   const bnd = s.boundary === 'global' ? 'global' : 'workspace';
   const isGlobal = bnd === 'global';
+  const curMode = s.mode === 'plan' || s.mode === 'loop' ? s.mode : 'build';
+  const effApproval = curMode === 'plan' ? 'read-only' : (s.approval || s.savedApproval || 'ask');
+  const savedApp = s.savedApproval === 'auto' ? 'auto' : 'ask';
   const pName = permLabel(bnd);
-  el.boundaryLabel.textContent = t('tb.permPrefix') + pName;
+  const aName = approvalShortLabel(effApproval);
+  const combinedPerm = `${pName} · ${aName}`;
+  el.boundaryLabel.textContent = t('tb.permPrefix') + combinedPerm;
   el.boundaryBtn.classList.toggle('global', isGlobal);
-  el.permLabel.textContent = t('perm.prefix') + pName;
+  el.permLabel.textContent = t('perm.prefix') + combinedPerm;
   el.permBtn.classList.toggle('warn-pill', isGlobal);
   $$('button[data-perm]', el.permMenu).forEach((b) => {
     b.classList.toggle('active', b.dataset.perm === bnd);
   });
+  $$('button[data-approval]', el.permMenu).forEach((b) => {
+    b.classList.toggle('active', b.dataset.approval === savedApp);
+  });
+  if (el.permPlanNote) {
+    el.permPlanNote.classList.toggle('hidden', curMode !== 'plan');
+  }
+  if (el.permGranted) {
+    const gDirs = Array.isArray(s.grantedDirs) ? s.grantedDirs : [];
+    el.permGranted.classList.toggle('hidden', gDirs.length === 0);
+    if (gDirs.length > 0) {
+      el.permGranted.textContent = t('perm.grantedPrefix') + gDirs.join(', ');
+    }
+  }
 
   el.modelProvider.textContent = s.provider || '';
   el.modelName.textContent = s.model || t('input.selectModel');
   $$('button[data-mode]', el.modeSeg).forEach((b) => {
-    b.classList.toggle('active', b.dataset.mode === store.appState.mode);
+    b.classList.toggle('active', b.dataset.mode === curMode);
   });
   if (el.loopAnchor && el.loopRoundsBtn) {
-    const isLoop = store.appState.mode === 'loop';
-    const rounds = Number(store.appState.loopRounds) || 3;
+    const isLoop = curMode === 'loop';
+    const rounds = Number(store.appState.loopRounds) || 5;
     const chk = String(store.appState.loopCheck || '').trim();
     el.loopAnchor.classList.toggle('hidden', !isLoop);
     el.loopRoundsBtn.textContent = chk ? `×${rounds}·✓` : `×${rounds}`;
@@ -78,6 +96,9 @@ export function applyState(s) {
       $$('button[data-loop-rounds]', el.loopRoundsSeg).forEach((b) => {
         b.classList.toggle('active', Number(b.dataset.loopRounds) === rounds);
       });
+    }
+    if (el.loopRoundsInput && document.activeElement !== el.loopRoundsInput) {
+      el.loopRoundsInput.value = String(rounds);
     }
     if (el.loopCheckInput && document.activeElement !== el.loopCheckInput) {
       el.loopCheckInput.value = chk;

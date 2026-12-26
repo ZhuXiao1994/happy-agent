@@ -202,18 +202,30 @@ export function bindComposerEvents() {
       closeAllPopMenus();
       if (willOpen) {
         if (el.loopCheckInput) el.loopCheckInput.value = store.appState.loopCheck || '';
+        if (el.loopRoundsInput) el.loopRoundsInput.value = String(Number(store.appState.loopRounds) || 5);
         el.loopMenu.classList.remove('hidden');
       }
     };
+    const saveLoopRounds = async (raw) => {
+      const n = Math.max(1, Math.min(20, Math.round(Number(raw) || 5)));
+      try {
+        await bridge.post('/api/mode', { mode: 'loop', loopRounds: n });
+        toast(t('loop.roundsSwitched', { n }));
+      } catch (err) { toast(err.message, 'err'); }
+    };
     if (el.loopRoundsSeg) {
       $$('button[data-loop-rounds]', el.loopRoundsSeg).forEach((b) => {
-        b.onclick = async () => {
-          const next = Number(b.dataset.loopRounds) || 3;
-          try {
-            await bridge.post('/api/mode', { mode: 'loop', loopRounds: next });
-            toast(t('loop.roundsSwitched', { n: next }));
-          } catch (err) { toast(err.message, 'err'); }
-        };
+        b.onclick = () => saveLoopRounds(b.dataset.loopRounds);
+      });
+    }
+    if (el.loopRoundsSave && el.loopRoundsInput) {
+      el.loopRoundsSave.onclick = () => saveLoopRounds(el.loopRoundsInput.value);
+      el.loopRoundsInput.addEventListener('keydown', (e) => {
+        if (e.isComposing || e.keyCode === 229) return;
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          saveLoopRounds(el.loopRoundsInput.value);
+        }
       });
     }
     const saveLoopCheck = async () => {
@@ -248,6 +260,16 @@ export function bindComposerEvents() {
       el.permMenu.classList.add('hidden');
       try {
         await setPermBoundary(b.dataset.perm);
+      } catch (e) { toast(e.message, 'err'); }
+    };
+  });
+  $$('button[data-approval]', el.permMenu).forEach((b) => {
+    b.onclick = async () => {
+      el.permMenu.classList.add('hidden');
+      const level = b.dataset.approval;
+      try {
+        await bridge.post('/api/approval', { approval: level });
+        toast(t('toast.approvalSwitched', { name: t(level === 'auto' ? 'perm.autoShort' : 'perm.askShort') }));
       } catch (e) { toast(e.message, 'err'); }
     };
   });

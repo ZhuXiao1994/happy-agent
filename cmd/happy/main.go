@@ -1324,6 +1324,17 @@ func run(args []string) int {
 	// 最后 repl.Loop() 进入交互循环。这些回调是 REPL 包与 main 装配逻辑之间的**边界**：
 	// REPL 只管输入与渲染，任何"要碰 core/main 内部状态"的动作都通过这里的闭包注入。
 	// 基础状态：mode/boundary/破甲/undo/store 等直接注入 liveSession。
+	// 初始非 plan 保存的批准策略：显式 approval 优先，其次兼容旧模式 presets（yolo/goal/loop -> auto），其余默认 ask。
+	initSavedApproval := core.PermAsk
+	switch approvalOverride {
+	case core.PermAuto, core.PermAsk:
+		initSavedApproval = approvalOverride
+	case "":
+		switch strings.ToLower(strings.TrimSpace(cfg.Mode)) {
+		case "yolo", "goal", "loop":
+			initSavedApproval = core.PermAuto
+		}
+	}
 	live := &liveSession{
 		mode: cfg.Mode, boundary: boundaryArg, pojia: pojiaState.Enabled,
 		undo: undo, store: store, goalMaxMinutes: cfg.GoalMaxMinutes,
@@ -1334,6 +1345,7 @@ func run(args []string) int {
 		costTracker:      costTracker,
 		criticTools:      criticTools,
 		approvalOverride: approvalOverride,
+		savedApproval:    initSavedApproval,
 		thinking:         loadThinking(), // /think 跨重启记忆
 		bashChanges:      &bashChanges,
 		wsRoot:           wsPath,
@@ -2702,9 +2714,10 @@ func printHelp() {
 用法:
   happy                 进入交互模式
   happy "任务"          单次任务后退出
-  happy --mode <m>      指定模式: plan | default | yolo | goal | loop
+  happy --mode <m>      指定模式: plan | build | loop（兼容别名: default | yolo | goal）
+  happy --approval <a>  批准策略: ask | auto | read-only（独立于工作流与边界）
   happy --plan          等价于 --mode plan（只读）
-  happy --yolo          跳过权限确认（越界写与危险命令仍拦截）
+  happy --yolo          等价于 Build + Auto（越界写、敏感命令与硬禁止仍拦截）
   happy --workspace <path>  指定启动工作区（默认当前目录；运行中可用 /cd、/workspace 切换）
   happy --boundary <b>  路径边界: workspace（默认）| global
   happy --provider <n>  指定使用哪个已配置的 provider
@@ -2932,10 +2945,10 @@ func ensureDataDir(dir string) error {
 // REPL 的 /mode 和命令行的 --mode 都走这里。
 func validateMode(m string) error {
 	switch m {
-	case "plan", "default", "yolo", "goal", "loop":
+	case "plan", "build", "loop", "default", "yolo", "goal":
 		return nil
 	}
-	return fmt.Errorf("未知模式 %q，可用: plan | default | yolo | goal | loop", m)
+	return fmt.Errorf("未知模式 %q，可用: plan | build | loop（兼容别名: default | yolo | goal）", m)
 }
 
 // validBoundary 校验路径边界取值。

@@ -225,12 +225,13 @@ func intersectBoundary(orig, cur string) string {
 }
 
 func currentPermLevel(mode string, approvalOverride core.PermissionLevel) core.PermissionLevel {
+	if strings.EqualFold(strings.TrimSpace(mode), "plan") {
+		return core.PermReadOnly
+	}
 	if approvalOverride != "" {
 		return approvalOverride
 	}
 	switch strings.ToLower(strings.TrimSpace(mode)) {
-	case "plan":
-		return core.PermReadOnly
 	case "yolo", "goal", "loop":
 		return core.PermAuto
 	default:
@@ -263,6 +264,9 @@ func buildTaskProfile(mode, boundary string, approvalOverride core.PermissionLev
 		if err != nil {
 			return core.ExecutionProfile{}, err
 		}
+	}
+	if strings.EqualFold(strings.TrimSpace(mode), "plan") {
+		prof.Permission = core.PermReadOnly
 	}
 	return prof, nil
 }

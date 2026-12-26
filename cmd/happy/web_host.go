@@ -128,6 +128,9 @@ type webState struct {
 	Model         string                `json:"model"`
 	Providers     []string              `json:"providers"`
 	Mode          string                `json:"mode"`
+	Approval      string                `json:"approval"`
+	SavedApproval string                `json:"savedApproval"`
+	LegacyGoal    bool                  `json:"legacyGoal,omitempty"`
 	Boundary      string                `json:"boundary"`
 	GrantedDirs   []string              `json:"grantedDirs"`
 	Thinking      string                `json:"thinking"`
@@ -172,7 +175,10 @@ func (h *webHost) state() webState {
 		Provider:      ms.Current,
 		Model:         ms.Model,
 		Providers:     ms.Choices,
-		Mode:          l.Mode(),
+		Mode:          l.CanonicalMode(),
+		Approval:      string(l.ApprovalLevel()),
+		SavedApproval: string(l.SavedApprovalLevel()),
+		LegacyGoal:    l.LegacyGoal(),
 		Boundary:      l.Boundary(),
 		GrantedDirs:   nonNil(l.GrantedDirs()),
 		Thinking:      l.Thinking(),
@@ -273,6 +279,7 @@ func (h *webHost) handler() http.Handler {
 	mux.HandleFunc("POST /api/notify/client", h.auth(h.handleNotifyClient))
 	mux.HandleFunc("POST /api/pojia", h.auth(h.idle(h.handlePojia)))
 	mux.HandleFunc("POST /api/boundary", h.auth(h.idle(h.handleBoundary)))
+	mux.HandleFunc("POST /api/approval", h.auth(h.idle(h.handleApproval)))
 
 	mux.HandleFunc("GET /api/providers", h.auth(h.handleProviders))
 	mux.HandleFunc("POST /api/provider", h.auth(h.idle(h.handleProvider)))

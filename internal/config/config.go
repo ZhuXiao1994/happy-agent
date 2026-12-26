@@ -242,7 +242,7 @@ func defaults() *Config {
 		Subagent:       true,
 		MaxBudgetUSD:   0,
 		GoalMaxMinutes: 20,
-		LoopMaxRounds:  3,
+		LoopMaxRounds:  5,
 		LoopMaxMinutes: 20,
 		MCPToolBudget:  4000,
 		Notify: NotifyConfig{

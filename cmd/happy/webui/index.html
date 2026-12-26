@@ -209,19 +209,21 @@
 
             <div class="mode-seg" id="mode-seg" role="tablist" data-i18n-aria="mode.aria" aria-label="运行模式">
               <button data-mode="plan" data-i18n-title="mode.plan.tip" title="只读规划：只分析不改文件">Plan</button>
-              <button data-mode="default" data-i18n-title="mode.default.tip" title="默认模式：写入与高风险命令需确认">Default</button>
-              <button data-mode="yolo" data-i18n-title="mode.yolo.tip" title="自动执行：跳过常规确认（越界与危险命令仍拦截）">YOLO</button>
-              <button data-mode="goal" data-i18n-title="mode.goal.tip" title="目标模式：循环推进直到判据满足">Goal</button>
-              <button data-mode="loop" data-i18n-title="mode.loop.tip" title="质量迭代：独立审稿打磨答案，通过即提前收敛">Loop</button>
+              <button data-mode="build" data-i18n-title="mode.build.tip" title="日常开发：正常多步调用工具，完成后直接结束，不追加外层审稿">Build</button>
+              <button data-mode="loop" data-i18n-title="mode.loop.tip" title="生产交付：固定目标，程序化检查优先，独立审查必达项，可恢复且有预算上限">Loop</button>
               <div class="pop-anchor hidden" id="loop-anchor">
-                <button type="button" class="loop-rounds-btn" id="loop-rounds-btn" data-i18n-title="mode.loopCfgTip" title="配置 Loop 优化轮数与客观校验命令 (--check)">×3</button>
+                <button type="button" class="loop-rounds-btn" id="loop-rounds-btn" data-i18n-title="mode.loopCfgTip" title="配置 Loop 优化轮数与客观校验命令 (--check)">×5</button>
                 <div class="pop-menu loop-menu hidden" id="loop-menu">
                   <div class="loop-menu-sec">
-                    <label data-i18n="loop.cfgRounds">最大优化轮数</label>
+                    <label data-i18n="loop.cfgRounds">最大迭代轮数（默认 5，上限 20）</label>
                     <div class="loop-rounds-seg" id="loop-rounds-seg">
-                      <button type="button" data-loop-rounds="2">×2</button>
                       <button type="button" data-loop-rounds="3">×3</button>
                       <button type="button" data-loop-rounds="5">×5</button>
+                      <button type="button" data-loop-rounds="8">×8</button>
+                    </div>
+                    <div class="loop-check-row">
+                      <input type="number" id="loop-rounds-input" min="1" max="20" step="1" value="5" aria-label="Loop rounds">
+                      <button type="button" class="btn sm" id="loop-rounds-save" data-i18n="loop.cfgSave">应用</button>
                     </div>
                   </div>
                   <div class="loop-menu-sec">
@@ -236,19 +238,30 @@
               </div>
             </div>
 
-            <!-- 权限范围选择器 -->
+            <!-- 统一权限入口：操作范围 × 审批策略 -->
             <div class="pop-anchor">
-              <button class="tool-pill" id="perm-btn" data-i18n-title="perm.tip" title="文件权限范围">
+              <button class="tool-pill" id="perm-btn" data-i18n-title="perm.tip" title="权限：操作范围与审批策略">
                 <svg viewBox="0 0 24 24"><path d="M12 3 4 7v5c0 5 3.5 8.5 8 9 4.5-.5 8-4 8-9V7z"/></svg>
-                <span id="perm-label">权限: 当前目录</span>
+                <span id="perm-label">权限: 当前目录 · 询问</span>
               </button>
-              <div class="pop-menu wide hidden" id="perm-menu">
+              <div class="pop-menu wide perm-menu hidden" id="perm-menu">
+                <div class="perm-sec-title" data-i18n="perm.secBoundary">操作范围 · Boundary</div>
                 <button data-perm="workspace">
-                  <div class="pm-col"><span data-i18n="perm.wsOpt">当前目录 (workspace)</span><small data-i18n="perm.wsDesc">读写严格限制在当前项目内</small></div>
+                  <div class="pm-col"><span data-i18n="perm.wsOpt">当前目录 (Workspace)</span><small data-i18n="perm.wsDesc">读写严格限制在当前项目内</small></div>
                 </button>
                 <button data-perm="global">
-                  <div class="pm-col"><span data-i18n="perm.glOpt">所有目录 (global)</span><small data-i18n="perm.glDesc">跨目录可读，越界写入需确认</small></div>
+                  <div class="pm-col"><span data-i18n="perm.glOpt">所有目录 (Global)</span><small data-i18n="perm.glDesc">跨目录可读；工作区外写入仍须人工确认</small></div>
                 </button>
+                <div class="perm-sec-sep"></div>
+                <div class="perm-sec-title" data-i18n="perm.secApproval">审批策略 · Approval</div>
+                <button data-approval="ask">
+                  <div class="pm-col"><span data-i18n="perm.askOpt">询问 (Ask)</span><small data-i18n="perm.askDesc">工作区内写入与普通命令需确认</small></div>
+                </button>
+                <button data-approval="auto">
+                  <div class="pm-col"><span data-i18n="perm.autoOpt">自动 (Auto)</span><small data-i18n="perm.autoDesc">工作区内常规操作自动通过；越界与敏感操作仍询问</small></div>
+                </button>
+                <div class="perm-note hidden" id="perm-plan-note" data-i18n="perm.planReadOnlyNote">Plan 模式下强制只读；退出后恢复所选策略</div>
+                <div class="perm-granted hidden" id="perm-granted"></div>
               </div>
             </div>
 

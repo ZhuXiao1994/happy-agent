@@ -96,6 +96,10 @@ func ExpandModePreset(preset, boundary string, hasCheckCmd bool) (ExecutionProfi
 		p.Permission = PermAsk
 		p.Workflow = WorkflowOnce
 		p.Verifier = VerifierNone
+	case "build":
+		p.Permission = PermAsk
+		p.Workflow = WorkflowOnce
+		p.Verifier = VerifierNone
 	case "yolo":
 		p.Permission = PermAuto
 		p.Workflow = WorkflowOnce
@@ -117,9 +121,111 @@ func ExpandModePreset(preset, boundary string, hasCheckCmd bool) (ExecutionProfi
 			p.Verifier = VerifierJudge
 		}
 	default:
-		return ExecutionProfile{}, fmt.Errorf("未知模式预设 %q（可用: plan | default | yolo | goal | loop）", preset)
+		return ExecutionProfile{}, fmt.Errorf("未知模式预设 %q（可用: plan | build | loop；兼容别名: default | yolo | goal）", preset)
 	}
 	return p, nil
+}
+
+// CanonicalMode 将新旧模式名归一为对外三模式：plan | build | loop（未知值返回空串）。
+func CanonicalMode(mode string) string {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case "plan":
+		return "plan"
+	case "", "build", "default", "yolo":
+		return "build"
+	case "loop", "goal":
+		return "loop"
+	default:
+		return ""
+	}
+}
+
+// ResolvedMode 描述一次模式切换或启动解析后的规范状态（与权限/边界解耦）。
+type ResolvedMode struct {
+	CanonicalMode     string
+	SavedApproval     PermissionLevel // 非 plan 状态下保存的批准策略（ask | auto）
+	EffectiveApproval PermissionLevel // 当前实际生效的批准策略（plan 下恒为 read-only）
+	LegacyGoal        bool            // 历史 goal 兼容模式（保留原 self/check，不静默升级 Judge）
+	Profile           ExecutionProfile
+}
+
+// ResolveModeTransition 统一解析新三模式（plan/build/loop）与旧五模式兼容别名（default/yolo/goal）。
+// 切换 plan / build / loop 绝不静默改变 curSavedApproval 或扩大 boundary。
+func ResolveModeTransition(inputMode string, curSavedApproval PermissionLevel, boundary string, hasCheckCmd bool) (ResolvedMode, error) {
+	b := strings.ToLower(strings.TrimSpace(boundary))
+	if b == "" {
+		b = "workspace"
+	}
+	if b != "workspace" && b != "global" {
+		return ResolvedMode{}, fmt.Errorf("无效边界 %q（可用: workspace | global）", boundary)
+	}
+	curSaved := curSavedApproval
+	if curSaved != PermAuto {
+		curSaved = PermAsk
+	}
+
+	m := strings.ToLower(strings.TrimSpace(inputMode))
+	rm := ResolvedMode{
+		SavedApproval: curSaved,
+		Profile: ExecutionProfile{
+			Boundary:  b,
+			Execution: ExecForeground,
+			Trigger:   TriggerManual,
+		},
+	}
+	switch m {
+	case "plan":
+		rm.CanonicalMode = "plan"
+		rm.EffectiveApproval = PermReadOnly
+		rm.Profile.Preset = "plan"
+		rm.Profile.Workflow = WorkflowPlan
+		rm.Profile.Verifier = VerifierNone
+	case "", "build":
+		rm.CanonicalMode = "build"
+		rm.EffectiveApproval = curSaved
+		rm.Profile.Preset = "build"
+		rm.Profile.Workflow = WorkflowOnce
+		rm.Profile.Verifier = VerifierNone
+	case "default":
+		rm.CanonicalMode = "build"
+		rm.SavedApproval = PermAsk
+		rm.EffectiveApproval = PermAsk
+		rm.Profile.Preset = "build"
+		rm.Profile.Workflow = WorkflowOnce
+		rm.Profile.Verifier = VerifierNone
+	case "yolo":
+		rm.CanonicalMode = "build"
+		rm.SavedApproval = PermAuto
+		rm.EffectiveApproval = PermAuto
+		rm.Profile.Preset = "build"
+		rm.Profile.Workflow = WorkflowOnce
+		rm.Profile.Verifier = VerifierNone
+	case "loop":
+		rm.CanonicalMode = "loop"
+		rm.EffectiveApproval = curSaved
+		rm.Profile.Preset = "loop"
+		rm.Profile.Workflow = WorkflowIterate
+		if hasCheckCmd {
+			rm.Profile.Verifier = VerifierCheckJudge
+		} else {
+			rm.Profile.Verifier = VerifierJudge
+		}
+	case "goal":
+		rm.CanonicalMode = "loop"
+		rm.LegacyGoal = true
+		rm.EffectiveApproval = curSaved
+		rm.Profile.Preset = "goal"
+		rm.Profile.Workflow = WorkflowIterate
+		if hasCheckCmd {
+			rm.Profile.Verifier = VerifierCheck
+		} else {
+			rm.Profile.Verifier = VerifierSelf
+		}
+	default:
+		return ResolvedMode{}, fmt.Errorf("未知模式 %q（可用: plan | build | loop；兼容别名: default | yolo | goal）", inputMode)
+	}
+	rm.Profile.Permission = rm.EffectiveApproval
+	return rm, nil
 }
 
 // WithPermissionOverride 在不改变工作流与边界的前提下显式覆盖批准档位，

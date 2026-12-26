@@ -13,7 +13,7 @@ import { openTrashModal } from './modal-trash.js';
 import { refreshProjects, refreshTrashCount, refreshMcpDot, bindSidebarEvents } from './sidebar.js';
 import { applyState, applyLangUI, isNearBottom, maybeScroll, handleEvent } from './stream.js';
 import {
-  COMMANDS, setPermBoundary, startNewConversation,
+  COMMANDS, startNewConversation,
   runSlashCommand, triggerExport, autoGrowInput, bindComposerEvents,
 } from './composer.js';
 
@@ -37,7 +37,12 @@ function bindGlobalEvents() {
   if (el.costPill) el.costPill.onclick = () => openSettings('roles');
   el.ctxRing.onclick = () => runSlashCommand('/compact').catch((e) => toast(e.message, 'err'));
   el.btnExport.onclick = triggerExport;
-  el.boundaryBtn.onclick = () => setPermBoundary('').catch((e) => toast(e.message, 'err'));
+  el.boundaryBtn.onclick = (e) => {
+    e.stopPropagation();
+    const willOpen = el.permMenu.classList.contains('hidden');
+    closeAllPopMenus();
+    if (willOpen) el.permMenu.classList.remove('hidden');
+  };
 
   $$('button[data-theme-opt]', el.themeSwitch).forEach((b) => {
     b.onclick = () => applyTheme(b.dataset.themeOpt);
