@@ -155,6 +155,7 @@ type liveSession struct {
 	rolesGet         func() map[string]config.RoleConfig
 	rolesSet         func(role string, rc config.RoleConfig) error
 	usageLedger      *core.UsageLedger
+	costTracker      *core.CostTracker
 	usageErr         error  // 最近一次用量/账单持久化或加载失败错误（不得静默吞掉）
 	evidenceErr      error  // 最近一次证据账本保存/恢复/漂移告警（V113-I02）
 	checkpointErr    error  // 最近一次可恢复任务检查点落盘失败错误（V113-I01）
@@ -1124,7 +1125,11 @@ func (l *liveSession) attachBillingHook(homeDir string) {
 		if err := appendBillingRecord(homeDir, rec); err != nil {
 			l.mu.Lock()
 			l.usageErr = fmt.Errorf("保存历史消费账单失败: %w", err)
+			ct := l.costTracker
 			l.mu.Unlock()
+			if ct != nil {
+				ct.MarkBudgetUncertain("保存历史消费账单失败: " + err.Error())
+			}
 		}
 	})
 }
@@ -1238,6 +1243,11 @@ func (l *liveSession) CheckpointSummary(prefix string) (string, error) {
 // ResumeTask 从落盘任务检查点显式恢复未完成任务（严格区分于 Resume 恢复对话历史，V113-I01）。
 // 强制执行跨会话隔离与权限/边界交集，绝不串入其他会话或突破原授权与当前策略。
 func (l *liveSession) ResumeTask(ctx context.Context, prefix string, allowDrift, confirmPartial bool) (core.TurnResult, error) {
+	return l.ResumeTaskWithOptions(ctx, prefix, allowDrift, confirmPartial, confirmPartial)
+}
+
+// ResumeTaskWithOptions 允许显式分别控制是否允许漂移、确认半完成写操作重试与确认中断 check 重跑（V113.2）。
+func (l *liveSession) ResumeTaskWithOptions(ctx context.Context, prefix string, allowDrift, confirmPartial, confirmCheckRetry bool) (core.TurnResult, error) {
 	l.mu.Lock()
 	st := l.store
 	s := l.sess
@@ -1250,6 +1260,8 @@ func (l *liveSession) ResumeTask(ctx context.Context, prefix string, allowDrift,
 	permModeFn := l.permMode
 	permBoundaryFn := l.permBoundary
 	switchSessFn := l.switchSession
+	billingHome := l.billingHome
+	prevUsageErr := l.usageErr
 	maxMin := l.loopMaxMinutes
 	if maxMin <= 0 {
 		maxMin = l.goalMaxMinutes
@@ -1328,18 +1340,30 @@ func (l *liveSession) ResumeTask(ctx context.Context, prefix string, allowDrift,
 		cancel(nil)
 	}()
 
+	var billingRecs []core.UsageRecord
+	var billingErr error
+	if billingHome != "" {
+		billingRecs, billingErr = loadTaskBillingRecords(billingHome, cp.TaskID, cp.SessionID)
+	}
+	if billingErr == nil && prevUsageErr != nil && strings.Contains(prevUsageErr.Error(), "账单") {
+		billingErr = prevUsageErr
+	}
+
 	res, _, runErr := runIterativeTask(turnCtx, s, iterativeTaskOptions{
-		TaskID:              cp.TaskID,
-		SessionID:           cp.SessionID,
-		Check:               cp.Check,
-		CriticTools:         criticTools,
-		MaxRounds:           cp.MaxRounds,
-		MaxDuration:         maxDur,
-		WorkspaceRoot:       wsRoot,
-		CheckpointPath:      p,
-		ResumeFrom:          &cp,
-		AllowWorkspaceDrift: allowDrift,
-		ConfirmPartialRetry: confirmPartial,
+		TaskID:                cp.TaskID,
+		SessionID:             cp.SessionID,
+		Check:                 cp.Check,
+		CriticTools:           criticTools,
+		MaxRounds:             cp.MaxRounds,
+		MaxDuration:           maxDur,
+		WorkspaceRoot:         wsRoot,
+		CheckpointPath:        p,
+		ResumeFrom:            &cp,
+		AllowWorkspaceDrift:   allowDrift,
+		ConfirmPartialRetry:   confirmPartial,
+		ConfirmCheckRetry:     confirmCheckRetry,
+		RecoveredUsageRecords: billingRecs,
+		BillingLoadErr:        billingErr,
 		OnStagePersist: func(stage core.TaskStage, _ core.DurableCheckpoint) {
 			if stage == core.StageWritingFiles && l.undo != nil {
 				l.undo.BeginTurn()
@@ -2135,7 +2159,7 @@ func (l *liveSession) notifyTurnFinished(dur time.Duration, res core.TurnResult)
 	}
 	kind := notify.KindDone
 	title := i18n.T("notify.done_title")
-	if res.Reason == "error" || res.Reason == "budget_exceeded" || res.Reason == "budget-exceeded" || res.Reason == "max_turns" || res.Reason == "max-turns" {
+	if res.Reason == "error" || res.Reason == "checkpoint-persist-failed" || res.Reason == "budget_exceeded" || res.Reason == "budget-exceeded" || res.Reason == "max_turns" || res.Reason == "max-turns" {
 		kind = notify.KindError
 		title = i18n.T("notify.err_title")
 	}

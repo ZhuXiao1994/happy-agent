@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -126,6 +127,59 @@ func loadBillingRecords(homeDir string, since, now time.Time) ([]core.UsageRecor
 		}
 		_ = f.Close()
 		curMonth = curMonth.AddDate(0, 1, 0)
+	}
+	return out, firstErr
+}
+
+// loadTaskBillingRecords 扫描全部按月账单文件（覆盖跨月任务），按 TaskID（及非空 SessionID）
+// 提取已确认的历史消费记录；任何打开、读取或 JSON 解析失败都会通过 firstErr 显式返回。
+func loadTaskBillingRecords(homeDir, taskID, sessionID string) ([]core.UsageRecord, error) {
+	if homeDir == "" || taskID == "" {
+		return nil, nil
+	}
+	files, err := filepath.Glob(filepath.Join(billingDir(homeDir), "usage-*.jsonl"))
+	if err != nil {
+		return nil, fmt.Errorf("枚举历史消费账单失败: %w", err)
+	}
+	sort.Strings(files)
+	var out []core.UsageRecord
+	var firstErr error
+	for _, p := range files {
+		f, oerr := os.Open(p)
+		if oerr != nil {
+			if !os.IsNotExist(oerr) && firstErr == nil {
+				firstErr = fmt.Errorf("读取历史消费账单 %s 失败: %w", filepath.Base(p), oerr)
+			}
+			continue
+		}
+		sc := bufio.NewScanner(f)
+		sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
+		lineNo := 0
+		for sc.Scan() {
+			lineNo++
+			line := strings.TrimSpace(sc.Text())
+			if line == "" {
+				continue
+			}
+			var r core.UsageRecord
+			if uerr := json.Unmarshal([]byte(line), &r); uerr != nil {
+				if firstErr == nil {
+					firstErr = fmt.Errorf("解析历史消费账单 %s 第 %d 行失败: %w", filepath.Base(p), lineNo, uerr)
+				}
+				continue
+			}
+			if r.TaskID != taskID {
+				continue
+			}
+			if sessionID != "" && r.SessionID != "" && r.SessionID != sessionID {
+				continue
+			}
+			out = append(out, r)
+		}
+		if serr := sc.Err(); serr != nil && firstErr == nil {
+			firstErr = fmt.Errorf("读取历史消费账单 %s 中断: %w", filepath.Base(p), serr)
+		}
+		_ = f.Close()
 	}
 	return out, firstErr
 }

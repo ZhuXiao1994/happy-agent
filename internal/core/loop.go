@@ -107,7 +107,7 @@ type Session struct {
 	reviewHistory       []LoopReviewRecord // 阶段四：Critic 审稿历史回放
 	activeTask          string
 	activeSession       string
-	onBeforeTool        func(ToolCall)
+	onBeforeTool        func(ToolCall) error
 }
 
 // NewSession 创建会话。
@@ -374,7 +374,7 @@ func (s *Session) Run(ctx context.Context, userText string) TurnResult {
 
 		// 执行工具并回填
 		progressed := false
-		for _, call := range res.ToolCalls {
+		for i, call := range res.ToolCalls {
 			select {
 			case <-ctx.Done():
 				// 未执行的调用也要生成结果，保证消息序列合法（docs/02 §2.1）
@@ -387,7 +387,9 @@ func (s *Session) Run(ctx context.Context, userText string) TurnResult {
 
 			s.emit(toolStartEvent(s.turn, call.ID, call.Name, string(call.Args)))
 			if s.onBeforeTool != nil {
-				s.onBeforeTool(call)
+				if berr := s.onBeforeTool(call); berr != nil {
+					return s.abortOnBeforeToolError(res.ToolCalls[i:], berr, turnsRun, turnInTokens, turnOutTokens)
+				}
 			}
 			out, ok := s.cfg.Tools.Exec(s.toolContext(ctx), call.Name, call.Args)
 			if !ok {

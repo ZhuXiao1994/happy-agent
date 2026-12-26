@@ -26,15 +26,16 @@ func checkpointFilePath(storeDir, sessionID string) string {
 
 // checkpointStatus 描述一个可恢复任务检查点的预检结果（供 CLI/TUI/Web 展示与用户确认）。
 type checkpointStatus struct {
-	Path                string                 `json:"path"`
-	Exists              bool                   `json:"exists"`
-	CanAutoResume       bool                   `json:"can_auto_resume"`
-	WorkspaceMismatch   bool                   `json:"workspace_mismatch,omitempty"`
-	WorkspaceDrifted    bool                   `json:"workspace_drifted,omitempty"`
-	WorkspaceUnknown    bool                   `json:"workspace_unknown,omitempty"`
-	NeedsPartialConfirm bool                   `json:"needs_partial_confirm,omitempty"`
-	Warning             string                 `json:"warning,omitempty"`
-	Checkpoint          core.DurableCheckpoint `json:"checkpoint"`
+	Path                   string                 `json:"path"`
+	Exists                 bool                   `json:"exists"`
+	CanAutoResume          bool                   `json:"can_auto_resume"`
+	WorkspaceMismatch      bool                   `json:"workspace_mismatch,omitempty"`
+	WorkspaceDrifted       bool                   `json:"workspace_drifted,omitempty"`
+	WorkspaceUnknown       bool                   `json:"workspace_unknown,omitempty"`
+	NeedsPartialConfirm    bool                   `json:"needs_partial_confirm,omitempty"`
+	NeedsCheckRetryConfirm bool                   `json:"needs_check_retry_confirm,omitempty"`
+	Warning                string                 `json:"warning,omitempty"`
+	Checkpoint             core.DurableCheckpoint `json:"checkpoint"`
 }
 
 // findCheckpointFile 解析检查点路径：支持直接文件路径、会话 ID 前缀，或留空查找当前项目最近一个未完成检查点。
@@ -120,6 +121,20 @@ func inspectCheckpoint(path, wsRoot string) (checkpointStatus, error) {
 			}
 		}
 		warns = append(warns, fmt.Sprintf("上次中断前已执行部分写入/命令操作(%s)，需人工核对后显式确认续跑", strings.Join(tools, ", ")))
+	}
+	if cp.InFlightCheck != nil && cp.InFlightCheck.Started {
+		pol := cp.InFlightCheck.RetryPolicy
+		if pol == "" && cp.Check != nil {
+			pol = core.EffectiveCheckRetryPolicy(*cp.Check)
+		}
+		if pol == "" {
+			pol = core.CheckRetryManualConfirm
+		}
+		if pol == core.CheckRetryManualConfirm {
+			st.NeedsCheckRetryConfirm = true
+			st.CanAutoResume = false
+			warns = append(warns, fmt.Sprintf("上次校验命令(%s)运行中中断且未声明可重复(repeatable)，需显式确认重跑", cp.InFlightCheck.Command))
+		}
 	}
 	if wsRoot != "" && !st.WorkspaceMismatch {
 		if err := core.VerifyWorkspaceHashes(wsRoot, cp.WorkspaceHashes); err != nil {
@@ -256,7 +271,10 @@ type iterativeTaskOptions struct {
 	ResumeFrom            *core.DurableCheckpoint
 	AllowWorkspaceDrift   bool
 	ConfirmPartialRetry   bool
+	ConfirmCheckRetry     bool
 	ConfirmBudgetOverride bool
+	RecoveredUsageRecords []core.UsageRecord
+	BillingLoadErr        error
 	OnStagePersist        func(stage core.TaskStage, cp core.DurableCheckpoint)
 }
 
@@ -296,7 +314,10 @@ func runIterativeTask(ctx context.Context, sess *core.Session, opts iterativeTas
 		ResumeFrom:            opts.ResumeFrom,
 		AllowWorkspaceDrift:   opts.AllowWorkspaceDrift,
 		ConfirmPartialRetry:   opts.ConfirmPartialRetry,
+		ConfirmCheckRetry:     opts.ConfirmCheckRetry,
 		ConfirmBudgetOverride: opts.ConfirmBudgetOverride,
+		RecoveredUsageRecords: opts.RecoveredUsageRecords,
+		BillingLoadErr:        opts.BillingLoadErr,
 		OnStagePersist:        opts.OnStagePersist,
 	}
 	return sess.RunResumableTask(ctx, cfg)

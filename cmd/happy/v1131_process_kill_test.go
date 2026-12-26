@@ -19,14 +19,33 @@ import (
 	"happy-agent/internal/core"
 )
 
-func repoGoEnv() []string {
-	root, err := filepath.Abs(filepath.Join("..", ".."))
-	if err != nil {
-		return nil
+func testGoEnv(t *testing.T) []string {
+	t.Helper()
+	gotmp := os.Getenv("GOTMPDIR")
+	if gotmp == "" {
+		gotmp = filepath.Join(t.TempDir(), "gotmp")
+	}
+	if err := os.MkdirAll(gotmp, 0o755); err != nil {
+		t.Fatalf("mkdir GOTMPDIR %s: %v", gotmp, err)
+	}
+	gocache := os.Getenv("GOCACHE")
+	if gocache == "" {
+		if root, err := filepath.Abs(filepath.Join("..", "..")); err == nil {
+			cand := filepath.Join(root, ".gocache")
+			if info, serr := os.Stat(cand); serr == nil && info.IsDir() {
+				gocache = cand
+			}
+		}
+	}
+	if gocache == "" {
+		gocache = filepath.Join(t.TempDir(), "gocache")
+		if err := os.MkdirAll(gocache, 0o755); err != nil {
+			t.Fatalf("mkdir GOCACHE %s: %v", gocache, err)
+		}
 	}
 	return []string{
-		"GOCACHE=" + filepath.Join(root, ".gocache"),
-		"GOTMPDIR=" + filepath.Join(root, ".gotmp"),
+		"GOCACHE=" + gocache,
+		"GOTMPDIR=" + gotmp,
 	}
 }
 
@@ -35,7 +54,7 @@ func buildTempHappyBinary(t *testing.T) string {
 	binPath := filepath.Join(t.TempDir(), "happy.exe")
 	cmd := exec.Command("go", "build", "-o", binPath, ".")
 	cmd.Dir = "."
-	cmd.Env = append(os.Environ(), repoGoEnv()...)
+	cmd.Env = append(os.Environ(), testGoEnv(t)...)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("build temp happy binary failed: %v\n%s", err, string(out))
 	}
@@ -177,22 +196,24 @@ func main() {
 		if err := os.WriteFile(filepath.Join(ws, "sideeffect.go"), []byte(script), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		checkScript := fmt.Sprintf(`package main
+		if err := os.WriteFile(filepath.Join(ws, "go.mod"), []byte("module killtest\n\ngo 1.22\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		checkTest := fmt.Sprintf(`package main
 import (
-	"fmt"
 	"os"
+	"testing"
 	"time"
 )
-func main() {
+func TestRepeatableCheck(t *testing.T) {
 	marker := %q
 	if _, err := os.Stat(marker); os.IsNotExist(err) {
 		_ = os.WriteFile(marker, []byte("started"), 0600)
 		time.Sleep(10 * time.Second)
 	}
-	fmt.Println("check-ok")
 }
 `, checkMarker)
-		if err := os.WriteFile(filepath.Join(ws, "runcheck.go"), []byte(checkScript), 0o600); err != nil {
+		if err := os.WriteFile(filepath.Join(ws, "runcheck_test.go"), []byte(checkTest), 0o600); err != nil {
 			t.Fatal(err)
 		}
 		return ws, home, counterFile, checkMarker
@@ -219,7 +240,7 @@ func main() {
 			"HAPPY_MODEL=mock-model",
 			"HAPPY_API_KEY=mock-key-no-real-creds",
 			"HAPPY_LANG=zh",
-		), repoGoEnv()...)
+		), testGoEnv(t)...)
 		return cmd, &out
 	}
 
@@ -383,7 +404,7 @@ func main() {
 		}))
 		defer srv.Close()
 
-		cmd, out := runHappy(home, ws, srv.URL+"/v1", "--mode", "goal", "--check", "go run runcheck.go", "--workspace", ws, "run side effect")
+		cmd, out := runHappy(home, ws, srv.URL+"/v1", "--mode", "goal", "--check", "go test -count=1", "--workspace", ws, "run side effect")
 		if err := cmd.Start(); err != nil {
 			t.Fatal(err)
 		}

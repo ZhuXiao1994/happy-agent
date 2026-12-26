@@ -515,14 +515,15 @@ func (h *webHost) handleCheckpointGet(w http.ResponseWriter, r *http.Request) {
 
 func (h *webHost) handleCheckpointResume(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Prefix         string `json:"prefix"`
-		AllowDrift     bool   `json:"allowDrift"`
-		ConfirmPartial bool   `json:"confirmPartial"`
+		Prefix            string `json:"prefix"`
+		AllowDrift        bool   `json:"allowDrift"`
+		ConfirmPartial    bool   `json:"confirmPartial"`
+		ConfirmCheckRetry bool   `json:"confirmCheckRetry"`
 	}
 	if !readJSON(w, r, &req) {
 		return
 	}
-	res, err := h.live.ResumeTask(h.baseCtx, req.Prefix, req.AllowDrift, req.ConfirmPartial)
+	res, err := h.live.ResumeTaskWithOptions(h.baseCtx, req.Prefix, req.AllowDrift, req.ConfirmPartial, req.ConfirmCheckRetry)
 	if err != nil {
 		writeJSON(w, http.StatusConflict, map[string]any{
 			"ok":     false,

@@ -76,6 +76,7 @@ docs/
 | [26-v1.8-v1.11-pending-acceptance.md](acceptance/26-v1.8-v1.11-pending-acceptance.md) | ⏳ **v1.8–v1.13 工程提升待人工验收清单**：自动门禁已过，作者日常使用中逐步验收 |
 | [27-v1.13-integration-acceptance-report.md](acceptance/27-v1.13-integration-acceptance-report.md) | **v1.13 集成验收报告**：V113-P0/P1/I01–I04 修复汇总与 E1–E9 CRUD 端到端验收记录 |
 | [28-v1.13.1-resume-budget-acceptance-report.md](acceptance/28-v1.13.1-resume-budget-acceptance-report.md) | **v1.13.1 恢复状态与预算可信性专项修复验收报告**：独立 5 反例红→绿、强杀在途保护、三入口权限交集/隔离与大文件指纹基准 |
+| [29-v1.13.2-fault-boundary-acceptance-report.md](acceptance/29-v1.13.2-fault-boundary-acceptance-report.md) | **v1.13.2 最后的故障边界收口验收报告**：3 独立反例红→绿、pre-tool fail-closed 保旧、账单与检查点精确对账、check 重试策略契约、`-race` 与 9/9 门禁 |
 | [compaction-vs-dsh.md](acceptance/compaction-vs-dsh.md) | 上下文压缩实现与 DSH 的对比记录 |
 ## 技术栈一览
 
