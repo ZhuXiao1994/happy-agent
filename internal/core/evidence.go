@@ -1280,13 +1280,40 @@ func summarizeValidationOutput(out string, isErr bool) string {
 	}
 	lines := strings.Split(strings.ReplaceAll(s, "\r\n", "\n"), "\n")
 	var kept []string
-	for i := len(lines) - 1; i >= 0 && len(kept) < 3; i-- {
-		ln := strings.TrimSpace(lines[i])
-		if ln != "" {
-			kept = append([]string{ln}, kept...)
+	if isErr {
+		for _, raw := range lines {
+			ln := strings.TrimSpace(raw)
+			if ln == "" {
+				continue
+			}
+			low := strings.ToLower(ln)
+			if strings.Contains(ln, "--- FAIL") || strings.Contains(low, "fail:") ||
+				strings.Contains(low, "panic:") || strings.Contains(low, "undefined:") ||
+				strings.Contains(low, "error:") {
+				kept = append(kept, ln)
+				if len(kept) >= 2 {
+					break
+				}
+			}
 		}
 	}
-	return clampInline(strings.Join(kept, " ; "), 180)
+	for i := len(lines) - 1; i >= 0 && len(kept) < 3; i-- {
+		ln := strings.TrimSpace(lines[i])
+		if ln == "" {
+			continue
+		}
+		dup := false
+		for _, k := range kept {
+			if k == ln {
+				dup = true
+				break
+			}
+		}
+		if !dup {
+			kept = append(kept, ln)
+		}
+	}
+	return clampInline(strings.Join(kept, " ; "), 220)
 }
 
 func trimAfterColon(s string) string {

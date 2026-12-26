@@ -405,16 +405,27 @@ func (s *Session) RunResumableTask(ctx context.Context, cfg ResumableTaskConfig)
 	}
 	cp.WorkspaceRoot = wsRoot
 
-	// 同步任务规格进证据账本，并确保首次落盘前已固化默认 R1 与契约版本（M05）。
+	// 同步任务规格进证据账本，并确保首次落盘前已固化默认 R1、自动抽取的约束与契约版本（M05）。
 	if strings.TrimSpace(cp.Objective) == "" && strings.TrimSpace(cp.UserPrompt) != "" {
 		cp.Objective = strings.TrimSpace(cp.UserPrompt)
+	}
+	initAcc := append([]string(nil), cp.Acceptance...)
+	initCons := append([]string(nil), cp.Constraints...)
+	if strings.TrimSpace(cp.UserPrompt) != "" {
+		hintAcc, hintCons := extractSpecHints(cp.UserPrompt)
+		for _, a := range hintAcc {
+			initAcc = appendUniqueTrimmed(initAcc, a)
+		}
+		for _, c := range hintCons {
+			initCons = appendUniqueTrimmed(initCons, c)
+		}
 	}
 	s.Ledger().SetTaskSpec(TaskSpec{
 		OriginalPrompt:  cp.UserPrompt,
 		Objective:       cp.Objective,
 		ContractVersion: cp.ContractVersion,
-		Acceptance:      cp.Acceptance,
-		Constraints:     cp.Constraints,
+		Acceptance:      initAcc,
+		Constraints:     initCons,
 		Revisions:       cp.GoalRevisions,
 	})
 	if specSnap := s.Ledger().Snapshot().Spec; specSnap.ContractVersion > 0 {
