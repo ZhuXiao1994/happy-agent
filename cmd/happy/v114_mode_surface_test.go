@@ -216,3 +216,58 @@ func TestV114_TUIPermAndModeAliases(t *testing.T) {
 		t.Fatalf("TUI /mode default/yolo should show legacy alias notes:\n%s", txt)
 	}
 }
+
+func TestV114_FullApprovalSurfaceAndClamp(t *testing.T) {
+	// 1. intersectPermission 严守绝不提权：auto 检查点 + full 参数仍钳位为 auto
+	if got := intersectPermission(core.PermAuto, core.PermFull); got != core.PermAuto {
+		t.Fatalf("auto checkpoint must not escalate to full: got %q", got)
+	}
+	if got := intersectPermission(core.PermFull, core.PermAuto); got != core.PermAuto {
+		t.Fatalf("full checkpoint with explicit auto must clamp to auto: got %q", got)
+	}
+
+	// 2. Web POST /api/approval {"approval":"full"} + GET /api/state
+	ws := t.TempDir()
+	g, _ := perm.NewGuard(perm.Policy{Root: ws, Boundary: perm.BoundaryGlobal})
+	gate := perm.NewGate(g, &recordingApprover{choice: perm.ChoiceNo}, perm.ModeBuild)
+	live := &liveSession{
+		mode:          "build",
+		savedApproval: core.PermAsk,
+		boundary:      "global",
+		wsRoot:        ws,
+		grantedDirs:   g.GrantedDirs,
+		permApproval: func(level core.PermissionLevel) {
+			gate.SetApprovalLevel(perm.ApprovalLevel(level))
+		},
+	}
+	wh := newWebHost(live)
+	rec := doWebJSON(t, wh.handler(), http.MethodPost, "/api/approval", map[string]any{"approval": "full"})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /api/approval full status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if live.ApprovalLevel() != core.PermFull || gate.ApprovalLevel() != perm.LevelFull {
+		t.Fatalf("expected live & gate level full, got live=%q gate=%q", live.ApprovalLevel(), gate.ApprovalLevel())
+	}
+	stRec := doWebJSON(t, wh.handler(), http.MethodGet, "/api/state", nil)
+	var st struct {
+		Approval      string `json:"approval"`
+		SavedApproval string `json:"savedApproval"`
+	}
+	if err := json.Unmarshal(stRec.Body.Bytes(), &st); err != nil {
+		t.Fatal(err)
+	}
+	if st.Approval != "full" || st.SavedApproval != "full" {
+		t.Fatalf("GET /api/state expected full/full, got %+v", st)
+	}
+
+	// 3. TUI /perm full
+	var out bytes.Buffer
+	repl := tui.New(live, "")
+	repl.SetIO(strings.NewReader("/perm full\n/perm\n/quit\n"), &out)
+	if err := repl.Loop(context.Background()); err != nil {
+		t.Fatalf("TUI /perm full failed: %v", err)
+	}
+	if !strings.Contains(out.String(), "审批策略已设为: full") || !strings.Contains(out.String(), "仅本会话生效") {
+		t.Fatalf("TUI /perm full output mismatch:\n%s", out.String())
+	}
+}

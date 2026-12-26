@@ -262,7 +262,11 @@
                 <button data-approval="auto">
                   <div class="pm-col"><span data-i18n="perm.autoOpt">自动 (Auto)</span><small data-i18n="perm.autoDesc">工作区内常规操作自动通过；越界与敏感操作仍询问</small></div>
                 </button>
+                <button data-approval="full" class="perm-full-opt">
+                  <div class="pm-col"><span data-i18n="perm.fullOpt">完全自动 (Full)</span><small data-i18n="perm.fullDesc">放行外部写、环境变量路径、敏感命令与 MCP（仅本会话生效，硬禁止仍拦截）</small></div>
+                </button>
                 <div class="perm-note hidden" id="perm-plan-note" data-i18n="perm.planReadOnlyNote">Plan 模式下强制只读；退出后恢复所选策略</div>
+                <div class="perm-audit-info" id="perm-audit-info"></div>
                 <div class="perm-granted hidden" id="perm-granted"></div>
               </div>
             </div>

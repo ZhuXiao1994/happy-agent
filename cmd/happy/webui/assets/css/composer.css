@@ -129,7 +129,7 @@
 .mode-seg button[data-mode="plan"].active { color: var(--violet); }
 .mode-seg button[data-mode="build"].active { color: var(--accent); }
 .mode-seg button[data-mode="loop"].active { color: var(--ok); }
-.pop-menu.perm-menu { width: 280px; }
+.pop-menu.perm-menu { width: 312px; }
 .perm-sec-title {
   padding: 5px 8px 3px;
   font-size: 10.5px;
@@ -188,6 +188,30 @@
   color: var(--warn);
   border-color: color-mix(in srgb, var(--warn) 45%, transparent);
   box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--warn) 35%, transparent);
+}
+.tool-pill.full-pill {
+  background: var(--danger-soft);
+  color: var(--danger);
+  font-weight: 560;
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--danger) 35%, transparent);
+}
+.perm-full-opt.active {
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+.perm-full-opt.active small {
+  color: color-mix(in srgb, var(--danger) 82%, var(--text-dim));
+}
+.perm-audit-info {
+  margin: 5px 6px 2px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  font-size: 10.8px;
+  line-height: 1.45;
+  color: var(--text-dim);
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  white-space: pre-line;
 }
 .mode-seg .loop-rounds-btn {
   margin-left: 2px;

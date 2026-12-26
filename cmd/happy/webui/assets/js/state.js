@@ -17,6 +17,7 @@ export const thinkLabel = (k) => t('think.' + (k || 'off'));
 export const permLabel = (k) => t(k === 'global' ? 'perm.global' : 'perm.workspace');
 export const approvalShortLabel = (k) => {
   if (k === 'read-only') return t('perm.roShort');
+  if (k === 'full') return t('perm.fullShort');
   if (k === 'auto') return t('perm.autoShort');
   return t('perm.askShort');
 };
@@ -123,6 +124,7 @@ export const el = {
   permMenu: $('#perm-menu'),
   permEnvWarn: $('#perm-env-warn'),
   permPlanNote: $('#perm-plan-note'),
+  permAuditInfo: $('#perm-audit-info'),
   permGranted: $('#perm-granted'),
   thinkBtn: $('#think-btn'),
   thinkLabel: $('#think-label'),

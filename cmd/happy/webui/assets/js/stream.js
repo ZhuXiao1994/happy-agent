@@ -55,14 +55,16 @@ export function applyState(s) {
   const isGlobal = bnd === 'global';
   const curMode = s.mode === 'plan' || s.mode === 'loop' ? s.mode : 'build';
   const effApproval = curMode === 'plan' ? 'read-only' : (s.approval || s.savedApproval || 'ask');
-  const savedApp = s.savedApproval === 'auto' ? 'auto' : 'ask';
+  const savedApp = s.savedApproval === 'full' ? 'full' : (s.savedApproval === 'auto' ? 'auto' : 'ask');
   const pName = permLabel(bnd);
   const aName = approvalShortLabel(effApproval);
   const combinedPerm = `${pName} · ${aName}`;
   el.boundaryLabel.textContent = t('tb.permPrefix') + combinedPerm;
   el.boundaryBtn.classList.toggle('global', isGlobal);
   el.permLabel.textContent = t('perm.prefix') + combinedPerm;
-  el.permBtn.classList.toggle('warn-pill', isGlobal);
+  const isFull = effApproval === 'full';
+  el.permBtn.classList.toggle('full-pill', isFull);
+  el.permBtn.classList.toggle('warn-pill', isGlobal && !isFull);
   const envW = s.envWrite || null;
   const envLow = !!(envW && envW.lowIntegrity);
   const envDirRO = !!(envW && !envLow && envW.workspaceProbed && !envW.workspaceWritable);
@@ -103,6 +105,12 @@ export function applyState(s) {
   });
   if (el.permPlanNote) {
     el.permPlanNote.classList.toggle('hidden', curMode !== 'plan');
+  }
+  if (el.permAuditInfo) {
+    const key = curMode === 'plan'
+      ? 'perm.auditPlan'
+      : (effApproval === 'full' ? 'perm.auditFull' : (effApproval === 'auto' ? 'perm.auditAuto' : 'perm.auditAsk'));
+    el.permAuditInfo.textContent = t(key);
   }
   if (el.permGranted) {
     const gDirs = Array.isArray(s.grantedDirs) ? s.grantedDirs : [];

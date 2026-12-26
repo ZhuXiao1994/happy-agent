@@ -78,6 +78,8 @@ func renderBottomBar(d statusData) string {
 	switch d.Approval {
 	case "read-only":
 		permSuffix = "·只读"
+	case "full":
+		permSuffix = "·完全"
 	case "auto":
 		permSuffix = "·自动"
 	case "ask":
@@ -173,6 +175,8 @@ func barSegments(d statusData) (identity, metrics []string) {
 	switch d.Approval {
 	case "read-only":
 		permSuffix = "·只读"
+	case "full":
+		permSuffix = "·完全"
 	case "auto":
 		permSuffix = "·自动"
 	case "ask":

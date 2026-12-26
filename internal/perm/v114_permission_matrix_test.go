@@ -363,4 +363,70 @@ func TestV114_PermissionMatrix(t *testing.T) {
 			t.Fatalf("Bash 选择 ChoiceAlwaysDir 不得记录 GrantedDirs，实得 %v", got)
 		}
 	})
+
+	t.Run("full_approval_auto_allows_must_approve_but_keeps_hard_denies_and_plan_lock", func(t *testing.T) {
+		outsideFile := filepath.Join(outside, "full-ok.txt")
+
+		// 1) Global + Full：自动放行工作区外写、$env:TEMP、敏感命令、嵌套 shell、MCP（0 弹窗）
+		gGlobal, err := NewGuard(Policy{Root: root, Boundary: BoundaryGlobal})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ap := &tierCountingApprover{choice: ChoiceNo}
+		fullGate := NewGate(gGlobal, ap, ModeBuild)
+		fullGate.SetApprovalLevel(LevelFull)
+
+		if err := fullGate.CheckWrite(ctx, "Write", outsideFile, "ok"); err != nil {
+			t.Fatalf("Global+Full 应自动放行工作区外写: %v", err)
+		}
+		for _, cmd := range []string{
+			`New-Item -Path "$env:TEMP\x.txt" -ItemType File`,
+			`git push origin feat`,
+			`pwsh -Command "Set-Content a.txt x"`,
+		} {
+			if err := fullGate.CheckCommand(ctx, cmd); err != nil {
+				t.Fatalf("Global+Full 应自动放行 %q: %v", cmd, err)
+			}
+		}
+		if err := fullGate.CheckForeignTool(ctx, "mcp__fs__write", "a", "{}"); err != nil {
+			t.Fatalf("Global+Full 应自动放行 MCP 工具: %v", err)
+		}
+		if len(ap.reqs) != 0 {
+			t.Fatalf("Global+Full 上述操作应 0 弹窗，实得 %d: %+v", len(ap.reqs), ap.reqs)
+		}
+
+		// 2) Global + Full：硬禁止命令与系统保护目录仍永远拒绝（0 弹窗）
+		for _, cmd := range []string{`rm -rf /`, `format C:`, `reg add HKCU\Software\Test`, `iex "ls"`} {
+			if err := fullGate.CheckCommand(ctx, cmd); err == nil {
+				t.Fatalf("Global+Full 仍须硬拒绝危险命令 %q", cmd)
+			}
+		}
+		if err := fullGate.CheckWrite(ctx, "Write", `C:\Windows\System32\evil.txt`, "x"); err == nil {
+			t.Fatalf("Global+Full 仍须硬拒绝系统保护目录写入")
+		}
+		if len(ap.reqs) != 0 {
+			t.Fatalf("硬拒绝不得弹窗，实得 %d: %+v", len(ap.reqs), ap.reqs)
+		}
+
+		// 3) Workspace + Full：工作区外写入仍硬拒绝（不因 Full 突破 Boundary）
+		gWS, _ := NewGuard(Policy{Root: root, Boundary: BoundaryWorkspace})
+		wsFullGate := NewGate(gWS, ap, ModeBuild)
+		wsFullGate.SetApprovalLevel(LevelFull)
+		if err := wsFullGate.CheckWrite(ctx, "Write", outsideFile, "x"); err == nil || len(ap.reqs) != 0 {
+			t.Fatalf("Workspace+Full 仍须硬拒工作区外写，err=%v reqs=%d", err, len(ap.reqs))
+		}
+
+		// 4) Plan + saved Full + Global：仍强制只读，退出 Plan 恢复 Full
+		fullGate.SetModePreservingApproval(ModePlan)
+		if fullGate.ApprovalLevel() != LevelReadOnly || !gGlobal.ReadOnly() {
+			t.Fatalf("Plan 必须覆盖 Full 强制为 ReadOnly，got=%q ro=%v", fullGate.ApprovalLevel(), gGlobal.ReadOnly())
+		}
+		if err := fullGate.CheckWrite(ctx, "Write", "a.txt", "x"); err == nil || len(ap.reqs) != 0 {
+			t.Fatalf("Plan+saved Full 写入必须硬拒且 0 弹窗，err=%v reqs=%d", err, len(ap.reqs))
+		}
+		fullGate.SetModePreservingApproval(ModeBuild)
+		if fullGate.ApprovalLevel() != LevelFull || gGlobal.ReadOnly() {
+			t.Fatalf("退出 Plan 后应恢复 saved Full，got=%q ro=%v", fullGate.ApprovalLevel(), gGlobal.ReadOnly())
+		}
+	})
 }

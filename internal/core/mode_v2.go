@@ -19,6 +19,7 @@ const (
 	PermReadOnly PermissionLevel = "read-only"
 	PermAsk      PermissionLevel = "ask"
 	PermAuto     PermissionLevel = "auto"
+	PermFull     PermissionLevel = "full"
 )
 
 // WorkflowKind 是任务推进方式正交维度。
@@ -160,7 +161,7 @@ func ResolveModeTransition(inputMode string, curSavedApproval PermissionLevel, b
 		return ResolvedMode{}, fmt.Errorf("无效边界 %q（可用: workspace | global）", boundary)
 	}
 	curSaved := curSavedApproval
-	if curSaved != PermAuto {
+	if curSaved != PermAuto && curSaved != PermFull {
 		curSaved = PermAsk
 	}
 
@@ -232,11 +233,11 @@ func ResolveModeTransition(inputMode string, curSavedApproval PermissionLevel, b
 // 支持高级正交组合（如 read-only + iterate(judge) 或 ask + iterate(check)）。
 func (p ExecutionProfile) WithPermissionOverride(level PermissionLevel) (ExecutionProfile, error) {
 	switch level {
-	case PermReadOnly, PermAsk, PermAuto:
+	case PermReadOnly, PermAsk, PermAuto, PermFull:
 		p.Permission = level
 		return p, nil
 	default:
-		return p, fmt.Errorf("未知批准档位 %q（可用: read-only | ask | auto）", level)
+		return p, fmt.Errorf("未知批准档位 %q（可用: read-only | ask | auto | full）", level)
 	}
 }
 
@@ -254,7 +255,7 @@ func (p ExecutionProfile) WithVerifierOverride(v VerifierKind) (ExecutionProfile
 // Validate 校验正交配置是否完整合法。
 func (p ExecutionProfile) Validate() error {
 	switch p.Permission {
-	case PermReadOnly, PermAsk, PermAuto:
+	case PermReadOnly, PermAsk, PermAuto, PermFull:
 	default:
 		return fmt.Errorf("非法批准档位: %q", p.Permission)
 	}
@@ -283,6 +284,8 @@ func ParsePermissionLevel(s string) (PermissionLevel, bool) {
 		return PermAsk, true
 	case "auto":
 		return PermAuto, true
+	case "full", "full-auto", "full_auto":
+		return PermFull, true
 	default:
 		return "", false
 	}

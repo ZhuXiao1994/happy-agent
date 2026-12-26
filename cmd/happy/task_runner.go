@@ -178,6 +178,8 @@ func permissionRank(p core.PermissionLevel) int {
 		return 1
 	case core.PermAuto:
 		return 2
+	case core.PermFull:
+		return 3
 	default:
 		return 1
 	}
@@ -243,7 +245,7 @@ func modeForPerm(p core.PermissionLevel) string {
 	switch p {
 	case core.PermReadOnly:
 		return "plan"
-	case core.PermAuto:
+	case core.PermAuto, core.PermFull:
 		return "yolo"
 	default:
 		return "default"

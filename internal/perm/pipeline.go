@@ -67,6 +67,7 @@ const (
 	LevelReadOnly ApprovalLevel = "read-only"
 	LevelAsk      ApprovalLevel = "ask"
 	LevelAuto     ApprovalLevel = "auto"
+	LevelFull     ApprovalLevel = "full"
 )
 
 // Gate 把守卫、模式、审批统一成一次判定。
@@ -372,13 +373,20 @@ const confirmReasonDefault = "命令执行需确认"
 // isAutoMode 报告当前是否处于自动放行档（仅对 TierAutoApprovable 生效，
 // 永不跳过 TierHardDeny 或 TierMustApprove）。
 func (g *Gate) isAutoMode() bool {
-	return g.ApprovalLevel() == LevelAuto
+	lvl := g.ApprovalLevel()
+	return lvl == LevelAuto || lvl == LevelFull
+}
+
+// isFullMode 报告当前是否处于完全自动档（放行当前 Boundary 内的 TierMustApprove，
+// 但永不跳过 TierHardDeny、系统保护目录与 Workspace 越界写；Plan 模式下恒为 false）。
+func (g *Gate) isFullMode() bool {
+	return g.ApprovalLevel() == LevelFull
 }
 
 // askTier 按三类权限决策统一执行审批逻辑（R-01）：
-//   - TierHardDeny：直接拒绝，不弹窗
-//   - TierAutoApprovable：auto 档位静默放行，ask 档位询问审批器
-//   - TierMustApprove：任何模式均不得自动跳过，必须经由人工审批器明确允许
+//   - TierHardDeny：直接拒绝，不弹窗（任何档位含 Full 都不可绕过）
+//   - TierAutoApprovable：auto / full 档位静默放行，ask 档位询问审批器
+//   - TierMustApprove：仅 full 档位静默放行，ask / auto 均须经人工审批器明确允许
 func (g *Gate) askTier(ctx context.Context, tier ApprovalTier, tool, target, reason, preview, risk string) error {
 	switch tier {
 	case TierHardDeny:
@@ -392,6 +400,9 @@ func (g *Gate) askTier(ctx context.Context, tier ApprovalTier, tool, target, rea
 			MustApprove: false,
 		})
 	default: // TierMustApprove
+		if g.isFullMode() {
+			return nil
+		}
 		return g.askRequest(ctx, ApprovalRequest{
 			Tool: tool, Target: target, Reason: reason, Preview: preview, Risk: risk,
 			MustApprove: true,

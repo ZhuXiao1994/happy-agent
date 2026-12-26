@@ -35,14 +35,14 @@
 
 `internal/perm/{pipeline.go,guard.go,command.go}` 实现的 6 行核心决策表：
 
-| 操作类型 | `Ask` | `Auto` | `Plan` |
-|---|---|---|---|
-| 授权范围内的只读操作 | 直接通过 | 直接通过 | 直接通过 |
-| 工作区内修改文件（`Write`/`Edit`） | **询问**（`TierAutoApprovable`，支持「本目录允许」） | **自动通过** | **拒绝**（0 弹窗） |
-| 工作区内普通非只读 Bash | **询问**（`TierAutoApprovable`） | **自动通过** | **拒绝**（0 弹窗） |
-| `Global` 下工作区外写入（文件或 Bash） | **必须询问**（`TierMustApprove`） | **必须询问**（`TierMustApprove`） | **拒绝**（0 弹窗） |
-| 不可逆 / 敏感 / 副作用不确定命令、`EnvVarPaths`、MCP 外部工具 | **必须询问**（`TierMustApprove`） | **必须询问**（`TierMustApprove`） | **拒绝**（0 弹窗） |
-| 硬禁止命令、系统保护目录、`Workspace` 越界写 | **拒绝**（`TierHardDeny`） | **拒绝**（`TierHardDeny`） | **拒绝**（0 弹窗） |
+| 操作类型 | `Ask` | `Auto` | `Full`（仅本会话） | `Plan` |
+|---|---|---|---|---|
+| 授权范围内的只读操作 | 直接通过 | 直接通过 | 直接通过 | 直接通过 |
+| 工作区内修改文件（`Write`/`Edit`） | **询问**（`TierAutoApprovable`，支持「本目录允许」） | **自动通过** | **自动通过** | **拒绝**（0 弹窗） |
+| 工作区内普通非只读 Bash | **询问**（`TierAutoApprovable`） | **自动通过** | **自动通过** | **拒绝**（0 弹窗） |
+| `Global` 下工作区外写入（文件或 Bash） | **必须询问**（`TierMustApprove`） | **必须询问**（`TierMustApprove`） | **自动通过** | **拒绝**（0 弹窗） |
+| 不可逆 / 敏感 / 副作用不确定命令、`EnvVarPaths`、MCP 外部工具 | **必须询问**（`TierMustApprove`） | **必须询问**（`TierMustApprove`） | **自动通过** | **拒绝**（0 弹窗） |
+| 硬禁止命令、系统保护目录、`Workspace` 越界写 | **拒绝**（`TierHardDeny`） | **拒绝**（`TierHardDeny`） | **拒绝**（`TierHardDeny`） | **拒绝**（0 弹窗） |
 
 - **「本目录允许」（`ChoiceAlwaysDir`）硬化**：通过 `g.resolve` 解析相对路径、符号链接与 Windows Junction，拒绝工作区外与系统保护目录，去重且**绝不豁免外部写、敏感命令、硬禁止与 Bash**。当前已授权目录通过 TUI `/perm` 与 Web `/api/state`（`grantedDirs`）可见。
 - **单次非交互 CLI 安全红线**：`happy --mode build --approval ask "prompt"` 等单次非交互调用强制默认拒绝工作区写操作，绝不从管道 stdin 静默放行。

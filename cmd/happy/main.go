@@ -1328,7 +1328,7 @@ func run(args []string) int {
 	// 初始非 plan 保存的批准策略：显式 approval 优先，其次兼容旧模式 presets（yolo/goal/loop -> auto），其余默认 ask。
 	initSavedApproval := core.PermAsk
 	switch approvalOverride {
-	case core.PermAuto, core.PermAsk:
+	case core.PermFull, core.PermAuto, core.PermAsk:
 		initSavedApproval = approvalOverride
 	case "":
 		switch strings.ToLower(strings.TrimSpace(cfg.Mode)) {
@@ -2719,7 +2719,7 @@ func printHelp() {
   happy                 进入交互模式
   happy "任务"          单次任务后退出
   happy --mode <m>      指定模式: plan | build | loop（兼容别名: default | yolo | goal）
-  happy --approval <a>  批准策略: ask | auto | read-only（独立于工作流与边界）
+  happy --approval <a>  批准策略: ask | auto | full | read-only（独立于工作流与边界）
   happy --plan          等价于 --mode plan（只读）
   happy --yolo          等价于 Build + Auto（越界写、敏感命令与硬禁止仍拦截）
   happy --workspace <path>  指定启动工作区（默认当前目录；运行中可用 /cd、/workspace 切换）

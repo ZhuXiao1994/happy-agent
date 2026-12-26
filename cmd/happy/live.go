@@ -1546,7 +1546,7 @@ func (l *liveSession) SetMode(mode string) {
 	l.mu.Lock()
 	curSaved := l.savedApproval
 	if curSaved == "" {
-		if l.approvalOverride == core.PermAuto || l.approvalOverride == core.PermAsk {
+		if l.approvalOverride == core.PermFull || l.approvalOverride == core.PermAuto || l.approvalOverride == core.PermAsk {
 			curSaved = l.approvalOverride
 		} else if l.mode == "yolo" || l.mode == "goal" || l.mode == "loop" {
 			curSaved = core.PermAuto
@@ -1596,7 +1596,7 @@ func (l *liveSession) SetMode(mode string) {
 func (l *liveSession) SetApprovalLevel(level core.PermissionLevel) {
 	l.mu.Lock()
 	l.approvalOverride = level
-	if level == core.PermAsk || level == core.PermAuto {
+	if level == core.PermAsk || level == core.PermAuto || level == core.PermFull {
 		l.savedApproval = level
 	}
 	fn := l.permApproval
@@ -1636,20 +1636,20 @@ func (l *liveSession) ApprovalLevel() core.PermissionLevel {
 	if l.approvalOverride == core.PermReadOnly {
 		return core.PermReadOnly
 	}
-	if l.savedApproval == core.PermAsk || l.savedApproval == core.PermAuto {
+	if l.savedApproval == core.PermAsk || l.savedApproval == core.PermAuto || l.savedApproval == core.PermFull {
 		return l.savedApproval
 	}
 	return currentPermLevel(l.mode, l.approvalOverride)
 }
 
-// SavedApprovalLevel 返回非 plan 状态下保存的批准档位（ask | auto）。
+// SavedApprovalLevel 返回非 plan 状态下保存的批准档位（ask | auto | full）。
 func (l *liveSession) SavedApprovalLevel() core.PermissionLevel {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if l.savedApproval == core.PermAsk || l.savedApproval == core.PermAuto {
+	if l.savedApproval == core.PermAsk || l.savedApproval == core.PermAuto || l.savedApproval == core.PermFull {
 		return l.savedApproval
 	}
-	if l.approvalOverride == core.PermAsk || l.approvalOverride == core.PermAuto {
+	if l.approvalOverride == core.PermAsk || l.approvalOverride == core.PermAuto || l.approvalOverride == core.PermFull {
 		return l.approvalOverride
 	}
 	if l.mode == "yolo" || l.mode == "goal" || l.mode == "loop" {

@@ -99,3 +99,26 @@ func TestV114_LoopRoundsDefaultAndCap(t *testing.T) {
 		t.Fatalf("loop rounds cap must be 20, got %d", got)
 	}
 }
+
+func TestV114_FullApprovalLevelAndTransitions(t *testing.T) {
+	for _, raw := range []string{"full", "FULL", "full-auto", "full_auto"} {
+		lvl, ok := ParsePermissionLevel(raw)
+		if !ok || lvl != PermFull {
+			t.Fatalf("ParsePermissionLevel(%q) = (%q, %v), want (full, true)", raw, lvl, ok)
+		}
+	}
+	rmPlan, err := ResolveModeTransition("plan", PermFull, "global", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rmPlan.SavedApproval != PermFull || rmPlan.EffectiveApproval != PermReadOnly {
+		t.Fatalf("Plan must preserve saved Full while enforcing read-only: %+v", rmPlan)
+	}
+	rmLoop, err := ResolveModeTransition("loop", rmPlan.SavedApproval, "global", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rmLoop.SavedApproval != PermFull || rmLoop.EffectiveApproval != PermFull {
+		t.Fatalf("leaving Plan to Loop must restore Full: %+v", rmLoop)
+	}
+}

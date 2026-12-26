@@ -1408,11 +1408,13 @@ func (r *REPL) handleCommand(cmd string) bool {
 			}
 			r.Sess.SetBoundary(arg)
 			fmt.Fprintf(r.out, "%s\n", style.FG(style.Warn, i18n.Tf("msg.boundary_set", arg)))
-		case "ask", "auto":
+		case "ask", "auto", "full":
 			if setter, ok := r.Sess.(interface{ SetApproval(string) bool }); ok && setter.SetApproval(arg) {
 				note := ""
 				if r.Sess.Mode() == "plan" {
 					note = "（当前处于 plan 只读模式，退出 plan 后生效）"
+				} else if arg == "full" {
+					note = "（仅本会话生效；系统保护目录与硬禁止命令仍拒绝）"
 				}
 				fmt.Fprintf(r.out, "%s\n", style.FG(style.Warn, "审批策略已设为: "+arg+note))
 			} else {
