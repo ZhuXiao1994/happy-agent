@@ -85,14 +85,19 @@ func fingerprint(root string) wsFingerprint {
 
 // fingerprintSkipDir 判断扫描时是否跳过这个目录名。
 func fingerprintSkipDir(name string) bool {
-	switch strings.ToLower(name) {
+	low := strings.ToLower(name)
+	if strings.HasPrefix(low, ".happy-bash-") {
+		return true
+	}
+	switch low {
 	case ".git", ".hg", ".svn",
-		"node_modules", "vendor",
+		"node_modules", "vendor", ".venv", "venv",
 		".gocache", ".gotmp",
 		".happy", ".dsh", ".codex",
 		".cache", "cache", "code cache", "gpucache",
 		"appdata", "logs", "log", "tmp", "temp", "snapshots",
-		"__pycache__", ".pytest_cache":
+		"__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache",
+		".tox", ".next", ".nuxt", ".turbo":
 		return true
 	}
 	return false
@@ -131,9 +136,20 @@ func (a wsFingerprint) diff(b wsFingerprint) (added, removed, modified []string)
 // 每次都报告会变成噪音，反而让人忽略真正重要的提示。
 func isSignificant(path string) bool {
 	base := strings.ToLower(filepath.Base(path))
+	switch base {
+	case ".ds_store", "thumbs.db", "desktop.ini",
+		"coverage.out", "coverage.txt", "cover.out", "cover.html",
+		"cpu.prof", "mem.prof", "trace.out":
+		return false
+	}
+	if strings.HasSuffix(base, ".test") || strings.HasSuffix(base, ".test.exe") {
+		return false
+	}
 	switch filepath.Ext(base) {
-	case ".o", ".a", ".obj", ".pdb", ".ilk", ".exp", ".lib":
-		return false // 编译中间产物
+	case ".o", ".a", ".obj", ".pdb", ".ilk", ".exp", ".lib",
+		".pyc", ".pyo", ".class",
+		".tmp", ".swp", ".swo", ".bak", ".orig":
+		return false // 编译与测试中间产物
 	}
 	if strings.HasSuffix(base, ".exe") && strings.Contains(strings.ToLower(path), "go-build") {
 		return false

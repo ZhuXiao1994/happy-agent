@@ -75,7 +75,29 @@ func (a *runnerAdapter) Exec(ctx context.Context, name string, args []byte) (cor
 			// T7：用户选择"拒绝并停止"时必须终止整个 turn，而不是让模型换路继续
 			if errors.Is(err, perm.ErrUserStop) {
 				res.Content = "用户拒绝并停止：" + err.Error()
-				return core.ToolOutcome{Content: res.Content, IsError: true, Summary: "用户中止", Stop: true}, true
+				return core.ToolOutcome{
+					Content: res.Content, IsError: true, Summary: "用户中止",
+					Stop: true, Status: core.ToolStatusAborted,
+				}, true
+			}
+			if errors.Is(err, context.Canceled) {
+				return core.ToolOutcome{
+					Content: "命令已取消。", IsError: true, Summary: "已取消",
+					Status: core.ToolStatusCanceled,
+				}, true
+			}
+			if errors.Is(err, context.DeadlineExceeded) {
+				return core.ToolOutcome{
+					Content: "等待审批超时。", IsError: true, Summary: "超时",
+					Status: core.ToolStatusTimedOut,
+				}, true
+			}
+			if errors.Is(err, perm.ErrUserRefused) {
+				return core.ToolOutcome{
+					Content: res.Content, IsError: true,
+					Summary: "权限拒绝 · " + summarizeDenial(err),
+					Status:  core.ToolStatusRefused,
+				}, true
 			}
 			// Summary 就是终端上那一行。
 			//
@@ -83,8 +105,11 @@ func (a *runnerAdapter) Exec(ctx context.Context, name string, args []byte) (cor
 			// 用户只看到四个字，不知道被拒的是哪个路径、哪条规则，
 			// 也就无从判断该换个写法还是该改边界。
 			// content 里有完整原因（给模型看），这里给用户看要点。
-			return core.ToolOutcome{Content: res.Content, IsError: true,
-				Summary: "权限拒绝 · " + summarizeDenial(err)}, true
+			return core.ToolOutcome{
+				Content: res.Content, IsError: true,
+				Summary: "权限拒绝 · " + summarizeDenial(err),
+				Status:  core.ToolStatusDenied,
+			}, true
 		}
 	}
 
@@ -93,7 +118,28 @@ func (a *runnerAdapter) Exec(ctx context.Context, name string, args []byte) (cor
 	if a.hook != nil {
 		a.hook.After(ctx, name, raw, res)
 	}
-	return core.ToolOutcome{Content: res.Content, IsError: res.IsError, Summary: summaryOf(name, res)}, true
+	out := core.ToolOutcome{
+		Content:     res.Content,
+		IsError:     res.IsError,
+		Summary:     summaryOf(name, res),
+		Executed:    res.Executed,
+		ExitCode:    res.ExitCode,
+		HasExitCode: res.HasExit,
+		CWD:         res.CWD,
+	}
+	switch {
+	case res.Canceled:
+		out.Status = core.ToolStatusCanceled
+	case res.TimedOut:
+		out.Status = core.ToolStatusTimedOut
+	case res.NotStart:
+		out.Status = core.ToolStatusStartFailed
+	case res.Executed && !res.IsError:
+		out.Status = core.ToolStatusOK
+	case res.Executed && res.IsError:
+		out.Status = core.ToolStatusFailed
+	}
+	return out, true
 }
 
 // safeExec 隔离工具 panic（docs/02 §5.4）。

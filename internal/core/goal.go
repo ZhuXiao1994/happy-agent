@@ -7,7 +7,7 @@ import (
 	"time"
 )
 
-// GoalConfig 是 goal 模式的配置（docs/14 §4）。
+// GoalConfig 是 goal 模式的配置（docs/14 §4 & V113-I03）。
 type GoalConfig struct {
 	Objective   string // 完成判据
 	MaxTurns    int
@@ -15,6 +15,9 @@ type GoalConfig struct {
 	ReportEvery bool // 每轮末报告进度
 	// MaxDuration 是总时长上限；<=0 时用 defaultGoalMaxDuration（20 分钟）。
 	MaxDuration time.Duration
+	// Check 可选：程序化验证命令规格（设置后绝不静默忽略，声明 met 前必须实际通过 check）。
+	Check       *CheckSpec
+	CheckRunner CheckRunner
 }
 
 // goalSystemFragment 注入到 system prompt 末尾，要求模型每轮末输出结构化判定（docs/14 §4.3）。
@@ -202,16 +205,41 @@ func (s *Session) RunGoal(ctx context.Context, userText string, gcfg GoalConfig)
 
 		switch status {
 		case "met":
+			// V113-I03：若配置了程序化 check，声明 met 前必须实际运行并通过，绝不静默忽略！
+			if gcfg.Check != nil && strings.TrimSpace(gcfg.Check.Command) != "" {
+				cr := s.runProgrammaticCheck(goalCtx, *gcfg.Check, gcfg.CheckRunner)
+				if !cr.Passed {
+					if stopLoop, reason, vs, _, _, summary := classifyNonExecutedCheck(cr, isGoalTimeout()); stopLoop {
+						r := withTotals(res)
+						r.Reason = reason
+						r.VerifyStatus = vs
+						if summary != "" {
+							r.Final = strings.TrimSpace(r.Final) + "\n\n[goal 校验中止] " + summary
+						}
+						s.UsageLedger().SetTaskVerifyStatus(s.activeTaskID(), vs)
+						return r, false
+					}
+					failMsg := fmt.Sprintf("程序化验证命令 `%s` 失败（exit=%d）：%s",
+						cr.Command, cr.ExitCode, summarizeValidationOutput(cr.Output, true))
+					s.emit(goalProgressEvent(s.turn, fmt.Sprintf("🎯 goal 进度 [turn %d/%d] 校验未通过：%s",
+						outer, maxOuter, failMsg)))
+					if s.cost != nil && s.cost.Exceeded() {
+						return goalFinish("budget-exceeded", s.cost.StopNote()), false
+					}
+					userText = fmt.Sprintf("你声明判据已满足，但程序化验证未通过：%s\n请修复问题后重新验证，再给出 <goal_check> 判定。", failMsg)
+					continue
+				}
+			}
 			r := withTotals(res)
 			r.VerifyStatus = VerifyPass
-			s.UsageLedger().SetTaskVerifyStatus(s.cfg.SessionID, VerifyPass)
+			s.UsageLedger().SetTaskVerifyStatus(s.activeTaskID(), VerifyPass)
 			return r, true
 		case "blocked":
 			r := withTotals(res)
 			r.Reason = "blocked"
 			r.VerifyStatus = VerifyBlocked
 			r.Final += "\n\n[goal 报告] 受阻：" + evidence
-			s.UsageLedger().SetTaskVerifyStatus(s.cfg.SessionID, VerifyBlocked)
+			s.UsageLedger().SetTaskVerifyStatus(s.activeTaskID(), VerifyBlocked)
 			return r, false
 		}
 

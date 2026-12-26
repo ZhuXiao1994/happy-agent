@@ -51,12 +51,16 @@ type bashArgs struct {
 }
 
 func (t *Bash) Exec(ctx context.Context, raw json.RawMessage) Result {
+	actualCWD := t.Root
+	if actualCWD == "" {
+		actualCWD, _ = os.Getwd()
+	}
 	var a bashArgs
 	if err := json.Unmarshal(raw, &a); err != nil {
-		return Result{IsError: true, Content: "Bash: 参数解析失败: " + err.Error()}
+		return Result{IsError: true, Content: "Bash: 参数解析失败: " + err.Error(), CWD: actualCWD, NotStart: true}
 	}
 	if strings.TrimSpace(a.Command) == "" {
-		return Result{IsError: true, Content: "Bash: " + missingParam(t.Schema(), "command")}
+		return Result{IsError: true, Content: "Bash: " + missingParam(t.Schema(), "command"), CWD: actualCWD, NotStart: true}
 	}
 
 	timeout := t.Timeout
@@ -114,19 +118,19 @@ func (t *Bash) Exec(ctx context.Context, raw json.RawMessage) Result {
 	// 大多数 glob 不匹配；结束时整目录递归删除。
 	tmpDir, err := mkOutputTempDir(t.Root)
 	if err != nil {
-		return Result{IsError: true, Content: "Error: 无法创建输出临时目录: " + err.Error()}
+		return Result{IsError: true, Content: "Error: 无法创建输出临时目录: " + err.Error(), CWD: actualCWD, NotStart: true}
 	}
 	defer removeAllWithRetry(tmpDir)
 	outPath := filepath.Join(tmpDir, "out")
 	errPath := filepath.Join(tmpDir, "err")
 	outFile, err := os.Create(outPath)
 	if err != nil {
-		return Result{IsError: true, Content: "Error: 无法创建输出临时文件: " + err.Error()}
+		return Result{IsError: true, Content: "Error: 无法创建输出临时文件: " + err.Error(), CWD: actualCWD, NotStart: true}
 	}
 	errFile, err := os.Create(errPath)
 	if err != nil {
 		outFile.Close()
-		return Result{IsError: true, Content: "Error: 无法创建错误输出临时文件: " + err.Error()}
+		return Result{IsError: true, Content: "Error: 无法创建错误输出临时文件: " + err.Error(), CWD: actualCWD, NotStart: true}
 	}
 
 	cmd.Stdout = outFile
@@ -136,7 +140,7 @@ func (t *Bash) Exec(ctx context.Context, raw json.RawMessage) Result {
 	if err := cmd.Start(); err != nil {
 		outFile.Close()
 		errFile.Close()
-		return Result{IsError: true, Content: "Error: 启动命令失败: " + err.Error()}
+		return Result{IsError: true, Content: "Error: 启动命令失败: " + err.Error(), CWD: actualCWD, NotStart: true}
 	}
 	// 里程碑 209：放进 Job Object，超时时内核整组终止（毫秒级）。
 	// 失败返回 nil，超时分支回退 taskkill /T。
@@ -196,12 +200,17 @@ func (t *Bash) Exec(ctx context.Context, raw json.RawMessage) Result {
 	_ = waitErr
 
 	if cctx.Err() == context.DeadlineExceeded {
-		return Result{IsError: true, Content: fmt.Sprintf(
-			"Error: 命令超时（%s）。考虑加大 timeout，或改用更快的命令。\n--- 已产生的输出 ---\n%s",
-			timeout, truncate(out, truncHeadTail, 300))}
+		return Result{
+			IsError: true,
+			Content: fmt.Sprintf(
+				"Error: 命令超时（%s）。考虑加大 timeout，或改用更快的命令。\n--- 已产生的输出 ---\n%s",
+				timeout, truncate(out, truncHeadTail, 300)),
+			CWD:      actualCWD,
+			TimedOut: true,
+		}
 	}
 	if ctx.Err() != nil {
-		return Result{IsError: true, Content: "命令已取消。"}
+		return Result{IsError: true, Content: "命令已取消。", CWD: actualCWD, Canceled: true}
 	}
 
 	exitCode := 0
@@ -209,7 +218,7 @@ func (t *Bash) Exec(ctx context.Context, raw json.RawMessage) Result {
 		if ee, ok := waitErr.(*exec.ExitError); ok {
 			exitCode = ee.ExitCode()
 		} else {
-			return Result{IsError: true, Content: fmt.Sprintf("Error: 启动命令失败: %v", waitErr)}
+			return Result{IsError: true, Content: fmt.Sprintf("Error: 启动命令失败: %v", waitErr), CWD: actualCWD, NotStart: true}
 		}
 	}
 
@@ -221,7 +230,13 @@ func (t *Bash) Exec(ctx context.Context, raw json.RawMessage) Result {
 		if body == "" {
 			body = "(命令成功，无输出)"
 		}
-		return Result{Content: truncate(body, truncHeadTail, 400)}
+		return Result{
+			Content:  truncate(body, truncHeadTail, 400),
+			Executed: true,
+			ExitCode: 0,
+			HasExit:  true,
+			CWD:      actualCWD,
+		}
 	}
 
 	var b strings.Builder
@@ -231,7 +246,14 @@ func (t *Bash) Exec(ctx context.Context, raw json.RawMessage) Result {
 	b.WriteString("\nstderr:\n")
 	b.WriteString(truncate(strings.TrimRight(errOut, "\n"), truncHeadTail, 200))
 	fmt.Fprintf(&b, "\n命令运行目录: %s\n提示: 分析上面的错误信息，修正后重试。", t.Root)
-	return Result{IsError: true, Content: b.String()}
+	return Result{
+		IsError:  true,
+		Content:  b.String(),
+		Executed: true,
+		ExitCode: exitCode,
+		HasExit:  true,
+		CWD:      actualCWD,
+	}
 }
 
 // shellFor 按平台选择 shell（docs/03 §7.1）。

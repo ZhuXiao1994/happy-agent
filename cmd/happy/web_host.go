@@ -150,6 +150,9 @@ type webState struct {
 	ToolMs        int64                 `json:"toolMs"`
 	SnapshotErr   string                `json:"snapshotErr,omitempty"`
 	RecordErr     string                `json:"recordErr,omitempty"`
+	UsageErr      string                `json:"usageErr,omitempty"`
+	EvidenceErr   string                `json:"evidenceErr,omitempty"`
+	CheckpointErr string                `json:"checkpointErr,omitempty"`
 }
 
 func (h *webHost) state() webState {
@@ -200,6 +203,15 @@ func (h *webHost) state() webState {
 	}
 	if err := l.RecordError(); err != nil {
 		s.RecordErr = err.Error()
+	}
+	if err := l.UsageError(); err != nil {
+		s.UsageErr = err.Error()
+	}
+	if err := l.EvidenceError(); err != nil {
+		s.EvidenceErr = err.Error()
+	}
+	if err := l.CheckpointError(); err != nil {
+		s.CheckpointErr = err.Error()
 	}
 	return s
 }
@@ -273,6 +285,8 @@ func (h *webHost) handler() http.Handler {
 	mux.HandleFunc("GET /api/roles", h.auth(h.handleRoles))
 	mux.HandleFunc("POST /api/roles", h.auth(h.idle(h.handleRoleSave)))
 	mux.HandleFunc("GET /api/usage", h.auth(h.handleUsage))
+	mux.HandleFunc("GET /api/checkpoint", h.auth(h.handleCheckpointGet))
+	mux.HandleFunc("POST /api/checkpoint/resume", h.auth(h.idle(h.handleCheckpointResume)))
 
 	mux.HandleFunc("GET /api/projects", h.auth(h.handleProjects))
 	mux.HandleFunc("POST /api/project/new", h.auth(h.idle(h.handleProjectNew)))

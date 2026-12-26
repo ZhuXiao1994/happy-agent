@@ -26,8 +26,35 @@ type Usage struct {
 	CacheWriteTokens int
 }
 
-// recordModelCall 将单次模型调用统一写入 UsageLedger（冻结当次 provider/model 费率，阶段三）。
+// resolvePricing 解析某次模型调用应使用的独立费率；
+// 优先使用 PricingFor（按 provider/model），未配置时仅在 CostTracker 配置了兜底单价时回退。
+func (s *Session) resolvePricing(prov, modelName string) ModelPricing {
+	if s.cfg.PricingFor != nil {
+		return s.cfg.PricingFor(prov, modelName)
+	}
+	if s.cost != nil && (s.cost.InputPerMillion > 0 || s.cost.OutputPerMillion > 0) {
+		return ModelPricing{
+			InputPerMillion:  s.cost.InputPerMillion,
+			OutputPerMillion: s.cost.OutputPerMillion,
+			Known:            true,
+		}
+	}
+	return ModelPricing{}
+}
+
+func (s *Session) activeTaskID() string {
+	if s.cfg.TaskID != "" {
+		return s.cfg.TaskID
+	}
+	return s.cfg.SessionID
+}
+
+// recordModelCall 将单次模型调用统一写入 UsageLedger 与 CostTracker（单一事实来源，冻结当次独立费率）。
 func (s *Session) recordModelCall(stage ModelRole, m Model, u Usage, hasUsage bool, dur time.Duration, err error) {
+	s.recordModelCallWithEstimate(stage, m, u, hasUsage, 0, 0, false, dur, err)
+}
+
+func (s *Session) recordModelCallWithEstimate(stage ModelRole, m Model, u Usage, hasUsage bool, estIn, estOut int, overrunRisk bool, dur time.Duration, err error) {
 	if stage == "" {
 		stage = RoleMain
 	}
@@ -40,12 +67,10 @@ func (s *Session) recordModelCall(stage ModelRole, m Model, u Usage, hasUsage bo
 	if hasUsage {
 		status = UsageKnown
 	}
-	var pricing ModelPricing
-	if s.cfg.PricingFor != nil {
-		pricing = s.cfg.PricingFor(prov, modelName)
-	}
+	pricing := s.resolvePricing(prov, modelName)
 	rec := UsageRecord{
-		TaskID:           s.cfg.SessionID,
+		SessionID:        s.cfg.SessionID,
+		TaskID:           s.activeTaskID(),
 		Stage:            stage,
 		Provider:         prov,
 		Model:            modelName,
@@ -54,13 +79,24 @@ func (s *Session) recordModelCall(stage ModelRole, m Model, u Usage, hasUsage bo
 		CacheReadTokens:  u.CacheReadTokens,
 		CacheWriteTokens: u.CacheWriteTokens,
 		UsageStatus:      status,
+		OverrunRisk:      overrunRisk,
 		DurationMs:       dur.Milliseconds(),
 		ErrorClass:       ClassifyError(err),
+	}
+	// 供应商未返回 usage 但已知费率时，附加保守估算金额（保持 UsageStatus=unknown / CostKnown=false，
+	// 不混入 ActualCostUSD，但供预算控制器避免把未知调用静默视为零费用）。
+	if !hasUsage && pricing.Known && (estIn > 0 || estOut > 0) {
+		if estCost, ok := pricing.ComputeCost(estIn, estOut, 0); ok {
+			rec.EstimatedCostUSD = estCost
+		}
 	}
 	if err != nil {
 		rec.ErrorMsg = err.Error()
 	}
-	_ = s.UsageLedger().Record(rec, pricing)
+	recorded := s.UsageLedger().Record(rec, pricing)
+	if s.cost != nil {
+		_ = s.cost.RecordUsage(recorded)
+	}
 }
 
 // callModel 流式调用并把文本增量转成事件，聚合工具调用。
@@ -71,8 +107,18 @@ func (s *Session) callModel(ctx context.Context, req ModelRequest, turn int) (re
 	if stage == "" {
 		stage = RoleMain
 	}
+	pricing := s.resolvePricing(providerNameOf(s.cfg.Model), s.cfg.Model.Name())
+	estIn, estUSD, _ := EstimateRequestCostUSD(req, pricing)
+	overrunRisk := false
+	if s.cost != nil && estUSD > 0 {
+		overrunRisk = s.cost.NoteOverrunRisk(estUSD)
+	}
 	defer func() {
-		s.recordModelCall(stage, s.cfg.Model, res.Usage, hasUsage, now().Sub(start), retErr)
+		estOut := 0
+		if !hasUsage && res.Text != "" {
+			estOut = estimateText(res.Text)
+		}
+		s.recordModelCallWithEstimate(stage, s.cfg.Model, res.Usage, hasUsage, estIn, estOut, overrunRisk, now().Sub(start), retErr)
 	}()
 
 	callCtx, cancelCall := context.WithCancel(ctx)
@@ -132,9 +178,6 @@ func (s *Session) callModel(ctx context.Context, req ModelRequest, turn int) (re
 				OutputTokens:     d.UsageOut,
 				CacheReadTokens:  d.CacheRead,
 				CacheWriteTokens: d.CacheWrite,
-			}
-			if s.cost != nil {
-				s.cost.Add(d.UsageIn, d.UsageOut)
 			}
 			s.emit(usageEvent(turn, d.UsageIn, d.UsageOut))
 		}

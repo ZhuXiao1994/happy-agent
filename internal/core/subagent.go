@@ -17,10 +17,12 @@ type SubagentConfig struct {
 	ContextBudget int
 	// MaxDuration 是子代理的时长上限；<=0 用 defaultSubagentTimeout（5 分钟）。
 	MaxDuration time.Duration
-	// 阶段三：独立探索推理强度与共享用量账本
+	// 阶段三/v1.13-C：独立探索推理强度、共享用量账本与共享任务预算控制器
 	ReasoningEffort string
 	UsageLedger     *UsageLedger
+	Cost            *CostTracker
 	PricingFor      func(provider, model string) ModelPricing
+	SessionID       string
 	TaskID          string
 }
 
@@ -84,16 +86,22 @@ func RunExplore(ctx context.Context, cfg SubagentConfig, question string) Subage
 		ReasoningEffort: cfg.ReasoningEffort,
 		Stage:           RoleExplore,
 		UsageLedger:     cfg.UsageLedger,
+		Cost:            cfg.Cost,
 		PricingFor:      cfg.PricingFor,
-		SessionID:       cfg.TaskID,
+		SessionID:       cfg.SessionID,
+		TaskID:          cfg.TaskID,
 		// 不传 Guard：subagent 不做破甲兜底
 	})
 	res := s.Run(subCtx, question)
+	subErr := res.Err
+	if subErr == nil && res.Reason == "budget-exceeded" {
+		subErr = fmt.Errorf("探索子代理停止：%s", res.Final)
+	}
 	return SubagentResult{
 		Report: res.Final,
 		Tokens: s.History().Tokens(),
 		Turns:  res.TurnsRun,
-		Err:    res.Err,
+		Err:    subErr,
 	}
 }
 

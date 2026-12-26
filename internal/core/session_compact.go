@@ -259,8 +259,8 @@ func UpsertEvidenceAnchor(msgs []Message, brief string) []Message {
 	return Sanitize(out)
 }
 
-// recordSummaryUsage 将摘要模型消耗记入 CostTracker、会话事件流与待并入本轮的累计量（P1-04）。
-// 无论摘要成功、失败、重试还是因不够小被丢弃，只要有确认用量都必须记账。
+// recordSummaryUsage 将摘要模型消耗记入会话事件流与待并入本轮的累计量（P1-04）。
+// CostTracker 与 UsageLedger 统一由紧随其后的 recordModelCall 按摘要模型独立费率一次性记账，避免双计。
 func (s *Session) recordSummaryUsage(u Usage, known bool) {
 	if !known {
 		return
@@ -271,9 +271,6 @@ func (s *Session) recordSummaryUsage(u Usage, known bool) {
 	}
 	s.pendingCompactIn += u.InputTokens
 	s.pendingCompactOut += u.OutputTokens
-	if s.cost != nil {
-		s.cost.Add(u.InputTokens, u.OutputTokens)
-	}
 	s.emit(usageEvent(s.turn, u.InputTokens, u.OutputTokens))
 }
 
@@ -305,6 +302,9 @@ func (s *Session) compactWithSummaryChecked(ctx context.Context, retain int) (st
 
 // trySummarize 执行一次"切分 → 摘要 → 校验更小 → 替换"。成功且确实更小才改历史。
 func (s *Session) trySummarize(ctx context.Context, retain int) (string, bool) {
+	if s.cost != nil && s.cost.Exceeded() {
+		return "", false
+	}
 	sm := s.summaryModel()
 	if sm == nil {
 		return "", false
@@ -324,11 +324,23 @@ func (s *Session) trySummarize(ctx context.Context, retain int) (string, bool) {
 			}
 		}
 	}
+	estIn := tokensOf(head) + estimateText(prevSummary)
+	pricing := s.resolvePricing(providerNameOf(sm.Model), sm.Model.Name())
+	overrunRisk := false
+	if s.cost != nil && pricing.Known && estIn > 0 {
+		if estUSD, ok := pricing.ComputeCost(estIn, 0, 0); ok {
+			overrunRisk = s.cost.NoteOverrunRisk(estUSD)
+		}
+	}
 	sumStart := now()
 	sum, usage, hasUsage, err := sm.SummarizeWithUsage(ctx, prevSummary, head)
 	// 先记账再校验：即使失败、重试或因"摘要不够小"被丢弃，实际产生的 token 消耗也必须入账（P1-04 & 阶段三）。
 	s.recordSummaryUsage(usage, hasUsage)
-	s.recordModelCall(RoleSummarizer, sm.Model, usage, hasUsage, now().Sub(sumStart), err)
+	estOut := 0
+	if !hasUsage && sum != "" {
+		estOut = estimateText(sum)
+	}
+	s.recordModelCallWithEstimate(RoleSummarizer, sm.Model, usage, hasUsage, estIn, estOut, overrunRisk, now().Sub(sumStart), err)
 	if err != nil || sum == "" {
 		return "", false
 	}

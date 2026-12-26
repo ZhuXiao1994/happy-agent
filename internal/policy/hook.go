@@ -24,10 +24,13 @@ type Hook struct {
 	saved    map[string]bool   // 同一文件在本次 turn 只快照一次
 	observer func(path string) // 每次写入前通知（用于 undo 栈，docs/08 §3.4）
 
-	// bashBefore / onBashChange 支撑"Bash 改动了什么"的检测（里程碑 165）。
-	// Bash 没有快照能力（事先不知道它会改哪些文件），所以走"前后比对"。
-	bashBefore   wsFingerprint
-	onBashChange func(added, removed, modified []string, omitted int)
+	// bashBefore / onBashChange / onWorkspaceChange 支撑"Bash 改动了什么"的检测（里程碑 165 & V113-P1-01）。
+	// Bash 没有快照能力（事先不知道它会改哪些文件），所以走"前后比对"；
+	// 当扫描超限时标记 bashScanUnknown，防止静默假装工作区未变化。
+	bashBefore        wsFingerprint
+	bashScanUnknown   bool
+	onBashChange      func(added, removed, modified []string, omitted int)
+	onWorkspaceChange func(added, removed, modified []string, unknown bool, why string)
 }
 
 // SetBashChangeObserver 设置"Bash 执行后发现了文件变化"的回调。
@@ -36,6 +39,11 @@ type Hook struct {
 // 它们无法 /undo，唯一能做的是告诉用户。
 func (h *Hook) SetBashChangeObserver(f func(added, removed, modified []string, omitted int)) {
 	h.onBashChange = f
+}
+
+// SetWorkspaceChangeSink 设置工作区变更与扫描未知态回调，供证据账本及时失效旧验证（V113-P1-01）。
+func (h *Hook) SetWorkspaceChangeSink(f func(added, removed, modified []string, unknown bool, why string)) {
+	h.onWorkspaceChange = f
 }
 
 // SetObserver 设置写入前观察者。
@@ -90,6 +98,7 @@ func (h *Hook) BeforeWithCap(ctx context.Context, name string, cap tools.Capabil
 	// Bash 没有 path 参数，必须先单独处理，否则会被下面的 extractPath 短路
 	if name == "Bash" {
 		h.bashBefore = nil // 每次调用先清掉上一次的指纹
+		h.bashScanUnknown = false
 		cmd, _ := extractCommand(args)
 		if err := h.Gate.CheckCommand(ctx, cmd); err != nil {
 			return err
@@ -108,8 +117,11 @@ func (h *Hook) BeforeWithCap(ctx context.Context, name string, cap tools.Capabil
 		//
 		// 这是同一个坑的第 3 次：里程碑 83 的 MCP 检查、
 		// 以及我这一版，都是"放对了顺序但放错了分支"。
-		if h.onBashChange != nil && h.Root != "" {
+		if (h.onBashChange != nil || h.onWorkspaceChange != nil) && h.Root != "" {
 			h.bashBefore = fingerprint(h.Root)
+			if h.bashBefore == nil {
+				h.bashScanUnknown = true
+			}
 		}
 		return nil
 	}
@@ -220,17 +232,39 @@ func isEscapingPattern(pat string) bool {
 
 // After 目前无额外处理（快照已在执行前保存）。
 func (h *Hook) After(ctx context.Context, name string, args json.RawMessage, res tools.Result) {
-	// Bash 的改动检测（里程碑 165）——与是否出错无关，
-	// 失败的删除命令也可能删掉了一半。
-	if name == "Bash" && h.bashBefore != nil {
-		after := fingerprint(h.Root)
-		added, removed, modified := h.bashBefore.diff(after)
-		h.bashBefore = nil
-		if h.onBashChange != nil {
-			ka, oa := filterSignificant(added, 20)
-			kr, or := filterSignificant(removed, 20)
-			km, om := filterSignificant(modified, 20)
-			h.onBashChange(ka, kr, km, oa+or+om)
+	// Bash 的改动检测（里程碑 165 & V113-P1-01）——与是否出错无关，
+	// 失败的删除命令也可能删掉了一半；扫描超限时通过 onWorkspaceChange 报 UNKNOWN。
+	if name == "Bash" {
+		if h.bashScanUnknown {
+			h.bashScanUnknown = false
+			if h.onWorkspaceChange != nil {
+				h.onWorkspaceChange(nil, nil, nil, true, "工作区前置指纹扫描超过上限，无法确认 Bash 是否变更文件")
+			}
+		} else if h.bashBefore != nil {
+			before := h.bashBefore
+			h.bashBefore = nil
+			after := fingerprint(h.Root)
+			if after == nil {
+				if h.onWorkspaceChange != nil {
+					h.onWorkspaceChange(nil, nil, nil, true, "工作区后置指纹扫描超过上限，无法确认 Bash 是否变更文件")
+				}
+			} else {
+				added, removed, modified := before.diff(after)
+				if h.onWorkspaceChange != nil {
+					ka, _ := filterSignificant(added, len(added))
+					kr, _ := filterSignificant(removed, len(removed))
+					km, _ := filterSignificant(modified, len(modified))
+					if len(ka) > 0 || len(kr) > 0 || len(km) > 0 {
+						h.onWorkspaceChange(ka, kr, km, false, "")
+					}
+				}
+				if h.onBashChange != nil {
+					ka, oa := filterSignificant(added, 20)
+					kr, or := filterSignificant(removed, 20)
+					km, om := filterSignificant(modified, 20)
+					h.onBashChange(ka, kr, km, oa+or+om)
+				}
+			}
 		}
 	}
 

@@ -18,11 +18,17 @@ type ToolRunner interface {
 
 // ToolOutcome 是工具执行结果。
 type ToolOutcome struct {
-	Content string
-	IsError bool
-	Summary string // UI 用一句话摘要
-	// Stop 为 true 表示应终止整个 turn（用户主动中止，docs/02 T7）
-	Stop bool
+	Content          string
+	IsError          bool
+	Summary          string // UI 用一句话摘要
+	Stop             bool   // Stop 为 true 表示应终止整个 turn（用户主动中止，docs/02 T7）
+	Status           ToolExecStatus
+	Executed         bool
+	ExitCode         int
+	HasExitCode      bool
+	CWD              string
+	WorkspaceChanged bool
+	WorkspaceUnknown bool
 }
 
 // LoopConfig 是主循环的配置。
@@ -47,8 +53,9 @@ type LoopConfig struct {
 	// CompactionRetries 是单次压缩最多迭代几轮（0 => 1，即最多压 2 次）。
 	// 每轮压完重新计量，降到阈值以下即停；仍超则再压一轮，直至用尽重试。
 	CompactionRetries int
-	// SessionID 用于 guard 计数隔离。
+	// SessionID 用于对话与 guard 计数隔离；TaskID 用于任务级预算与用量归属（空时回落 SessionID）。
 	SessionID string
+	TaskID    string
 	MaxTurns  int  // 0 => 200
 	MaxTokens int  // 单次输出上限
 	PlanMode  bool // true => 只暴露只读工具
@@ -64,6 +71,7 @@ type LoopConfig struct {
 	PricingFor           func(provider, model string) ModelPricing // 按 provider/model 解析独立费率
 	JudgeModel           Model                                     // 可选：Loop 独立评审模型（nil 时复用 Model）
 	JudgeReasoningEffort string                                    // 可选：独立评审推理强度
+	WorkspaceRoot        string                                    // 可选：真实工作区根目录（绑定后用于磁盘指纹与验证失效判定）
 }
 
 // Guard 是 core 依赖的破甲接口（由 pojia.Guard 实现）。
@@ -111,12 +119,16 @@ func NewSession(cfg LoopConfig) *Session {
 	if ul == nil {
 		ul = NewUsageLedger()
 	}
+	ledger := NewEvidenceLedger()
+	if cfg.WorkspaceRoot != "" {
+		ledger.BindWorkspace(cfg.WorkspaceRoot)
+	}
 	return &Session{
 		cfg:         cfg,
 		history:     NewHistory(),
 		compactor:   NewCompactor(),
 		cost:        cfg.Cost,
-		ledger:      NewEvidenceLedger(),
+		ledger:      ledger,
 		usageLedger: ul,
 	}
 }
@@ -210,8 +222,7 @@ func (s *Session) Run(ctx context.Context, userText string) TurnResult {
 
 		// T5：累计成本超预算则停止（默认关闭，Budget<=0 时不生效）
 		if s.cost != nil && s.cost.Exceeded() {
-			r := finish("budget-exceeded",
-				fmt.Sprintf("（已达成本预算上限 $%.4f，停止）", s.cost.Budget))
+			r := finish("budget-exceeded", s.cost.StopNote())
 			s.emit(turnFinishedEvent(&r))
 			return r
 		}
@@ -224,6 +235,11 @@ func (s *Session) Run(ctx context.Context, userText string) TurnResult {
 		if ci, co, _ := s.drainCompactUsage(); ci > 0 || co > 0 {
 			turnInTokens += ci
 			turnOutTokens += co
+		}
+		if s.cost != nil && s.cost.Exceeded() {
+			r := finish("budget-exceeded", s.cost.StopNote())
+			s.emit(turnFinishedEvent(&r))
+			return r
 		}
 
 		specs := s.cfg.Tools.Specs()

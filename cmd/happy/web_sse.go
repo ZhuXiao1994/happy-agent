@@ -156,6 +156,9 @@ func webEventFromCore(e core.Event) (webEvent, bool) {
 		d := map[string]any{}
 		if e.Finished != nil {
 			d["reason"] = e.Finished.Reason
+			if e.Finished.VerifyStatus != "" {
+				d["verifyStatus"] = string(e.Finished.VerifyStatus)
+			}
 			d["turns"] = e.Finished.TurnsRun
 			d["in"] = e.Finished.InputTokens
 			d["out"] = e.Finished.OutputTokens

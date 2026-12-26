@@ -5,6 +5,7 @@ import (
 	"bufio"
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -261,6 +262,12 @@ type trashSession interface {
 	EmptyTrash() (int, error)
 }
 
+// taskResumer 是 Session 的可选扩展接口：显式恢复未完成任务检查点（严格区分于 /resume 恢复对话历史，V113-I01）。
+type taskResumer interface {
+	CheckpointSummary(prefix string) (string, error)
+	ResumeTask(ctx context.Context, prefix string, allowDrift, confirmPartial bool) (core.TurnResult, error)
+}
+
 // ModelStatusInfo 是 /model 命令的展示数据。
 type ModelStatusInfo struct {
 	Current     string   // 当前 provider 名
@@ -371,6 +378,9 @@ type REPL struct {
 
 	// consoleApproverImpl 是非备用屏下的直写审批器（惰性创建，见 approval.go）。
 	consoleApproverImpl *ConsoleApprover
+	// lastFinishedReason 记录最近一次 EvTurnFinished 已打印的停止原因，
+	// 避免复合模式（loop/goal）在后置阶段中止时漏打或重复打印停止原因。
+	lastFinishedReason string
 }
 
 // menu 调用可注入的菜单实现；未注入则用平台 selectMenu。
@@ -476,6 +486,17 @@ func New(sess Session, banner string) *REPL {
 		interactive: true,
 		out:         bufio.NewWriter(os.Stdout),
 		in:          bufio.NewReader(os.Stdin),
+	}
+}
+
+// SetIO 将 REPL 切换为非交互管道读写模式（供集成测试与管道驱动使用）。
+func (r *REPL) SetIO(in io.Reader, out io.Writer) {
+	r.interactive = false
+	if in != nil {
+		r.in = bufio.NewReader(in)
+	}
+	if out != nil {
+		r.out = bufio.NewWriter(out)
 	}
 }
 
@@ -677,41 +698,8 @@ func (r *REPL) EventSink() func(core.Event) {
 						e.Finished.InputTokens, e.Finished.OutputTokens)))
 			}
 			if e.Finished != nil {
-				switch e.Finished.Reason {
-				case "completed":
-					// 正常结束
-				case "max-turns":
-					r.emitln(style.FG(style.Warn, i18n.T("ev.stop.maxturn")))
-				case "no-progress":
-					r.emitln(style.FG(style.Warn, i18n.T("ev.stop.noprogress")))
-				case "canceled":
-					r.emitln(style.FG(style.Warn, i18n.T("ev.stop.cancelled")))
-				case "aborted":
-					r.emitln(style.FG(style.Warn, i18n.T("ev.stop.userabort")))
-				case "blocked":
-					r.emitln(style.FG(style.Warn, i18n.T("ev.stop.blocked")))
-				case "goal-timeout":
-					r.emitln(style.FG(style.Warn, i18n.T("ev.stop.goaltime")))
-				case "loop-timeout":
-					r.emitln(style.FG(style.Warn, i18n.T("ev.stop.looptime")))
-				case "turn-timeout":
-					r.emitln(style.FG(style.Warn, i18n.T("ev.stop.turnlong")))
-				case "budget-exceeded":
-					final := ""
-					if e.Finished.Final != "" {
-						final = " " + e.Finished.Final
-					}
-					r.emitln(style.FG(style.Warn, i18n.T("ev.stop.budget")+final))
-				case "content-filter":
-					r.emitln(style.FG(style.Warn, i18n.T("ev.stop.filter")))
-				case "incomplete-stop":
-					r.emitln(style.FG(style.Warn, i18n.T("ev.stop.incomplete")))
-				case "error":
-					if e.Finished.Final != "" {
-						r.emitf("\n%s\n", style.FG(style.Warn, i18n.T("ev.partial")))
-					}
-					r.emitf("\n%s\n", style.FG(style.Error, i18n.Tf("ev.error", e.Finished.Err)))
-				}
+				r.lastFinishedReason = e.Finished.Reason
+				r.emitStopReason(e.Finished)
 			}
 
 		case core.EvError:
@@ -859,6 +847,7 @@ func (r *REPL) CleanupTerminal() {
 
 // runTurn 执行一轮并把 loading/底栏收尾逻辑集中于此（备用屏与旧路径共用）。
 func (r *REPL) runTurn(ctx context.Context, text string) {
+	r.lastFinishedReason = ""
 	r.syncBarStatic()
 	r.turnStart = time.Now()
 	// 备用屏下没有逐帧 spinner（会和整屏重绘冲突），改用状态栏"⏳ 请求中…"提示。
@@ -1235,6 +1224,48 @@ func (r *REPL) handleCommand(cmd string) bool {
 		} else {
 			// 换了会话就换一屏：旧会话的文字留着会被误当成当前上下文。
 			r.afterSessionLoad(i18n.Tf("resume.done", arg))
+		}
+		r.out.Flush()
+
+	case "/resume-task":
+		tr, ok := r.Sess.(taskResumer)
+		if !ok {
+			fmt.Fprintln(r.out, style.FG(style.Warn, "当前会话不支持任务检查点恢复"))
+			r.out.Flush()
+			return true
+		}
+		var prefix string
+		allowDrift, confirmPartial, inspectOnly := false, false, false
+		for _, tok := range strings.Fields(arg) {
+			switch tok {
+			case "--allow-drift":
+				allowDrift = true
+			case "--force", "--force-resume":
+				confirmPartial = true
+			case "--status", "--inspect":
+				inspectOnly = true
+			default:
+				if prefix == "" {
+					prefix = tok
+				}
+			}
+		}
+		if inspectOnly {
+			if summary, err := tr.CheckpointSummary(prefix); err != nil {
+				fmt.Fprintf(r.out, "%s\n", style.FG(style.Error, err.Error()))
+			} else {
+				fmt.Fprintf(r.out, "%s\n", style.FG(style.Accent, summary))
+			}
+			r.out.Flush()
+			return true
+		}
+		res, err := tr.ResumeTask(context.Background(), prefix, allowDrift, confirmPartial)
+		if err != nil {
+			fmt.Fprintf(r.out, "%s\n", style.FG(style.Error, "任务恢复中止: "+err.Error()))
+		} else {
+			r.showRunNotice(res)
+			fmt.Fprintf(r.out, "%s\n", style.FG(style.Accent,
+				fmt.Sprintf("[任务恢复完成] reason=%s verify=%s", res.Reason, res.VerifyStatus)))
 		}
 		r.out.Flush()
 
@@ -3677,7 +3708,53 @@ func expandPrefix(arg string, choices []string) string {
 //
 // 这也是"多路径只改一条"的又一例：我上一轮已经因为
 // "单次任务不经过 liveSession"踩过一次，这次是反方向。
+func (r *REPL) emitStopReason(fin *core.TurnResult) {
+	if fin == nil {
+		return
+	}
+	switch fin.Reason {
+	case "", "completed":
+		// 正常结束
+	case "max-turns":
+		r.emitln(style.FG(style.Warn, i18n.T("ev.stop.maxturn")))
+	case "no-progress":
+		r.emitln(style.FG(style.Warn, i18n.T("ev.stop.noprogress")))
+	case "canceled":
+		r.emitln(style.FG(style.Warn, i18n.T("ev.stop.cancelled")))
+	case "aborted":
+		r.emitln(style.FG(style.Warn, i18n.T("ev.stop.userabort")))
+	case "blocked":
+		r.emitln(style.FG(style.Warn, i18n.T("ev.stop.blocked")))
+	case "goal-timeout":
+		r.emitln(style.FG(style.Warn, i18n.T("ev.stop.goaltime")))
+	case "loop-timeout":
+		r.emitln(style.FG(style.Warn, i18n.T("ev.stop.looptime")))
+	case "check-timeout":
+		r.emitln(style.FG(style.Warn, i18n.T("ev.stop.checktime")))
+	case "turn-timeout":
+		r.emitln(style.FG(style.Warn, i18n.T("ev.stop.turnlong")))
+	case "budget-exceeded":
+		final := ""
+		if fin.Final != "" {
+			final = " " + fin.Final
+		}
+		r.emitln(style.FG(style.Warn, i18n.T("ev.stop.budget")+final))
+	case "content-filter":
+		r.emitln(style.FG(style.Warn, i18n.T("ev.stop.filter")))
+	case "incomplete-stop":
+		r.emitln(style.FG(style.Warn, i18n.T("ev.stop.incomplete")))
+	case "error":
+		if fin.Final != "" {
+			r.emitf("\n%s\n", style.FG(style.Warn, i18n.T("ev.partial")))
+		}
+		r.emitf("\n%s\n", style.FG(style.Error, i18n.Tf("ev.error", fin.Err)))
+	}
+}
+
 func (r *REPL) showRunNotice(res core.TurnResult) {
+	if res.Reason != "" && res.Reason != "completed" && res.Reason != r.lastFinishedReason {
+		r.emitStopReason(&res)
+	}
 	idx := strings.Index(res.Final, core.BashChangeHeader)
 	if idx < 0 {
 		return
