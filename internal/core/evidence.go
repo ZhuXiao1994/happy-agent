@@ -204,6 +204,20 @@ func (s *Session) SetLedger(l *EvidenceLedger) {
 	s.ledger = l
 }
 
+// SyncRestoredWorkspaceWithExpected 与 SyncRestoredWorkspace 相同，但在账本自身缺少保存指纹时
+// 回退使用检查点记录的 expectedFP 进行漂移校验，避免旧 PASS 绕过 STALE 失效判定。
+func (l *EvidenceLedger) SyncRestoredWorkspaceWithExpected(root, expectedFP string) (drifted bool, unknown bool, why string) {
+	if l == nil {
+		return false, false, ""
+	}
+	l.mu.Lock()
+	if l.checkpoint.WorkspaceFingerprint == "" && strings.TrimSpace(expectedFP) != "" {
+		l.checkpoint.WorkspaceFingerprint = strings.TrimSpace(expectedFP)
+	}
+	l.mu.Unlock()
+	return l.SyncRestoredWorkspace(root)
+}
+
 // SyncRestoredWorkspace 在从磁盘恢复历史证据账本后绑定真实工作区并核对磁盘指纹：
 // 若工作区无法扫描则标 UNKNOWN；若磁盘指纹相对落盘时发生漂移则推进 CandidateVersion 使旧 PASS 立刻标 STALE。
 func (l *EvidenceLedger) SyncRestoredWorkspace(root string) (drifted bool, unknown bool, why string) {

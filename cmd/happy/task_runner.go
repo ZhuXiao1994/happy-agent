@@ -123,12 +123,19 @@ func inspectCheckpoint(path, wsRoot string) (checkpointStatus, error) {
 				st.WorkspaceUnknown = true
 				st.CanAutoResume = false
 				warns = append(warns, "检查点保存时工作区状态未知，需复核并重新验证")
+			} else if cp.WorkspaceFingerprint == "" && cp.Stage == core.StageCompleted && cp.VerifyStatus == core.VerifyPass {
+				st.WorkspaceUnknown = true
+				st.CanAutoResume = false
+				warns = append(warns, "检查点缺少工作区指纹（旧 schema），无法确认磁盘未变化，不能直接复用旧 PASS")
 			} else if cp.WorkspaceFingerprint != "" && curWS.Fingerprint != cp.WorkspaceFingerprint {
 				st.WorkspaceDrifted = true
 				st.CanAutoResume = false
 				warns = append(warns, fmt.Sprintf("工作区指纹已变化(%s → %s)，需复核或重新验证", cp.WorkspaceFingerprint, curWS.Fingerprint))
 			}
 		}
+	}
+	if (st.WorkspaceDrifted || st.WorkspaceUnknown) && cp.Stage == core.StageCompleted && cp.VerifyStatus == core.VerifyPass {
+		warns = append(warns, "旧 PASS 结论已失效；即使指定 --allow-drift 也仅允许重新验证，绝不复用旧结论")
 	}
 	st.Warning = strings.Join(warns, "；")
 	return st, nil
