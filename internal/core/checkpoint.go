@@ -25,6 +25,11 @@ type ResumableTaskConfig struct {
 	Objective             string
 	Focus                 string
 	Acceptance            []string
+	Constraints           []string
+	ReviseObjective       string
+	AddAcceptance         []string
+	AddConstraints        []string
+	RevisionReason        string
 	Check                 *CheckSpec
 	CheckRunner           CheckRunner
 	CriticTools           ToolRunner
@@ -56,6 +61,7 @@ func (s *Session) RunResumableTask(ctx context.Context, cfg ResumableTaskConfig)
 		Objective:     cfg.Objective,
 		Focus:         cfg.Focus,
 		Acceptance:    append([]string(nil), cfg.Acceptance...),
+		Constraints:   append([]string(nil), cfg.Constraints...),
 		Check:         cfg.Check,
 		Stage:         StageAwaitingModel,
 		Round:         1,
@@ -88,7 +94,7 @@ func (s *Session) RunResumableTask(ctx context.Context, cfg ResumableTaskConfig)
 	priorElapsedMs := int64(0)
 	runStart := now()
 	var effMaxDur time.Duration
-	wsUnknown, wsDrifted, wsMissingFP, evidenceIntact := false, false, false, true
+	wsUnknown, wsDrifted, wsMissingFP, evidenceIntact, goalRevised := false, false, false, true, false
 
 	if resuming {
 		cp = *cfg.ResumeFrom
@@ -281,26 +287,66 @@ func (s *Session) RunResumableTask(ctx context.Context, cfg ResumableTaskConfig)
 				s.ledger = restoredLedger
 			}
 		}
+		// 若调用方显式提供了用户目标修订，递增契约版本并立即废止旧 PASS 与旧验证缓存（M10）。
+		s.Ledger().SetTaskSpec(TaskSpec{
+			OriginalPrompt:  cp.UserPrompt,
+			Objective:       cp.Objective,
+			ContractVersion: cp.ContractVersion,
+			Acceptance:      cp.Acceptance,
+			Constraints:     cp.Constraints,
+			Revisions:       cp.GoalRevisions,
+		})
+		if strings.TrimSpace(cfg.ReviseObjective) != "" || len(cfg.AddAcceptance) > 0 || len(cfg.AddConstraints) > 0 {
+			prevVer := s.Ledger().Snapshot().Spec.ContractVersion
+			newVer := s.Ledger().ReviseTaskSpec(cfg.RevisionReason, cfg.ReviseObjective, cfg.AddAcceptance, cfg.AddConstraints)
+			if newVer > prevVer {
+				goalRevised = true
+				spec := s.Ledger().Snapshot().Spec
+				cp.Acceptance = append([]string(nil), spec.Acceptance...)
+				cp.Constraints = append([]string(nil), spec.Constraints...)
+				cp.ContractVersion = spec.ContractVersion
+				cp.GoalRevisions = append([]GoalRevision(nil), spec.Revisions...)
+				cp.VerifyStatus = VerifyUnknown
+				cp.VerifiedVersion = ""
+				cp.VerifiedContractVersion = 0
+				cp.LastPassedCheck = nil
+				cp.GoalStatus = ""
+				cp.GoalEvidence = ""
+				cp.GoalRound = 0
+				cp.GoalCandidateVersion = ""
+				if cp.Stage == StageCompleted || completedSet[fmt.Sprintf("round-%d:execute", cp.Round)] {
+					cp.Round++
+					if cp.Round > cp.MaxRounds {
+						cp.MaxRounds = cp.Round
+					}
+				}
+				cp.Stage = StageAwaitingModel
+				cp.StopReason = ""
+				cp.NextPrompt = buildGoalRevisionPrompt(spec)
+			}
+		}
 		s.RestoreReviewHistory(cp.Reviews)
 		// 检查证据完整性：最新验证记录若已 STALE/UNKNOWN，则不能复用旧 PASS
-		evidenceIntact = !evDrifted && !evUnknown && !cp.Evidence.Checkpoint.WorkspaceUnknown
+		evidenceIntact = !evDrifted && !evUnknown && !goalRevised && !cp.Evidence.Checkpoint.WorkspaceUnknown
 		if vals := s.Ledger().Snapshot().Validations; len(vals) > 0 {
 			if s.Ledger().ValidationFreshness(vals[len(vals)-1]) != "CURRENT" {
 				evidenceIntact = false
 			}
 		}
+		contractIntact := cp.ContractVersion <= 1 || cp.VerifiedContractVersion == cp.ContractVersion
 
-		// 若已完成且工作区与证据完全一致（未漂移、非未知、不缺指纹），幂等返回旧 PASS
+		// 若已完成且工作区、契约版本与证据完全一致（未漂移、非未知、不缺指纹、未修订目标），幂等返回旧 PASS
 		if cp.Stage == StageCompleted && cp.VerifyStatus == VerifyPass {
-			if !wsUnknown && !wsDrifted && !wsMissingFP && evidenceIntact {
+			if !wsUnknown && !wsDrifted && !wsMissingFP && evidenceIntact && contractIntact && !goalRevised {
 				r := newTurnResult("completed", cp.Round, cp.TokensIn, cp.TokensOut)
 				r.VerifyStatus = VerifyPass
 				r.Final = cp.BestCandidate
 				return r, cp, nil
 			}
-			// 漂移/未知/缺指纹/证据失效：立即废止旧 PASS、旧判据与旧校验缓存
+			// 漂移/未知/缺指纹/证据失效/目标修订：立即废止旧 PASS、旧判据与旧校验缓存
 			cp.VerifyStatus = VerifyUnknown
 			cp.VerifiedVersion = ""
+			cp.VerifiedContractVersion = 0
 			cp.LastPassedCheck = nil
 			cp.GoalStatus = ""
 			cp.GoalEvidence = ""
@@ -356,13 +402,24 @@ func (s *Session) RunResumableTask(ctx context.Context, cfg ResumableTaskConfig)
 	}
 	cp.WorkspaceRoot = wsRoot
 
-	// 同步任务规格进证据账本
+	// 同步任务规格进证据账本，并确保首次落盘前已固化默认 R1 与契约版本（M05）。
+	if strings.TrimSpace(cp.Objective) == "" && strings.TrimSpace(cp.UserPrompt) != "" {
+		cp.Objective = strings.TrimSpace(cp.UserPrompt)
+	}
 	s.Ledger().SetTaskSpec(TaskSpec{
-		OriginalPrompt: cp.UserPrompt,
-		Acceptance:     cp.Acceptance,
+		OriginalPrompt:  cp.UserPrompt,
+		Objective:       cp.Objective,
+		ContractVersion: cp.ContractVersion,
+		Acceptance:      cp.Acceptance,
+		Constraints:     cp.Constraints,
+		Revisions:       cp.GoalRevisions,
 	})
-	if cp.Objective != "" {
-		s.Ledger().AddAcceptance(cp.Objective)
+	if specSnap := s.Ledger().Snapshot().Spec; specSnap.ContractVersion > 0 {
+		cp.Objective = specSnap.Objective
+		cp.Acceptance = append([]string(nil), specSnap.Acceptance...)
+		cp.Constraints = append([]string(nil), specSnap.Constraints...)
+		cp.ContractVersion = specSnap.ContractVersion
+		cp.GoalRevisions = append([]GoalRevision(nil), specSnap.Revisions...)
 	}
 
 	collectFiles := func() []string {
@@ -492,6 +549,7 @@ func (s *Session) RunResumableTask(ctx context.Context, cfg ResumableTaskConfig)
 					Round:                round,
 					Command:              spec.Command,
 					CodeVersion:          cr.CodeVersion,
+					ContractVersion:      cp.ContractVersion,
 					WorkspaceFingerprint: cr.WorkspaceFingerprint,
 					RetryPolicy:          pol,
 					FinishedAt:           now(),
@@ -724,12 +782,13 @@ func (s *Session) RunResumableTask(ctx context.Context, cfg ResumableTaskConfig)
 				}))
 			}
 			curSnap := s.Ledger().Snapshot().Checkpoint
-			canReusePassed := !wsDrifted && !wsUnknown && !wsMissingFP && evidenceIntact &&
+			canReusePassed := !wsDrifted && !wsUnknown && !wsMissingFP && !goalRevised && evidenceIntact &&
 				cp.LastPassedCheck != nil &&
 				cp.LastPassedCheck.Round == round &&
 				cp.LastPassedCheck.Command == cp.Check.Command &&
 				cp.LastPassedCheck.CodeVersion != "" &&
 				cp.LastPassedCheck.CodeVersion == curSnap.CandidateVersion &&
+				(cp.LastPassedCheck.ContractVersion == 0 || cp.LastPassedCheck.ContractVersion == cp.ContractVersion) &&
 				cp.LastPassedCheck.WorkspaceFingerprint != "" &&
 				cp.LastPassedCheck.WorkspaceFingerprint == curSnap.WorkspaceFingerprint
 			var cr CheckResult
@@ -998,6 +1057,7 @@ func (s *Session) RunResumableTask(ctx context.Context, cfg ResumableTaskConfig)
 					Verdict: string(VerifyPass), Verified: true, Summary: summary,
 				}))
 				cp.VerifiedVersion = curVer
+				cp.VerifiedContractVersion = cp.ContractVersion
 				pErr := persist(StageCompleted, "completed", VerifyPass)
 				r := newTurnResult("completed", totalTurns, cp.TokensIn, cp.TokensOut)
 				r.VerifyStatus = VerifyPass
@@ -1059,6 +1119,7 @@ func (s *Session) RunResumableTask(ctx context.Context, cfg ResumableTaskConfig)
 		// 仅程序化 check（goal + check）且 check 通过 → 必须同时核验 Goal 判据！
 		if needCheck && checkRes != nil && checkRes.Passed {
 			if !isGoalFlow {
+				cp.VerifiedContractVersion = cp.ContractVersion
 				pErr := persist(StageCompleted, "completed", VerifyPass)
 				r := newTurnResult("completed", totalTurns, cp.TokensIn, cp.TokensOut)
 				r.VerifyStatus = VerifyPass
@@ -1071,6 +1132,7 @@ func (s *Session) RunResumableTask(ctx context.Context, cfg ResumableTaskConfig)
 			}
 			switch goalStatus {
 			case "met":
+				cp.VerifiedContractVersion = cp.ContractVersion
 				pErr := persist(StageCompleted, "completed", VerifyPass)
 				r := newTurnResult("completed", totalTurns, cp.TokensIn, cp.TokensOut)
 				r.VerifyStatus = VerifyPass
@@ -1141,6 +1203,7 @@ func (s *Session) RunResumableTask(ctx context.Context, cfg ResumableTaskConfig)
 					s.UsageLedger().SetTaskVerifyStatus(cp.TaskID, VerifyUnknown)
 					return r, cp, pErr
 				}
+				cp.VerifiedContractVersion = cp.ContractVersion
 				pErr := persist(StageCompleted, "completed", VerifyPass)
 				r := newTurnResult("completed", totalTurns, cp.TokensIn, cp.TokensOut)
 				r.VerifyStatus = VerifyPass

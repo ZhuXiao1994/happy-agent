@@ -280,6 +280,12 @@ type iterativeTaskOptions struct {
 	UserPrompt            string
 	Objective             string
 	Focus                 string
+	Acceptance            []string
+	Constraints           []string
+	ReviseObjective       string
+	AddAcceptance         []string
+	AddConstraints        []string
+	RevisionReason        string
 	Check                 *core.CheckSpec
 	CriticTools           core.ToolRunner
 	MaxRounds             int
@@ -323,6 +329,12 @@ func runIterativeTask(ctx context.Context, sess *core.Session, opts iterativeTas
 		UserPrompt:            opts.UserPrompt,
 		Objective:             opts.Objective,
 		Focus:                 opts.Focus,
+		Acceptance:            opts.Acceptance,
+		Constraints:           opts.Constraints,
+		ReviseObjective:       opts.ReviseObjective,
+		AddAcceptance:         opts.AddAcceptance,
+		AddConstraints:        opts.AddConstraints,
+		RevisionReason:        opts.RevisionReason,
 		Check:                 opts.Check,
 		CriticTools:           opts.CriticTools,
 		MaxRounds:             opts.MaxRounds,

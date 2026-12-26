@@ -539,15 +539,24 @@ func (h *webHost) handleCheckpointGet(w http.ResponseWriter, r *http.Request) {
 
 func (h *webHost) handleCheckpointResume(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Prefix            string `json:"prefix"`
-		AllowDrift        bool   `json:"allowDrift"`
-		ConfirmPartial    bool   `json:"confirmPartial"`
-		ConfirmCheckRetry bool   `json:"confirmCheckRetry"`
+		Prefix            string   `json:"prefix"`
+		AllowDrift        bool     `json:"allowDrift"`
+		ConfirmPartial    bool     `json:"confirmPartial"`
+		ConfirmCheckRetry bool     `json:"confirmCheckRetry"`
+		ReviseObjective   string   `json:"reviseObjective"`
+		AddAcceptance     []string `json:"addAcceptance"`
+		AddConstraints    []string `json:"addConstraints"`
+		RevisionReason    string   `json:"revisionReason"`
 	}
 	if !readJSON(w, r, &req) {
 		return
 	}
-	res, err := h.live.ResumeTaskWithOptions(h.baseCtx, req.Prefix, req.AllowDrift, req.ConfirmPartial, req.ConfirmCheckRetry)
+	res, err := h.live.ResumeTaskWithRevision(h.baseCtx, req.Prefix, req.AllowDrift, req.ConfirmPartial, req.ConfirmCheckRetry, GoalRevisionOptions{
+		ReviseObjective: req.ReviseObjective,
+		AddAcceptance:   req.AddAcceptance,
+		AddConstraints:  req.AddConstraints,
+		RevisionReason:  req.RevisionReason,
+	})
 	if err != nil {
 		writeJSON(w, http.StatusConflict, map[string]any{
 			"ok":     false,

@@ -1247,6 +1247,7 @@ func run(args []string) int {
 				Boundary:         boundaryArg,
 				ApprovalOverride: approvalOverride,
 				UserPrompt:       single,
+				Objective:        single,
 				Check:            checkSpec,
 				CriticTools:      criticTools,
 				MaxRounds:        cfg.LoopMaxRounds,

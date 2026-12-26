@@ -27,9 +27,13 @@ const (
 
 // TaskSpec 保存原始任务目标、验收项与用户不可变约束（压缩时永不丢弃）。
 type TaskSpec struct {
-	OriginalPrompt string   `json:"original_prompt"`
-	Acceptance     []string `json:"acceptance,omitempty"`
-	Constraints    []string `json:"constraints,omitempty"`
+	OriginalPrompt  string           `json:"original_prompt"`
+	Objective       string           `json:"objective,omitempty"`
+	ContractVersion int              `json:"contract_version,omitempty"`
+	Acceptance      []string         `json:"acceptance,omitempty"`
+	AcceptanceItems []AcceptanceItem `json:"acceptance_items,omitempty"`
+	Constraints     []string         `json:"constraints,omitempty"`
+	Revisions       []GoalRevision   `json:"revisions,omitempty"`
 }
 
 // FileEvidence 记录跨模块文件的读取/修改版本轨迹。
@@ -54,6 +58,7 @@ type ValidationEvidence struct {
 	ExplicitCheck        bool      `json:"explicit_check,omitempty"`
 	Summary              string    `json:"summary"`
 	CodeVersion          string    `json:"code_version"`
+	ContractVersion      int       `json:"contract_version,omitempty"`
 	WorkspaceFingerprint string    `json:"workspace_fingerprint,omitempty"`
 	LogRef               string    `json:"log_ref,omitempty"`
 	Turn                 int       `json:"turn"`
@@ -83,6 +88,7 @@ type PendingWorkItem struct {
 type TaskCheckpoint struct {
 	Phase                string  `json:"phase"`
 	CandidateVersion     string  `json:"candidate_version"`
+	ContractVersion      int     `json:"contract_version,omitempty"`
 	WorkspaceFingerprint string  `json:"workspace_fingerprint,omitempty"`
 	WorkspaceUnknown     bool    `json:"workspace_unknown,omitempty"`
 	WorkspaceUnknownWhy  string  `json:"workspace_unknown_why,omitempty"`
@@ -469,6 +475,9 @@ func (l *EvidenceLedger) RecordValidation(v ValidationEvidence, rawLog string) V
 	if v.WorkspaceFingerprint == "" {
 		v.WorkspaceFingerprint = l.checkpoint.WorkspaceFingerprint
 	}
+	if v.ContractVersion <= 0 && l.spec.ContractVersion > 0 {
+		v.ContractVersion = l.spec.ContractVersion
+	}
 	l.validations = append(l.validations, v)
 	if len(l.validations) > 20 {
 		l.validations = l.validations[len(l.validations)-20:]
@@ -499,25 +508,62 @@ func validationFreshnessFor(cp TaskCheckpoint, v ValidationEvidence) string {
 	if cp.WorkspaceFingerprint != "" && v.WorkspaceFingerprint != "" && v.WorkspaceFingerprint != cp.WorkspaceFingerprint {
 		return "STALE"
 	}
+	if cp.ContractVersion > 0 && v.ContractVersion > 0 && v.ContractVersion != cp.ContractVersion {
+		return "STALE"
+	}
 	return "CURRENT"
 }
 
-// SetTaskSpec 显式设置任务规格（原始目标、验收项与不可变约束）。
+// SetTaskSpec 显式设置任务规格（原始目标、验收项与不可变约束），自动规范化并确保默认 R1。
 func (l *EvidenceLedger) SetTaskSpec(spec TaskSpec) {
 	if l == nil {
 		return
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	merged := l.spec
 	if strings.TrimSpace(spec.OriginalPrompt) != "" {
-		l.spec.OriginalPrompt = strings.TrimSpace(spec.OriginalPrompt)
+		merged.OriginalPrompt = strings.TrimSpace(spec.OriginalPrompt)
+	}
+	if strings.TrimSpace(spec.Objective) != "" {
+		merged.Objective = strings.TrimSpace(spec.Objective)
+	}
+	if spec.ContractVersion > merged.ContractVersion {
+		merged.ContractVersion = spec.ContractVersion
 	}
 	for _, a := range spec.Acceptance {
-		l.spec.Acceptance = appendUniqueTrimmed(l.spec.Acceptance, a)
+		merged.Acceptance = appendUniqueTrimmed(merged.Acceptance, a)
+	}
+	for _, it := range spec.AcceptanceItems {
+		merged.AcceptanceItems = append(merged.AcceptanceItems, it)
 	}
 	for _, c := range spec.Constraints {
-		l.spec.Constraints = appendUniqueTrimmed(l.spec.Constraints, c)
+		merged.Constraints = appendUniqueTrimmed(merged.Constraints, c)
 	}
+	if len(spec.Revisions) > len(merged.Revisions) {
+		merged.Revisions = append([]GoalRevision(nil), spec.Revisions...)
+	}
+	l.spec = NormalizeTaskSpec(merged)
+	if l.spec.ContractVersion > 0 {
+		l.checkpoint.ContractVersion = l.spec.ContractVersion
+	}
+}
+
+// ReviseTaskSpec 显式修订任务目标（追加必达验收项/约束、递增契约版本并使旧验证失效）。
+func (l *EvidenceLedger) ReviseTaskSpec(reason, amendObjective string, addAcceptance, addConstraints []string) int {
+	if l == nil {
+		return 0
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	updated, changed := ApplyGoalRevision(l.spec, reason, amendObjective, addAcceptance, addConstraints)
+	if !changed {
+		return l.spec.ContractVersion
+	}
+	l.spec = updated
+	l.checkpoint.ContractVersion = updated.ContractVersion
+	l.advanceCodeVersionLocked()
+	return updated.ContractVersion
 }
 
 // CaptureUserPrompt 首次收到非合成真人消息时锁定原始任务目标，并自动抽取明显约束与验收项。
@@ -758,6 +804,7 @@ func (l *EvidenceLedger) RecordTool(turn int, call ToolCall, out ToolOutcome) {
 			Passed:               !out.IsError,
 			Summary:              summarizeValidationOutput(out.Content, out.IsError),
 			CodeVersion:          ver,
+			ContractVersion:      l.spec.ContractVersion,
 			WorkspaceFingerprint: fp,
 			LogRef:               ref,
 			Turn:                 turn,
@@ -828,9 +875,13 @@ func (l *EvidenceLedger) Snapshot() EvidenceSnapshot {
 	defer l.mu.RUnlock()
 	snap := EvidenceSnapshot{
 		Spec: TaskSpec{
-			OriginalPrompt: l.spec.OriginalPrompt,
-			Acceptance:     append([]string(nil), l.spec.Acceptance...),
-			Constraints:    append([]string(nil), l.spec.Constraints...),
+			OriginalPrompt:  l.spec.OriginalPrompt,
+			Objective:       l.spec.Objective,
+			ContractVersion: l.spec.ContractVersion,
+			Acceptance:      append([]string(nil), l.spec.Acceptance...),
+			AcceptanceItems: append([]AcceptanceItem(nil), l.spec.AcceptanceItems...),
+			Constraints:     append([]string(nil), l.spec.Constraints...),
+			Revisions:       append([]GoalRevision(nil), l.spec.Revisions...),
 		},
 		Validations: append([]ValidationEvidence(nil), l.validations...),
 		Decisions:   append([]DecisionEvidence(nil), l.decisions...),
@@ -922,14 +973,43 @@ func (l *EvidenceLedger) RenderBrief(maxBytes int) string {
 	var coreSec strings.Builder
 	coreSec.WriteString("<task_evidence>\n")
 	coreSec.WriteString("## TaskSpec（不可因压缩丢失）\n")
+	if snap.Spec.ContractVersion > 0 {
+		fmt.Fprintf(&coreSec, "- 契约版本: v%d\n", snap.Spec.ContractVersion)
+	}
 	if snap.Spec.OriginalPrompt != "" {
 		coreSec.WriteString("- 原始目标: " + snap.Spec.OriginalPrompt + "\n")
 	}
-	for _, a := range snap.Spec.Acceptance {
-		coreSec.WriteString("- 验收项: " + a + "\n")
+	if len(snap.Spec.AcceptanceItems) > 0 {
+		for _, it := range snap.Spec.AcceptanceItems {
+			line := fmt.Sprintf("- 验收项 %s: %s", it.ID, it.Text)
+			if it.EvidenceRef != "" {
+				line += " [evidence:" + it.EvidenceRef + "]"
+			}
+			coreSec.WriteString(line + "\n")
+		}
+	} else {
+		for _, a := range snap.Spec.Acceptance {
+			coreSec.WriteString("- 验收项: " + a + "\n")
+		}
 	}
-	for _, c := range snap.Spec.Constraints {
-		coreSec.WriteString("- 不可变约束: " + c + "\n")
+	for i, c := range snap.Spec.Constraints {
+		fmt.Fprintf(&coreSec, "- 不可变约束 C%d: %s\n", i+1, c)
+	}
+	for _, rev := range snap.Spec.Revisions {
+		parts := []string{}
+		if rev.Reason != "" {
+			parts = append(parts, rev.Reason)
+		}
+		if rev.AmendedObjective != "" {
+			parts = append(parts, "补充目标: "+rev.AmendedObjective)
+		}
+		if len(rev.AddedAcceptance) > 0 {
+			parts = append(parts, "新增验收: "+strings.Join(rev.AddedAcceptance, "; "))
+		}
+		if len(rev.AddedConstraints) > 0 {
+			parts = append(parts, "新增约束: "+strings.Join(rev.AddedConstraints, "; "))
+		}
+		fmt.Fprintf(&coreSec, "- 变更 v%d: %s\n", rev.Version, strings.Join(parts, " | "))
 	}
 
 	var rest strings.Builder

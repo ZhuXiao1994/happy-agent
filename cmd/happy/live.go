@@ -390,6 +390,7 @@ func (l *liveSession) Run(ctx context.Context, text string) core.TurnResult {
 			Boundary:         boundary,
 			ApprovalOverride: effApp,
 			UserPrompt:       text,
+			Objective:        text,
 			Focus:            focus,
 			Check:            checkSpec,
 			CriticTools:      criticTools,
@@ -1270,7 +1271,20 @@ func (l *liveSession) ResumeTask(ctx context.Context, prefix string, allowDrift,
 }
 
 // ResumeTaskWithOptions 允许显式分别控制是否允许漂移、确认半完成写操作重试与确认中断 check 重跑（V113.2）。
+// GoalRevisionOptions 描述恢复任务时来自用户的显式目标修订（可选）。
+type GoalRevisionOptions struct {
+	ReviseObjective string
+	AddAcceptance   []string
+	AddConstraints  []string
+	RevisionReason  string
+}
+
 func (l *liveSession) ResumeTaskWithOptions(ctx context.Context, prefix string, allowDrift, confirmPartial, confirmCheckRetry bool) (core.TurnResult, error) {
+	return l.ResumeTaskWithRevision(ctx, prefix, allowDrift, confirmPartial, confirmCheckRetry, GoalRevisionOptions{})
+}
+
+// ResumeTaskWithRevision 在恢复检查点时同时支持显式修订任务目标/追加必达项/约束，递增契约版本并废止旧 PASS。
+func (l *liveSession) ResumeTaskWithRevision(ctx context.Context, prefix string, allowDrift, confirmPartial, confirmCheckRetry bool, rev GoalRevisionOptions) (core.TurnResult, error) {
 	l.mu.Lock()
 	st := l.store
 	s := l.sess
@@ -1389,6 +1403,10 @@ func (l *liveSession) ResumeTaskWithOptions(ctx context.Context, prefix string, 
 		AllowWorkspaceDrift:   allowDrift,
 		ConfirmPartialRetry:   confirmPartial,
 		ConfirmCheckRetry:     confirmCheckRetry,
+		ReviseObjective:       rev.ReviseObjective,
+		AddAcceptance:         rev.AddAcceptance,
+		AddConstraints:        rev.AddConstraints,
+		RevisionReason:        rev.RevisionReason,
 		RecoveredUsageRecords: billingRecs,
 		BillingLoadErr:        billingErr,
 		OnStagePersist: func(stage core.TaskStage, _ core.DurableCheckpoint) {
