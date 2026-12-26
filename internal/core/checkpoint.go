@@ -1,339 +1,22 @@
 package core
 
-// 本文件实现阶段四 & V113-I01 的可恢复任务检查点（DurableCheckpoint）与 Goal/Loop 共用迭代调度引擎：
-//   - 在等待模型、写文件、运行验证、审稿四个阶段边界原子落盘（含 Sync，适配 Windows 文件替换语义）；
-//   - 持久化任务 ID、会话 ID、工作区根、执行档位、目标、验收项、候选版本、真实磁盘字节指纹与哈希、
-//     半完成不可逆写入标记、预算消耗、证据账本、审稿历史、验证状态与停止原因；
-//   - 恢复前校验工作区路径、真实工作区变更/未知态与半完成写入：发现漂移/未知/持久化失败或未确认的半完成写入时，
-//     立即拒绝静默恢复并明确提示需人工复核或显式确认。
+// 本文件实现阶段四 & V113-I01 / V113.2 的 Goal/Loop 共用可恢复任务调度引擎：
+//   - 在等待模型、写文件、运行验证、审稿四个阶段边界原子落盘（数据结构与持久化见 checkpoint_persist.go）；
+//   - 执行非只读工具前 fail-closed 持久化 InFlightToolOp，落盘失败绝不启动工具；
+//   - 恢复时将检查点预算与 UsageLedger / 持久化 billing 严格按 TaskID+SessionID+CallID 对账；
+//   - 执行程序化 check 前记录 InFlightCheck 与重试策略（repeatable / manual-confirm），
+//     非已知可重复命令中断后未显式确认绝不盲重跑。
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
-	"path/filepath"
-	"sort"
 	"strings"
 	"time"
 )
 
-// TaskStage 精确标识可恢复任务中断/推进所处的阶段。
-type TaskStage string
-
-const (
-	StageAwaitingModel TaskStage = "awaiting_model"
-	StageWritingFiles  TaskStage = "writing_files"
-	StageRunningCheck  TaskStage = "running_check"
-	StageJudging       TaskStage = "judging"
-	StageCompleted     TaskStage = "completed"
-	StageInterrupted   TaskStage = "interrupted"
-)
-
-// InFlightToolOp 记录在真实执行前已落盘的在途非只读工具调用（用于进程被强杀后防止盲重试，V113.1）。
-type InFlightToolOp struct {
-	Round     int       `json:"round"`
-	CallID    string    `json:"call_id,omitempty"`
-	ToolName  string    `json:"tool_name"`
-	StartedAt time.Time `json:"started_at"`
-}
-
-// DurableCheckpoint 是可落盘、可校验、可恢复的完整任务检查点。
-type DurableCheckpoint struct {
-	TaskID               string              `json:"task_id"`
-	SessionID            string              `json:"session_id,omitempty"`
-	WorkspaceRoot        string              `json:"workspace_root,omitempty"`
-	Profile              ExecutionProfile    `json:"profile"`
-	UserPrompt           string              `json:"user_prompt"`
-	Objective            string              `json:"objective,omitempty"`
-	Focus                string              `json:"focus,omitempty"`
-	Acceptance           []string            `json:"acceptance,omitempty"`
-	Check                *CheckSpec          `json:"check,omitempty"`
-	Stage                TaskStage           `json:"stage"`
-	Round                int                 `json:"round"`
-	MaxRounds            int                 `json:"max_rounds"`
-	StopReason           string              `json:"stop_reason,omitempty"`
-	VerifyStatus         VerifyStatus        `json:"verify_status,omitempty"`
-	GoalStatus           string              `json:"goal_status,omitempty"` // "met" | "not_met" | "blocked" | "unknown"
-	GoalEvidence         string              `json:"goal_evidence,omitempty"`
-	GoalRound            int                 `json:"goal_round,omitempty"`
-	GoalCandidateVersion string              `json:"goal_candidate_version,omitempty"`
-	BestCandidate        string              `json:"best_candidate,omitempty"`
-	PrevCandidate        string              `json:"prev_candidate,omitempty"`
-	CandidateVersion     string              `json:"candidate_version,omitempty"`
-	VerifiedVersion      string              `json:"verified_version,omitempty"`
-	WorkspaceFingerprint string              `json:"workspace_fingerprint,omitempty"`
-	WorkspaceUnknown     bool                `json:"workspace_unknown,omitempty"`
-	WorkspaceHashes      map[string]string   `json:"workspace_hashes,omitempty"`
-	CompletedOps         []string            `json:"completed_ops,omitempty"`
-	PartialMutations     []string            `json:"partial_mutations,omitempty"`
-	InFlightOp           *InFlightToolOp     `json:"in_flight_op,omitempty"`
-	NextPrompt           string              `json:"next_prompt,omitempty"`
-	BudgetUSD            float64             `json:"budget_usd,omitempty"`
-	SpentUSD             float64             `json:"spent_usd,omitempty"`
-	EstimatedSpentUSD    float64             `json:"estimated_spent_usd,omitempty"`
-	UnknownUsageCalls    int                 `json:"unknown_usage_calls,omitempty"`
-	UnknownCostCalls     int                 `json:"unknown_cost_calls,omitempty"`
-	UnknownBudgetPolicy  UnknownBudgetPolicy `json:"unknown_budget_policy,omitempty"`
-	BudgetCallIDs        []string            `json:"budget_call_ids,omitempty"`
-	MaxDurationMs        int64               `json:"max_duration_ms,omitempty"`
-	ElapsedMs            int64               `json:"elapsed_ms,omitempty"`
-	TokensIn             int                 `json:"tokens_in"`
-	TokensOut            int                 `json:"tokens_out"`
-	Evidence             EvidenceSnapshot    `json:"evidence"`
-	Reviews              []LoopReviewRecord  `json:"reviews,omitempty"`
-	UpdatedAt            time.Time           `json:"updated_at"`
-}
-
-// WorkspaceDriftError 在恢复检查点发现工作区文件字节与检查点不一致时返回。
-type WorkspaceDriftError struct {
-	Changed []string
-	Missing []string
-	Added   []string
-}
-
-func (e *WorkspaceDriftError) Error() string {
-	return fmt.Sprintf("工作区文件与检查点不一致（已修改=%v，已缺失=%v，已新增=%v），请核对或重新验证", e.Changed, e.Missing, e.Added)
-}
-
-// WorkspaceMismatchError 在尝试跨不同项目根目录恢复任务检查点时返回。
-type WorkspaceMismatchError struct {
-	Expected string
-	Actual   string
-}
-
-func (e *WorkspaceMismatchError) Error() string {
-	return fmt.Sprintf("检查点所属工作区（%s）与当前工作区（%s）不一致，已拒绝静默恢复", e.Expected, e.Actual)
-}
-
-// WorkspaceUnknownError 在恢复检查点时无法确认当前工作区磁盘状态时返回。
-type WorkspaceUnknownError struct {
-	Why string
-}
-
-func (e *WorkspaceUnknownError) Error() string {
-	return fmt.Sprintf("无法确认当前工作区文件状态（UNKNOWN：%s），请复核后重新验证", e.Why)
-}
-
-// PartialExecutionError 在上次任务中断前已执行部分写入/命令操作但该阶段未完整收敛时返回，
-// 防止未经用户确认静默重跑状态未知的不可逆操作（V113-I01）。
-type PartialExecutionError struct {
-	Stage TaskStage
-	Tools []string
-}
-
-func (e *PartialExecutionError) Error() string {
-	return fmt.Sprintf("上次任务在 %s 阶段中断前已执行部分写入/命令操作（%s），状态未完全确认；请先核对工作区改动并显式确认后再继续恢复",
-		e.Stage, strings.Join(e.Tools, ", "))
-}
-
-// SaveCheckpoint 原子写入检查点（写临时文件 + Sync + Close + Windows 兼容替换，避免中断写坏 JSON）。
-func SaveCheckpoint(path string, cp DurableCheckpoint) error {
-	if strings.TrimSpace(path) == "" {
-		return nil
-	}
-	if cp.UpdatedAt.IsZero() {
-		cp.UpdatedAt = now()
-	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return err
-	}
-	raw, err := json.MarshalIndent(cp, "", "  ")
-	if err != nil {
-		return err
-	}
-	tmp := path + ".tmp"
-	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
-	if err != nil {
-		return err
-	}
-	if _, err := f.Write(raw); err != nil {
-		_ = f.Close()
-		_ = os.Remove(tmp)
-		return err
-	}
-	if err := f.Sync(); err != nil {
-		_ = f.Close()
-		_ = os.Remove(tmp)
-		return err
-	}
-	if err := f.Close(); err != nil {
-		_ = os.Remove(tmp)
-		return err
-	}
-	if err := os.Rename(tmp, path); err != nil {
-		if info, serr := os.Stat(path); serr == nil && info.IsDir() {
-			_ = os.Remove(tmp)
-			return err
-		}
-		_ = os.Remove(path)
-		if rerr := os.Rename(tmp, path); rerr != nil {
-			_ = os.Remove(tmp)
-			return rerr
-		}
-	}
-	return nil
-}
-
-// LoadCheckpoint 从磁盘读取任务检查点。
-func LoadCheckpoint(path string) (DurableCheckpoint, error) {
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		return DurableCheckpoint{}, err
-	}
-	var cp DurableCheckpoint
-	if err := json.Unmarshal(raw, &cp); err != nil {
-		return DurableCheckpoint{}, fmt.Errorf("解析检查点失败: %w", err)
-	}
-	return cp, nil
-}
-
-// ComputeWorkspaceHashes 对工作区中指定相对路径列表计算真实磁盘字节 SHA-256 指纹。
-func ComputeWorkspaceHashes(root string, relPaths []string) (map[string]string, error) {
-	hashes := make(map[string]string, len(relPaths))
-	if root == "" || len(relPaths) == 0 {
-		return hashes, nil
-	}
-	seen := map[string]bool{}
-	for _, rel := range relPaths {
-		rel = filepath.ToSlash(strings.TrimSpace(rel))
-		if rel == "" || seen[rel] {
-			continue
-		}
-		seen[rel] = true
-		full := rel
-		if !filepath.IsAbs(rel) {
-			full = filepath.Join(root, filepath.FromSlash(rel))
-		}
-		data, err := os.ReadFile(full)
-		if err != nil {
-			if os.IsNotExist(err) {
-				hashes[rel] = "MISSING"
-				continue
-			}
-			return nil, err
-		}
-		sum := sha256.Sum256(data)
-		hashes[rel] = hex.EncodeToString(sum[:])
-	}
-	return hashes, nil
-}
-
-// VerifyWorkspaceHashes 校验当前磁盘字节是否与检查点记录的哈希完全一致。
-func VerifyWorkspaceHashes(root string, expected map[string]string) error {
-	if root == "" || len(expected) == 0 {
-		return nil
-	}
-	keys := make([]string, 0, len(expected))
-	for k := range expected {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-
-	var changed, missing []string
-	for _, rel := range keys {
-		want := expected[rel]
-		full := rel
-		if !filepath.IsAbs(rel) {
-			full = filepath.Join(root, filepath.FromSlash(rel))
-		}
-		data, err := os.ReadFile(full)
-		if err != nil {
-			if os.IsNotExist(err) {
-				if want != "MISSING" {
-					missing = append(missing, rel)
-				}
-				continue
-			}
-			return err
-		}
-		if want == "MISSING" {
-			changed = append(changed, rel)
-			continue
-		}
-		sum := sha256.Sum256(data)
-		if hex.EncodeToString(sum[:]) != want {
-			changed = append(changed, rel)
-		}
-	}
-	if len(changed) > 0 || len(missing) > 0 {
-		return &WorkspaceDriftError{Changed: changed, Missing: missing}
-	}
-	return nil
-}
-
-func (cp DurableCheckpoint) budgetSnapshot() BudgetSnapshot {
-	return BudgetSnapshot{
-		BudgetUSD:         cp.BudgetUSD,
-		SpentUSD:          cp.SpentUSD,
-		EstimatedSpentUSD: cp.EstimatedSpentUSD,
-		UnknownUsageCalls: cp.UnknownUsageCalls,
-		UnknownCostCalls:  cp.UnknownCostCalls,
-		UnknownPolicy:     cp.UnknownBudgetPolicy,
-		CallIDs:           cp.BudgetCallIDs,
-	}
-}
-
-func resolveBudgetPolicy(cpBudget, curBudget float64, cpPolicy, curPolicy UnknownBudgetPolicy, confirmOverride bool) (float64, UnknownBudgetPolicy) {
-	if confirmOverride {
-		return curBudget, curPolicy
-	}
-	effBudget := 0.0
-	switch {
-	case cpBudget > 0 && curBudget > 0:
-		effBudget = cpBudget
-		if curBudget < effBudget {
-			effBudget = curBudget
-		}
-	case cpBudget > 0:
-		effBudget = cpBudget
-	case curBudget > 0:
-		effBudget = curBudget
-	}
-	effPolicy := cpPolicy
-	if cpPolicy == UnknownBudgetStrict || curPolicy == UnknownBudgetStrict {
-		effPolicy = UnknownBudgetStrict
-	} else if effPolicy == "" {
-		effPolicy = curPolicy
-	}
-	return effBudget, effPolicy
-}
-
-func normalizeGoalStatus(s string) string {
-	switch strings.ToLower(strings.TrimSpace(s)) {
-	case "met":
-		return "met"
-	case "not_met":
-		return "not_met"
-	case "blocked":
-		return "blocked"
-	default:
-		return "unknown"
-	}
-}
-
-func sameWorkspacePath(a, b string) bool {
-	if a == "" || b == "" {
-		return true
-	}
-	aa, err1 := filepath.Abs(a)
-	bb, err2 := filepath.Abs(b)
-	if err1 != nil || err2 != nil {
-		return strings.EqualFold(filepath.Clean(a), filepath.Clean(b))
-	}
-	if ra, err := filepath.EvalSymlinks(aa); err == nil {
-		aa = ra
-	}
-	if rb, err := filepath.EvalSymlinks(bb); err == nil {
-		bb = rb
-	}
-	return strings.EqualFold(filepath.Clean(aa), filepath.Clean(bb))
-}
-
-// ResumableTaskConfig 是 Goal/Loop 共用的可恢复迭代任务配置（阶段四 & V113-I01）。
+// ResumableTaskConfig 是 Goal/Loop 共用的可恢复迭代任务配置（阶段四 & V113-I01 & V113.2）。
 type ResumableTaskConfig struct {
 	TaskID                string
 	SessionID             string
@@ -353,7 +36,10 @@ type ResumableTaskConfig struct {
 	ResumeFrom            *DurableCheckpoint // 非空时从检查点恢复续跑
 	AllowWorkspaceDrift   bool               // false 时发现工作区被外部修改立即拒绝静默继续
 	ConfirmPartialRetry   bool               // false 时发现上次中断前有半完成写入操作立即拒绝静默重跑
+	ConfirmCheckRetry     bool               // false 时发现中断的 manual-confirm check 拒绝静默重跑
 	ConfirmBudgetOverride bool               // false 时恢复预算与当前策略取安全交集，禁止静默上调或取消上限
+	RecoveredUsageRecords []UsageRecord      // cmd 层从独立按月账单加载的同任务历史记录（跨月覆盖）
+	BillingLoadErr        error              // cmd 层加载账单失败错误（严禁静默当作 0）
 	// OnStagePersist 可选测试/诊断钩子：每次检查点落盘后触发（便于确定性测试四阶段中断）。
 	OnStagePersist func(stage TaskStage, cp DurableCheckpoint)
 }
@@ -402,6 +88,8 @@ func (s *Session) RunResumableTask(ctx context.Context, cfg ResumableTaskConfig)
 	priorElapsedMs := int64(0)
 	runStart := now()
 	var effMaxDur time.Duration
+	wsUnknown, wsDrifted, wsMissingFP, evidenceIntact := false, false, false, true
+
 	if resuming {
 		cp = *cfg.ResumeFrom
 		if cp.TaskID == "" {
@@ -456,13 +144,28 @@ func (s *Session) RunResumableTask(ctx context.Context, cfg ResumableTaskConfig)
 				Stage: cp.Stage, Tools: tools,
 			}
 		}
-		// 3) 无论是否允许漂移，恢复前都必须计算真实磁盘与指纹状态；
+		// 3) 校验中断中的在途 check（非已知可重复命令未经确认绝不静默重跑，V113.2）
+		if cp.InFlightCheck != nil && cp.InFlightCheck.Started {
+			pol := cp.InFlightCheck.RetryPolicy
+			if pol == "" && cp.Check != nil {
+				pol = EffectiveCheckRetryPolicy(*cp.Check)
+			}
+			if pol == "" {
+				pol = CheckRetryManualConfirm
+			}
+			if pol == CheckRetryManualConfirm && !cfg.ConfirmCheckRetry && !cfg.ConfirmPartialRetry {
+				return newTurnResult("error", 0, cp.TokensIn, cp.TokensOut), cp, &CheckRetryConfirmationError{
+					CheckID:     cp.InFlightCheck.ID,
+					Round:       cp.InFlightCheck.Round,
+					Command:     cp.InFlightCheck.Command,
+					RetryPolicy: pol,
+				}
+			}
+		}
+		// 4) 无论是否允许漂移，恢复前都必须计算真实磁盘与指纹状态；
 		//    AllowWorkspaceDrift 仅批准"继续处理"，绝不批准"继承旧 PASS"。
-		wsUnknown := false
 		wsUnknownWhy := ""
-		wsDrifted := false
 		var wsDriftErr error
-		wsMissingFP := false
 		if wsRoot != "" {
 			curWS := SnapshotWorkspace(wsRoot)
 			if curWS.Unknown {
@@ -507,11 +210,11 @@ func (s *Session) RunResumableTask(ctx context.Context, cfg ResumableTaskConfig)
 				}
 			}
 		}
-		// 用户已显式确认继续：清除半完成告警与在途操作标记
+		// 用户已显式确认继续：清除半完成告警、在途操作与在途校验标记
 		cp.PartialMutations = nil
 		cp.InFlightOp = nil
-		// 恢复任务预算与历史消耗：无 tracker 时强制初始化，有 tracker 时与当前策略取安全交集，
-		// 绝不因重启绕过、丢失、上调或双计预算消耗。
+		cp.InFlightCheck = nil
+		// 恢复任务预算与历史消耗，并与内存 UsageLedger + 持久化 billing 对账（V113.2 P1）
 		if origCost != nil || cp.BudgetUSD > 0 || cp.UnknownBudgetPolicy == UnknownBudgetStrict {
 			curBudget := 0.0
 			var curPolicy UnknownBudgetPolicy
@@ -543,6 +246,22 @@ func (s *Session) RunResumableTask(ctx context.Context, cfg ResumableTaskConfig)
 					origCost.UnknownPolicy = prevPolicy
 				}
 			}
+			if s.cost != nil {
+				var combined []UsageRecord
+				if ul := s.UsageLedger(); ul != nil {
+					combined = append(combined, ul.Records()...)
+				}
+				if len(cfg.RecoveredUsageRecords) > 0 {
+					combined = append(combined, cfg.RecoveredUsageRecords...)
+				}
+				newCalls := s.cost.ReconcileUsageRecords(cp.TaskID, cp.SessionID, combined)
+				if cfg.BillingLoadErr != nil {
+					s.cost.MarkBudgetUncertain("历史消费账单读取或解析失败: " + cfg.BillingLoadErr.Error())
+				}
+				if (cp.Stage == StageAwaitingModel || cp.Stage == StageJudging) && cp.StopReason == "" && newCalls == 0 && s.cost.Budget > 0 {
+					s.cost.MarkBudgetUncertain("检查点停留在未收敛的模型请求阶段且无新增已确认账单记录，可能存在未确认消耗")
+				}
+			}
 		}
 		// 恢复任务规格、证据账本与审稿历史
 		evDrifted := false
@@ -557,7 +276,7 @@ func (s *Session) RunResumableTask(ctx context.Context, cfg ResumableTaskConfig)
 		}
 		s.RestoreReviewHistory(cp.Reviews)
 		// 检查证据完整性：最新验证记录若已 STALE/UNKNOWN，则不能复用旧 PASS
-		evidenceIntact := !evDrifted && !evUnknown && !cp.Evidence.Checkpoint.WorkspaceUnknown
+		evidenceIntact = !evDrifted && !evUnknown && !cp.Evidence.Checkpoint.WorkspaceUnknown
 		if vals := s.Ledger().Snapshot().Validations; len(vals) > 0 {
 			if s.Ledger().ValidationFreshness(vals[len(vals)-1]) != "CURRENT" {
 				evidenceIntact = false
@@ -572,9 +291,10 @@ func (s *Session) RunResumableTask(ctx context.Context, cfg ResumableTaskConfig)
 				r.Final = cp.BestCandidate
 				return r, cp, nil
 			}
-			// 漂移/未知/缺指纹/证据失效：立即废止旧 PASS 与旧判据，绝不继承旧结论
+			// 漂移/未知/缺指纹/证据失效：立即废止旧 PASS、旧判据与旧校验缓存
 			cp.VerifyStatus = VerifyUnknown
 			cp.VerifiedVersion = ""
+			cp.LastPassedCheck = nil
 			cp.GoalStatus = ""
 			cp.GoalEvidence = ""
 			cp.GoalRound = 0
@@ -599,8 +319,9 @@ func (s *Session) RunResumableTask(ctx context.Context, cfg ResumableTaskConfig)
 				cp.CompletedOps = append(cp.CompletedOps, writeOpKey)
 			}
 		} else if wsDrifted || wsUnknown {
-			// 未完成任务在允许漂移恢复时，旧验证与旧轮 Goal 判据不再适用于当前磁盘状态
+			// 未完成任务在允许漂移恢复时，旧验证、旧校验缓存与旧轮 Goal 判据不再适用于当前磁盘状态
 			cp.VerifiedVersion = ""
+			cp.LastPassedCheck = nil
 			cp.GoalStatus = ""
 			cp.GoalEvidence = ""
 			cp.GoalRound = 0
@@ -668,6 +389,8 @@ func (s *Session) RunResumableTask(ctx context.Context, cfg ResumableTaskConfig)
 			cp.UnknownCostCalls = bs.UnknownCostCalls
 			cp.UnknownBudgetPolicy = bs.UnknownPolicy
 			cp.BudgetCallIDs = bs.CallIDs
+			cp.BudgetUncertain = bs.BudgetUncertain
+			cp.BudgetUncertainReason = bs.BudgetUncertainReason
 		}
 		if effMaxDur > 0 {
 			cp.MaxDurationMs = effMaxDur.Milliseconds()
@@ -733,6 +456,48 @@ func (s *Session) RunResumableTask(ctx context.Context, cfg ResumableTaskConfig)
 		return ctx.Err() == nil && errors.Is(taskCtx.Err(), context.DeadlineExceeded)
 	}
 
+	executeCheckWithDurability := func(round int, spec CheckSpec) (CheckResult, error) {
+		cp.InFlightCheck = nil
+		if err := persist(StageRunningCheck, "", VerifyUnknown); err != nil {
+			return CheckResult{}, err
+		}
+		if err := taskCtx.Err(); err != nil {
+			return CheckResult{Command: spec.Command, Status: CheckCanceled, Canceled: true, Executed: false, Err: "canceled"}, nil
+		}
+		pol := EffectiveCheckRetryPolicy(spec)
+		cp.InFlightCheck = &InFlightCheckOp{
+			ID:          nextCheckOpID(),
+			Round:       round,
+			Command:     spec.Command,
+			RetryPolicy: pol,
+			StartedAt:   now(),
+			Started:     true,
+		}
+		if err := persist(StageRunningCheck, "", VerifyUnknown); err != nil {
+			cp.InFlightCheck = nil
+			return CheckResult{}, err
+		}
+		cr := s.runProgrammaticCheck(taskCtx, spec, cfg.CheckRunner)
+		if cr.Executed && (cr.Passed || cr.Status == CheckFailed) {
+			if cr.Passed {
+				cp.LastPassedCheck = &PassedCheckRecord{
+					ID:                   cp.InFlightCheck.ID,
+					Round:                round,
+					Command:              spec.Command,
+					CodeVersion:          cr.CodeVersion,
+					WorkspaceFingerprint: cr.WorkspaceFingerprint,
+					RetryPolicy:          pol,
+					FinishedAt:           now(),
+				}
+			}
+			cp.InFlightCheck = nil
+		} else if !cr.Executed && !cr.Canceled && !cr.TimedOut && !cr.Stop {
+			// 未真正启动（例如用户拒绝/阻塞/配置无效），清除在途校验标记
+			cp.InFlightCheck = nil
+		}
+		return cr, nil
+	}
+
 	totalTurns := 0
 	for round := cp.Round; round <= cp.MaxRounds; round++ {
 		cp.Round = round
@@ -749,11 +514,12 @@ func (s *Session) RunResumableTask(ctx context.Context, cfg ResumableTaskConfig)
 		writeOpKey := fmt.Sprintf("round-%d:execute", round)
 		var goalStatus, goalEvidence string
 		if !completedSet[writeOpKey] {
-			// 新一轮执行前重置本轮 Goal 判据，避免沿用上一轮旧结论
+			// 新一轮执行前重置本轮 Goal 判据与旧校验缓存，避免沿用上一轮旧结论
 			cp.GoalStatus = ""
 			cp.GoalEvidence = ""
 			cp.GoalRound = 0
 			cp.GoalCandidateVersion = ""
+			cp.LastPassedCheck = nil
 			if err := persist(StageAwaitingModel, "", VerifyUnknown); err != nil {
 				return newTurnResult("error", totalTurns, cp.TokensIn, cp.TokensOut), cp, err
 			}
@@ -772,33 +538,41 @@ func (s *Session) RunResumableTask(ctx context.Context, cfg ResumableTaskConfig)
 			if isGoalFlow {
 				s.hideGoalCheck = true
 			}
+			var beforeToolErr error
 			restoreBeforeTool := func() {}
 			if cfg.CheckpointPath != "" {
 				prevBefore := s.onBeforeTool
-				s.onBeforeTool = func(call ToolCall) {
+				s.onBeforeTool = func(call ToolCall) error {
 					switch call.Name {
 					case "Read", "Glob", "Grep", "Task":
-						return
+						return nil
 					}
-					cp.InFlightOp = &InFlightToolOp{
+					nextCP := cp
+					nextCP.PartialMutations = append([]string(nil), cp.PartialMutations...)
+					nextCP.InFlightOp = &InFlightToolOp{
 						Round:     round,
 						CallID:    call.ID,
 						ToolName:  call.Name,
 						StartedAt: now(),
 					}
 					found := false
-					for _, m := range cp.PartialMutations {
+					for _, m := range nextCP.PartialMutations {
 						if m == call.Name {
 							found = true
 							break
 						}
 					}
 					if !found {
-						cp.PartialMutations = append(cp.PartialMutations, call.Name)
+						nextCP.PartialMutations = append(nextCP.PartialMutations, call.Name)
 					}
-					cp.Stage = StageWritingFiles
-					cp.UpdatedAt = now()
-					_ = SaveCheckpoint(cfg.CheckpointPath, cp)
+					nextCP.Stage = StageWritingFiles
+					nextCP.UpdatedAt = now()
+					if err := SaveCheckpoint(cfg.CheckpointPath, nextCP); err != nil {
+						beforeToolErr = fmt.Errorf("持久化在途工具检查点失败: %w", err)
+						return beforeToolErr
+					}
+					cp = nextCP
+					return nil
 				}
 				restoreBeforeTool = func() { s.onBeforeTool = prevBefore }
 			}
@@ -808,6 +582,19 @@ func (s *Session) RunResumableTask(ctx context.Context, cfg ResumableTaskConfig)
 			cp.TokensIn += runRes.InputTokens
 			cp.TokensOut += runRes.OutputTokens
 			totalTurns += runRes.TurnsRun
+
+			if runRes.Reason == "checkpoint-persist-failed" || beforeToolErr != nil {
+				errRet := beforeToolErr
+				if errRet == nil {
+					errRet = runRes.Err
+				}
+				r := newTurnResult("checkpoint-persist-failed", totalTurns, cp.TokensIn, cp.TokensOut)
+				r.VerifyStatus = VerifyUnknown
+				r.Final = cp.BestCandidate
+				r.Err = errRet
+				s.UsageLedger().SetTaskVerifyStatus(cp.TaskID, VerifyUnknown)
+				return r, cp, errRet
+			}
 
 			if runRes.Reason != "completed" {
 				reason := runRes.Reason
@@ -929,26 +716,33 @@ func (s *Session) RunResumableTask(ctx context.Context, cfg ResumableTaskConfig)
 					Phase: "reviewing", Round: round, MaxRounds: cp.MaxRounds,
 				}))
 			}
-			if err := persist(StageRunningCheck, "", VerifyUnknown); err != nil {
-				return newTurnResult("error", totalTurns, cp.TokensIn, cp.TokensOut), cp, err
-			}
-			if err := taskCtx.Err(); err != nil {
-				reason := "canceled"
-				if isTaskTimeout() {
-					if isGoalFlow {
-						reason = "goal-timeout"
-					} else {
-						reason = "loop-timeout"
-					}
+			curSnap := s.Ledger().Snapshot().Checkpoint
+			canReusePassed := !wsDrifted && !wsUnknown && !wsMissingFP && evidenceIntact &&
+				cp.LastPassedCheck != nil &&
+				cp.LastPassedCheck.Round == round &&
+				cp.LastPassedCheck.Command == cp.Check.Command &&
+				cp.LastPassedCheck.CodeVersion != "" &&
+				cp.LastPassedCheck.CodeVersion == curSnap.CandidateVersion &&
+				cp.LastPassedCheck.WorkspaceFingerprint != "" &&
+				cp.LastPassedCheck.WorkspaceFingerprint == curSnap.WorkspaceFingerprint
+			var cr CheckResult
+			if canReusePassed {
+				cr = CheckResult{
+					Command:              cp.LastPassedCheck.Command,
+					Passed:               true,
+					Executed:             true,
+					Status:               CheckPassed,
+					CodeVersion:          cp.LastPassedCheck.CodeVersion,
+					WorkspaceFingerprint: cp.LastPassedCheck.WorkspaceFingerprint,
+					FinishedAt:           cp.LastPassedCheck.FinishedAt,
 				}
-				pErr := persist(StageInterrupted, reason, VerifyUnknown)
-				r := newTurnResult(reason, totalTurns, cp.TokensIn, cp.TokensOut)
-				r.VerifyStatus = VerifyUnknown
-				r.Final = cp.BestCandidate
-				s.UsageLedger().SetTaskVerifyStatus(cp.TaskID, VerifyUnknown)
-				return r, cp, pErr
+			} else {
+				var cErr error
+				cr, cErr = executeCheckWithDurability(round, *cp.Check)
+				if cErr != nil {
+					return newTurnResult("error", totalTurns, cp.TokensIn, cp.TokensOut), cp, cErr
+				}
 			}
-			cr := s.runProgrammaticCheck(taskCtx, *cp.Check, cfg.CheckRunner)
 			checkRes = &cr
 			if !cr.Passed {
 				if stopLoop, reason, vs, phase, verdict, summary := classifyNonExecutedCheck(cr, isTaskTimeout()); stopLoop {
@@ -1141,7 +935,10 @@ func (s *Session) RunResumableTask(ctx context.Context, cfg ResumableTaskConfig)
 				}
 				if needCheck && (checkRes == nil || checkRes.CodeVersion != curVer ||
 					(curFP != "" && checkRes.WorkspaceFingerprint != "" && checkRes.WorkspaceFingerprint != curFP)) {
-					cr := s.runProgrammaticCheck(taskCtx, *cp.Check, cfg.CheckRunner)
+					cr, cErr := executeCheckWithDurability(round, *cp.Check)
+					if cErr != nil {
+						return newTurnResult("error", totalTurns, cp.TokensIn, cp.TokensOut), cp, cErr
+					}
 					checkRes = &cr
 					if !cr.Passed {
 						if stopLoop, reason, vs, phase, verdict, summary := classifyNonExecutedCheck(cr, isTaskTimeout()); stopLoop {

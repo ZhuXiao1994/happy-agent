@@ -47,11 +47,102 @@ var errToolAborted = errors.New("用户拒绝并停止")
 // errBudgetExceeded 表示在发起下一次 Judge/Critic 模型调用前已触发任务成本预算上限。
 var errBudgetExceeded = errors.New("已达成本预算上限")
 
+// CheckRetryPolicy 明确定义程序化 check 在运行途中中断后是否允许自动重跑（V113.2）。
+type CheckRetryPolicy string
+
+const (
+	// CheckRetryAuto 表示未显式声明：仅严格匹配已知可重复的测试/编译/lint 命令才自动重跑，
+	// 其余任意脚本默认视为 manual-confirm，绝不静默重复可能具有外部副作用的命令。
+	CheckRetryAuto CheckRetryPolicy = ""
+	// CheckRetryRepeatable 表示命令已确认为幂等/可重复执行，中断恢复后可自动重跑。
+	CheckRetryRepeatable CheckRetryPolicy = "repeatable"
+	// CheckRetryManualConfirm 表示命令可能存在副作用或结果不确定，中断恢复前需显式确认。
+	CheckRetryManualConfirm CheckRetryPolicy = "manual-confirm"
+)
+
+// ParseCheckRetryPolicy 解析并校验 check 重试策略参数。
+func ParseCheckRetryPolicy(s string) (CheckRetryPolicy, error) {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "", "auto":
+		return CheckRetryAuto, nil
+	case string(CheckRetryRepeatable):
+		return CheckRetryRepeatable, nil
+	case string(CheckRetryManualConfirm), "manual", "manual_confirm":
+		return CheckRetryManualConfirm, nil
+	default:
+		return "", fmt.Errorf("未知 check 重试策略 %q（支持 repeatable / manual-confirm）", s)
+	}
+}
+
+// EffectiveCheckRetryPolicy 返回 CheckSpec 生效的重试策略。
+func EffectiveCheckRetryPolicy(spec CheckSpec) CheckRetryPolicy {
+	switch strings.ToLower(strings.TrimSpace(string(spec.RetryPolicy))) {
+	case string(CheckRetryRepeatable):
+		return CheckRetryRepeatable
+	case string(CheckRetryManualConfirm), "manual", "manual_confirm":
+		return CheckRetryManualConfirm
+	default:
+		if isKnownRepeatableCheckCommand(spec.Command) {
+			return CheckRetryRepeatable
+		}
+		return CheckRetryManualConfirm
+	}
+}
+
+// isKnownRepeatableCheckCommand 仅对单一（非复合）且命中严格白名单的测试/构建/lint 命令返回 true。
+func isKnownRepeatableCheckCommand(cmd string) bool {
+	c := strings.TrimSpace(cmd)
+	if c == "" {
+		return false
+	}
+	for _, meta := range []string{"&&", "||", ";", "|", ">", "<", "`", "$(", "\n", "\r"} {
+		if strings.Contains(c, meta) {
+			return false
+		}
+	}
+	fields := strings.Fields(c)
+	if len(fields) == 0 {
+		return false
+	}
+	bin := strings.ToLower(fields[0])
+	arg1 := ""
+	if len(fields) > 1 {
+		arg1 = strings.ToLower(fields[1])
+	}
+	arg2 := ""
+	if len(fields) > 2 {
+		arg2 = strings.ToLower(fields[2])
+	}
+	switch bin {
+	case "go":
+		return arg1 == "test" || arg1 == "vet" || arg1 == "build"
+	case "pytest", "golangci-lint", "eslint", "mypy", "tsc", "ctest":
+		return true
+	case "python", "python3", "py":
+		return arg1 == "-m" && (arg2 == "pytest" || arg2 == "unittest")
+	case "cargo":
+		return arg1 == "test" || arg1 == "check" || arg1 == "clippy" || arg1 == "build"
+	case "npm":
+		return arg1 == "test" || (arg1 == "run" && (arg2 == "test" || arg2 == "lint" || arg2 == "typecheck"))
+	case "pnpm", "yarn":
+		return arg1 == "test"
+	case "dotnet":
+		return arg1 == "test" || arg1 == "build"
+	case "mvn", "gradle":
+		return arg1 == "test"
+	case "ruff":
+		return arg1 == "check"
+	default:
+		return false
+	}
+}
+
 // CheckSpec 是用户批准的程序化验证命令规格。
 type CheckSpec struct {
-	Command string        `json:"command"`
-	CWD     string        `json:"cwd,omitempty"`
-	Timeout time.Duration `json:"timeout,omitempty"`
+	Command     string           `json:"command"`
+	CWD         string           `json:"cwd,omitempty"`
+	Timeout     time.Duration    `json:"timeout,omitempty"`
+	RetryPolicy CheckRetryPolicy `json:"retry_policy,omitempty"`
 }
 
 // CheckResult 是单次程序化 check 的结构化执行结果，严格绑定真实工作区指纹、命令、CWD、退出码、日志引用与起止时间。

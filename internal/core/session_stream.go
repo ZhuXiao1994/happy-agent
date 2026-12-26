@@ -309,3 +309,33 @@ streamDone:
 	}
 	return res, nil
 }
+
+// abortOnBeforeToolError 在工具执行前的持久化钩子失败时 fail-closed 中止本轮：
+// 绝不启动当前及后续工具，并为剩余每个 tool_call 补齐合法的 tool_result。
+func (s *Session) abortOnBeforeToolError(remaining []ToolCall, berr error, turnsRun, inTok, outTok int) TurnResult {
+	for i, call := range remaining {
+		msg := "aborted: skipped after checkpoint persistence failure"
+		summary := "检查点持久化失败，已跳过"
+		if i == 0 {
+			msg = "检查点持久化失败，已阻止执行工具: " + berr.Error()
+			summary = "检查点持久化失败，已阻止执行"
+		}
+		s.history.Append(Message{
+			Role: RoleTool,
+			ToolResult: &ToolResult{
+				CallID:  call.ID,
+				Content: msg,
+				IsError: true,
+			},
+			Meta: Meta{Timestamp: now()},
+		})
+		if i == 0 {
+			s.emit(toolEndEvent(s.turn, call.ID, call.Name, summary, msg, true))
+		}
+	}
+	r := newTurnResult("checkpoint-persist-failed", turnsRun, inTok, outTok)
+	r.VerifyStatus = VerifyUnknown
+	r.Err = berr
+	s.emit(turnFinishedEvent(&r))
+	return r
+}

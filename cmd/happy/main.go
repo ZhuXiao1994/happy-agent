@@ -187,10 +187,12 @@ func run(args []string) int {
 		modeArg          string
 		approvalArg      string // --approval read-only|ask|auto（阶段四：显式批准档位覆盖）
 		checkCmdArg      string // --check "<cmd>"（阶段四：程序化验证命令）
+		checkRetryArg    string // --check-retry repeatable|manual-confirm（V113.2）
 		resumeTaskArg    string // --resume-task [id|path]（V113-I01：恢复未完成任务检查点，区分于 --last）
 		hasResumeTask    bool
 		allowDriftArg    bool   // --allow-drift：显式确认忽略工作区漂移继续恢复
 		forceResumeArg   bool   // --force-resume：显式确认重跑半完成写入阶段
+		confirmCheckArg  bool   // --confirm-check-retry：显式确认重跑中断的 manual-confirm check
 		confirmBudgetArg bool   // --confirm-budget：显式确认覆盖/上调检查点预算上限
 		rootArg          string // --workspace 指定的初始工作区（T5：--root 已删除）
 		provArg          string
@@ -275,6 +277,13 @@ func run(args []string) int {
 			checkCmdArg = args[i]
 		case strings.HasPrefix(a, "--check="):
 			checkCmdArg = strings.TrimPrefix(a, "--check=")
+		case a == "--check-retry" && i+1 < len(args):
+			i++
+			checkRetryArg = args[i]
+		case strings.HasPrefix(a, "--check-retry="):
+			checkRetryArg = strings.TrimPrefix(a, "--check-retry=")
+		case a == "--confirm-check-retry":
+			confirmCheckArg = true
 		case a == "--resume-task":
 			hasResumeTask = true
 			if i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") {
@@ -911,6 +920,13 @@ func run(args []string) int {
 		}
 	}
 
+	// V113.2：解析并提前校验 --check-retry 参数
+	checkRetryPolicy, crErr := core.ParseCheckRetryPolicy(checkRetryArg)
+	if crErr != nil {
+		fmt.Fprintf(os.Stderr, "错误：%v\n", crErr)
+		return 2
+	}
+
 	// V113-I03：用户指定 --check 时不得静默忽略；非迭代模式明确限制。
 	if strings.TrimSpace(checkCmdArg) != "" && single != "" && cfg.Mode != "loop" && cfg.Mode != "goal" {
 		fmt.Fprintf(os.Stderr, "错误：--check 仅支持 --mode loop 或 --mode goal（当前模式为 %s），不静默忽略校验命令\n", cfg.Mode)
@@ -984,8 +1000,15 @@ func run(args []string) int {
 		usageLedger.SetOnRecord(func(rec core.UsageRecord) {
 			if berr := appendBillingRecord(happyHome(), rec); berr != nil {
 				fmt.Fprintf(os.Stderr, "\n[警告] 独立历史消费账单写入失败: %v\n", berr)
+				if costTracker != nil {
+					costTracker.MarkBudgetUncertain("独立历史消费账单写入失败: " + berr.Error())
+				}
 			}
 		})
+		billingRecs, billingErr := loadTaskBillingRecords(happyHome(), cp.TaskID, cp.SessionID)
+		if billingErr != nil {
+			fmt.Fprintf(os.Stderr, "\n[警告] 加载历史消费账单失败: %v\n", billingErr)
+		}
 		activeLedger = func() *core.EvidenceLedger { return sess.Ledger() }
 		var maxDur time.Duration
 		if cfg.LoopMaxMinutes > 0 {
@@ -1005,7 +1028,10 @@ func run(args []string) int {
 			ResumeFrom:            &cp,
 			AllowWorkspaceDrift:   allowDriftArg,
 			ConfirmPartialRetry:   forceResumeArg,
+			ConfirmCheckRetry:     confirmCheckArg,
 			ConfirmBudgetOverride: confirmBudgetArg,
+			RecoveredUsageRecords: billingRecs,
+			BillingLoadErr:        billingErr,
 		})
 		w.Flush()
 		if rerr != nil {
@@ -1026,7 +1052,7 @@ func run(args []string) int {
 				fmt.Fprintf(os.Stderr, "\n[警告] 保存会话用量失败: %v\n", uerr)
 			}
 		}
-		if res.Reason == "error" {
+		if res.Reason == "error" || res.Reason == "checkpoint-persist-failed" {
 			return 1
 		}
 		return 0
@@ -1129,6 +1155,9 @@ func run(args []string) int {
 		usageLedger.SetOnRecord(func(rec core.UsageRecord) {
 			if berr := appendBillingRecord(happyHome(), rec); berr != nil {
 				fmt.Fprintf(os.Stderr, "\n[警告] 独立历史消费账单写入失败: %v\n", berr)
+				if costTracker != nil {
+					costTracker.MarkBudgetUncertain("独立历史消费账单写入失败: " + berr.Error())
+				}
 			}
 		})
 		activeLedger = func() *core.EvidenceLedger { return sess.Ledger() }
@@ -1139,7 +1168,11 @@ func run(args []string) int {
 
 		var checkSpec *core.CheckSpec
 		if strings.TrimSpace(checkCmdArg) != "" {
-			checkSpec = &core.CheckSpec{Command: strings.TrimSpace(checkCmdArg), CWD: wsPath}
+			checkSpec = &core.CheckSpec{
+				Command:     strings.TrimSpace(checkCmdArg),
+				CWD:         wsPath,
+				RetryPolicy: checkRetryPolicy,
+			}
 		}
 
 		var res core.TurnResult
@@ -1244,7 +1277,7 @@ func run(args []string) int {
 				fmt.Fprintf(os.Stderr, "\n[警告] 会话记录未能完整保存（--last / --resume 可能取不到这次对话）: %v\n", recFailed)
 			}
 		}
-		if res.Reason == "error" {
+		if res.Reason == "error" || res.Reason == "checkpoint-persist-failed" {
 			return 1
 		}
 		return 0
@@ -1262,6 +1295,7 @@ func run(args []string) int {
 		loopCheckCmd:   strings.TrimSpace(checkCmdArg),
 		pojiaGuardImpl: pojiaGuardImpl, sessionID: sid, snapDir: snapDir,
 		usageLedger:      usageLedger,
+		costTracker:      costTracker,
 		criticTools:      criticTools,
 		approvalOverride: approvalOverride,
 		thinking:         loadThinking(), // /think 跨重启记忆
@@ -2673,6 +2707,8 @@ func reasonText(r *core.TurnResult) string {
 		return "本轮已运行过久，停止（长任务请用 --mode goal）"
 	case "budget-exceeded":
 		return "成本预算已用完，停止"
+	case "checkpoint-persist-failed":
+		return "检查点持久化失败，已阻止继续执行有副作用操作"
 	case "empty-response":
 		return "模型返回了空响应（没有内容），可重试或换模型"
 	case "content-filter":

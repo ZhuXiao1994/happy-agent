@@ -1235,13 +1235,15 @@ func (r *REPL) handleCommand(cmd string) bool {
 			return true
 		}
 		var prefix string
-		allowDrift, confirmPartial, inspectOnly := false, false, false
+		allowDrift, confirmPartial, confirmCheckRetry, inspectOnly := false, false, false, false
 		for _, tok := range strings.Fields(arg) {
 			switch tok {
 			case "--allow-drift":
 				allowDrift = true
 			case "--force", "--force-resume":
 				confirmPartial = true
+			case "--confirm-check-retry":
+				confirmCheckRetry = true
 			case "--status", "--inspect":
 				inspectOnly = true
 			default:
@@ -1259,7 +1261,17 @@ func (r *REPL) handleCommand(cmd string) bool {
 			r.out.Flush()
 			return true
 		}
-		res, err := tr.ResumeTask(context.Background(), prefix, allowDrift, confirmPartial)
+		var (
+			res core.TurnResult
+			err error
+		)
+		if tro, ok := r.Sess.(interface {
+			ResumeTaskWithOptions(ctx context.Context, prefix string, allowDrift, confirmPartial, confirmCheckRetry bool) (core.TurnResult, error)
+		}); ok {
+			res, err = tro.ResumeTaskWithOptions(context.Background(), prefix, allowDrift, confirmPartial, confirmCheckRetry)
+		} else {
+			res, err = tr.ResumeTask(context.Background(), prefix, allowDrift, confirmPartial)
+		}
 		if err != nil {
 			fmt.Fprintf(r.out, "%s\n", style.FG(style.Error, "任务恢复中止: "+err.Error()))
 		} else {
