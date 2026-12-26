@@ -9,6 +9,7 @@ package core
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -20,16 +21,20 @@ import (
 
 // 可在测试中覆写扫描阈值，用于确定性验证"无法确认工作区是否变化 → UNKNOWN"分支。
 var (
-	wsScanMaxFiles     = 20000
-	wsScanMaxDuration  = 2 * time.Second
-	wsHashMaxFileBytes = int64(4 * 1024 * 1024)
+	wsScanMaxFiles       = 20000
+	wsScanMaxDuration    = 2 * time.Second
+	wsHashMaxFileBytes   = int64(4 * 1024 * 1024)
+	wsMaxStreamFileBytes = int64(256 * 1024 * 1024)
+	wsScanMaxTotalBytes  = int64(512 * 1024 * 1024)
+	// wsOnHashChunk 仅供单元测试注入读取期间并发修改以验证 TOCTOU → UNKNOWN，生产环境为 nil 零开销。
+	wsOnHashChunk func(relPath string, bytesRead int64)
 )
 
 // WorkspaceSnapshot 是工作区在某一时刻的真实磁盘指纹快照。
 type WorkspaceSnapshot struct {
 	Root        string            `json:"root,omitempty"`
 	Fingerprint string            `json:"fingerprint,omitempty"`
-	Files       map[string]string `json:"files,omitempty"` // rel slash path -> content sha256 (or size:mtime for >4MB files)
+	Files       map[string]string `json:"files,omitempty"` // rel slash path -> content sha256 (streaming real bytes, never size:mtime)
 	Unknown     bool              `json:"unknown,omitempty"`
 	UnknownWhy  string            `json:"unknown_why,omitempty"`
 	ScannedAt   time.Time         `json:"scanned_at,omitempty"`
@@ -61,8 +66,7 @@ func WorkspaceSkipDir(name string) bool {
 		"node_modules", "vendor", ".venv", "venv",
 		".gocache", ".gotmp",
 		".happy", ".dsh", ".codex",
-		".cache", "cache", "code cache", "gpucache",
-		"appdata", "logs", "log", "tmp", "temp", "snapshots",
+		".cache", "code cache", "gpucache",
 		"__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache",
 		".tox", ".next", ".nuxt", ".turbo":
 		return true
@@ -78,12 +82,12 @@ func IsRelevantWorkspaceFile(relSlashPath string) bool {
 	if p == "" {
 		return false
 	}
-	// 路径段级别排除（如 target/debug、target/release、go-build）
+	// 路径段级别排除（仅排除确定性的构建产物、VCS/依赖与隐藏工具缓存，绝不静默排除业务源码如 internal/cache、pkg/log、internal/snapshots）
 	for _, seg := range []string{
 		"target/debug/", "target/release/", "go-build",
 		"/.happy-bash-", "__pycache__/", ".pytest_cache/",
-		"/appdata/", "/.happy/", "/.dsh/", "/.codex/",
-		"/cache/", "/code cache/", "/gpucache/", "/logs/", "/snapshots/",
+		"/.happy/", "/.dsh/", "/.codex/",
+		"/.cache/", "/code cache/", "/gpucache/",
 	} {
 		if strings.Contains("/"+p, seg) {
 			return false
@@ -129,6 +133,8 @@ func SnapshotWorkspace(root string) WorkspaceSnapshot {
 
 	files := map[string]string{}
 	deadline := time.Now().Add(wsScanMaxDuration)
+	remainBytes := wsScanMaxTotalBytes
+	buf := make([]byte, 64*1024)
 	count := 0
 	unknownWhy := ""
 
@@ -185,7 +191,8 @@ func SnapshotWorkspace(root string) WorkspaceSnapshot {
 		info, ierr := d.Info()
 		if ierr != nil {
 			if os.IsNotExist(ierr) {
-				return nil
+				unknownWhy = fmt.Sprintf("扫描期间相关文件消失或被替换: %s", relSlash)
+				return filepath.SkipAll
 			}
 			unknownWhy = fmt.Sprintf("读取文件元信息失败 %s: %v", relSlash, ierr)
 			return filepath.SkipAll
@@ -193,12 +200,13 @@ func SnapshotWorkspace(root string) WorkspaceSnapshot {
 		if !info.Mode().IsRegular() {
 			return nil
 		}
-		digest, herr := hashWorkspaceFile(p, info)
+		digest, herr := hashWorkspaceFile(p, relSlash, deadline, &remainBytes, buf)
 		if herr != nil {
 			if os.IsNotExist(herr) {
-				return nil
+				unknownWhy = fmt.Sprintf("扫描期间相关文件消失或被替换: %s", relSlash)
+				return filepath.SkipAll
 			}
-			unknownWhy = fmt.Sprintf("读取文件内容失败 %s: %v", relSlash, herr)
+			unknownWhy = herr.Error()
 			return filepath.SkipAll
 		}
 		files[relSlash] = digest
@@ -224,18 +232,68 @@ func SnapshotWorkspace(root string) WorkspaceSnapshot {
 	}
 }
 
-func hashWorkspaceFile(path string, info os.FileInfo) (string, error) {
-	if info.Size() > wsHashMaxFileBytes {
-		return fmt.Sprintf("large:%d:%d", info.Size(), info.ModTime().UnixNano()), nil
-	}
+func hashWorkspaceFile(path, relSlash string, deadline time.Time, remainBytes *int64, buf []byte) (string, error) {
 	f, err := os.Open(path)
 	if err != nil {
-		return "", err
+		if os.IsNotExist(err) {
+			return "", err
+		}
+		return "", fmt.Errorf("读取文件内容失败 %s: %v", relSlash, err)
 	}
 	defer f.Close()
+
+	beforeStat, err := f.Stat()
+	if err != nil {
+		return "", fmt.Errorf("读取文件元信息失败 %s: %v", relSlash, err)
+	}
+	if !beforeStat.Mode().IsRegular() {
+		return "", fmt.Errorf("读取期间文件类型变化 %s", relSlash)
+	}
+	if beforeStat.Size() > wsMaxStreamFileBytes {
+		return "", fmt.Errorf("文件 %s 超过真实内容哈希大小上限(%d bytes)", relSlash, wsMaxStreamFileBytes)
+	}
+
 	h := sha256.New()
-	if _, err := io.Copy(h, f); err != nil {
-		return "", err
+	var totalRead int64
+	var sinceCheck int64
+	for {
+		n, rerr := f.Read(buf)
+		if n > 0 {
+			if _, werr := h.Write(buf[:n]); werr != nil {
+				return "", fmt.Errorf("计算文件哈希失败 %s: %v", relSlash, werr)
+			}
+			totalRead += int64(n)
+			sinceCheck += int64(n)
+			*remainBytes -= int64(n)
+			if *remainBytes < 0 {
+				return "", fmt.Errorf("工作区真实内容扫描总量超过上限(%d bytes)", wsScanMaxTotalBytes)
+			}
+			if wsOnHashChunk != nil {
+				wsOnHashChunk(relSlash, totalRead)
+			}
+			if sinceCheck >= 256*1024 {
+				sinceCheck = 0
+				if time.Now().After(deadline) {
+					return "", fmt.Errorf("工作区指纹扫描超时(%s)", wsScanMaxDuration)
+				}
+			}
+		}
+		if rerr != nil {
+			if errors.Is(rerr, io.EOF) {
+				break
+			}
+			return "", fmt.Errorf("读取文件内容失败 %s: %v", relSlash, rerr)
+		}
+	}
+
+	afterStat, err1 := f.Stat()
+	pathStat, err2 := os.Lstat(path)
+	if err1 != nil || err2 != nil ||
+		totalRead != beforeStat.Size() ||
+		afterStat.Size() != beforeStat.Size() ||
+		!afterStat.ModTime().Equal(beforeStat.ModTime()) ||
+		!os.SameFile(beforeStat, pathStat) {
+		return "", fmt.Errorf("读取期间文件发生变更: %s", relSlash)
 	}
 	return hex.EncodeToString(h.Sum(nil))[:16], nil
 }
