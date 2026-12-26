@@ -942,6 +942,19 @@ func run(args []string) int {
 		if cp.Objective != "" && (cp.Profile.Verifier == core.VerifierSelf || cp.Profile.Verifier == core.VerifierCheck) {
 			taskSystem = core.BuildGoalSystem(system, cp.Objective)
 		}
+		// 权限与边界交集：恢复绝不高于原检查点授权或当前启动策略。
+		effPerm := intersectPermission(cp.Profile.Permission, currentPermLevel(curMode, approvalOverride))
+		effBoundary := intersectBoundary(cp.Profile.Boundary, curBoundary)
+		cp.Profile.Permission = effPerm
+		cp.Profile.Boundary = effBoundary
+		applyPermMode(curGate, curGuard, modeForPerm(effPerm))
+		if curGate != nil {
+			curGate.SetApprovalLevel(perm.ApprovalLevel(effPerm))
+		}
+		if curGuard != nil {
+			curGuard.SetBoundary(perm.Boundary(effBoundary))
+		}
+
 		sess := core.NewSession(core.LoopConfig{
 			Model:         wrapProviderModel(model, cfg.Provider.Name),
 			Tools:         runner,
@@ -965,7 +978,7 @@ func run(args []string) int {
 			Guard:                pojiaGuard,
 			SessionID:            cp.SessionID,
 			TaskID:               cp.TaskID,
-			PlanMode:             cp.Profile.Permission == core.PermReadOnly,
+			PlanMode:             effPerm == core.PermReadOnly,
 			OnEvent:              func(e core.Event) { renderEvent(w, e) },
 		})
 		usageLedger.SetOnRecord(func(rec core.UsageRecord) {

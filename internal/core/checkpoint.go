@@ -33,35 +33,44 @@ const (
 	StageInterrupted   TaskStage = "interrupted"
 )
 
+// InFlightToolOp 记录在真实执行前已落盘的在途非只读工具调用（用于进程被强杀后防止盲重试，V113.1）。
+type InFlightToolOp struct {
+	Round     int       `json:"round"`
+	CallID    string    `json:"call_id,omitempty"`
+	ToolName  string    `json:"tool_name"`
+	StartedAt time.Time `json:"started_at"`
+}
+
 // DurableCheckpoint 是可落盘、可校验、可恢复的完整任务检查点。
 type DurableCheckpoint struct {
-	TaskID               string             `json:"task_id"`
-	SessionID            string             `json:"session_id,omitempty"`
-	WorkspaceRoot        string             `json:"workspace_root,omitempty"`
-	Profile              ExecutionProfile   `json:"profile"`
-	UserPrompt           string             `json:"user_prompt"`
-	Objective            string             `json:"objective,omitempty"`
-	Focus                string             `json:"focus,omitempty"`
-	Acceptance           []string           `json:"acceptance,omitempty"`
-	Check                *CheckSpec         `json:"check,omitempty"`
-	Stage                TaskStage          `json:"stage"`
-	Round                int                `json:"round"`
-	MaxRounds            int                `json:"max_rounds"`
-	StopReason           string             `json:"stop_reason,omitempty"`
-	VerifyStatus         VerifyStatus       `json:"verify_status,omitempty"`
-	GoalStatus           string             `json:"goal_status,omitempty"` // "met" | "not_met" | "blocked" | "unknown"
-	GoalEvidence         string             `json:"goal_evidence,omitempty"`
-	GoalRound            int                `json:"goal_round,omitempty"`
-	GoalCandidateVersion string             `json:"goal_candidate_version,omitempty"`
-	BestCandidate        string             `json:"best_candidate,omitempty"`
-	PrevCandidate        string             `json:"prev_candidate,omitempty"`
-	CandidateVersion     string             `json:"candidate_version,omitempty"`
-	VerifiedVersion      string             `json:"verified_version,omitempty"`
-	WorkspaceFingerprint string             `json:"workspace_fingerprint,omitempty"`
-	WorkspaceUnknown     bool               `json:"workspace_unknown,omitempty"`
-	WorkspaceHashes      map[string]string  `json:"workspace_hashes,omitempty"`
-	CompletedOps         []string           `json:"completed_ops,omitempty"`
-	PartialMutations     []string           `json:"partial_mutations,omitempty"`
+	TaskID               string              `json:"task_id"`
+	SessionID            string              `json:"session_id,omitempty"`
+	WorkspaceRoot        string              `json:"workspace_root,omitempty"`
+	Profile              ExecutionProfile    `json:"profile"`
+	UserPrompt           string              `json:"user_prompt"`
+	Objective            string              `json:"objective,omitempty"`
+	Focus                string              `json:"focus,omitempty"`
+	Acceptance           []string            `json:"acceptance,omitempty"`
+	Check                *CheckSpec          `json:"check,omitempty"`
+	Stage                TaskStage           `json:"stage"`
+	Round                int                 `json:"round"`
+	MaxRounds            int                 `json:"max_rounds"`
+	StopReason           string              `json:"stop_reason,omitempty"`
+	VerifyStatus         VerifyStatus        `json:"verify_status,omitempty"`
+	GoalStatus           string              `json:"goal_status,omitempty"` // "met" | "not_met" | "blocked" | "unknown"
+	GoalEvidence         string              `json:"goal_evidence,omitempty"`
+	GoalRound            int                 `json:"goal_round,omitempty"`
+	GoalCandidateVersion string              `json:"goal_candidate_version,omitempty"`
+	BestCandidate        string              `json:"best_candidate,omitempty"`
+	PrevCandidate        string              `json:"prev_candidate,omitempty"`
+	CandidateVersion     string              `json:"candidate_version,omitempty"`
+	VerifiedVersion      string              `json:"verified_version,omitempty"`
+	WorkspaceFingerprint string              `json:"workspace_fingerprint,omitempty"`
+	WorkspaceUnknown     bool                `json:"workspace_unknown,omitempty"`
+	WorkspaceHashes      map[string]string   `json:"workspace_hashes,omitempty"`
+	CompletedOps         []string            `json:"completed_ops,omitempty"`
+	PartialMutations     []string            `json:"partial_mutations,omitempty"`
+	InFlightOp           *InFlightToolOp     `json:"in_flight_op,omitempty"`
 	NextPrompt           string             `json:"next_prompt,omitempty"`
 	BudgetUSD            float64             `json:"budget_usd,omitempty"`
 	SpentUSD             float64             `json:"spent_usd,omitempty"`
@@ -428,10 +437,23 @@ func (s *Session) RunResumableTask(ctx context.Context, cfg ResumableTaskConfig)
 				Expected: cp.WorkspaceRoot, Actual: wsRoot,
 			}
 		}
-		// 2) 校验半完成不可逆写入（未经用户显式确认绝不静默重跑）
-		if len(cp.PartialMutations) > 0 && !cfg.ConfirmPartialRetry {
+		// 2) 校验半完成不可逆写入与在途操作（未经用户显式确认绝不静默重跑）
+		if (len(cp.PartialMutations) > 0 || cp.InFlightOp != nil) && !cfg.ConfirmPartialRetry {
+			tools := append([]string(nil), cp.PartialMutations...)
+			if cp.InFlightOp != nil && cp.InFlightOp.ToolName != "" {
+				found := false
+				for _, t := range tools {
+					if t == cp.InFlightOp.ToolName {
+						found = true
+						break
+					}
+				}
+				if !found {
+					tools = append(tools, cp.InFlightOp.ToolName)
+				}
+			}
 			return newTurnResult("error", 0, cp.TokensIn, cp.TokensOut), cp, &PartialExecutionError{
-				Stage: cp.Stage, Tools: append([]string(nil), cp.PartialMutations...),
+				Stage: cp.Stage, Tools: tools,
 			}
 		}
 		// 3) 无论是否允许漂移，恢复前都必须计算真实磁盘与指纹状态；
@@ -485,8 +507,9 @@ func (s *Session) RunResumableTask(ctx context.Context, cfg ResumableTaskConfig)
 				}
 			}
 		}
-		// 用户已显式确认继续：清除半完成告警标记
+		// 用户已显式确认继续：清除半完成告警与在途操作标记
 		cp.PartialMutations = nil
+		cp.InFlightOp = nil
 		// 恢复任务预算与历史消耗：无 tracker 时强制初始化，有 tracker 时与当前策略取安全交集，
 		// 绝不因重启绕过、丢失、上调或双计预算消耗。
 		if origCost != nil || cp.BudgetUSD > 0 || cp.UnknownBudgetPolicy == UnknownBudgetStrict {
@@ -749,7 +772,38 @@ func (s *Session) RunResumableTask(ctx context.Context, cfg ResumableTaskConfig)
 			if isGoalFlow {
 				s.hideGoalCheck = true
 			}
+			restoreBeforeTool := func() {}
+			if cfg.CheckpointPath != "" {
+				prevBefore := s.onBeforeTool
+				s.onBeforeTool = func(call ToolCall) {
+					switch call.Name {
+					case "Read", "Glob", "Grep", "Task":
+						return
+					}
+					cp.InFlightOp = &InFlightToolOp{
+						Round:     round,
+						CallID:    call.ID,
+						ToolName:  call.Name,
+						StartedAt: now(),
+					}
+					found := false
+					for _, m := range cp.PartialMutations {
+						if m == call.Name {
+							found = true
+							break
+						}
+					}
+					if !found {
+						cp.PartialMutations = append(cp.PartialMutations, call.Name)
+					}
+					cp.Stage = StageWritingFiles
+					cp.UpdatedAt = now()
+					_ = SaveCheckpoint(cfg.CheckpointPath, cp)
+				}
+				restoreBeforeTool = func() { s.onBeforeTool = prevBefore }
+			}
 			runRes := s.Run(taskCtx, prompt)
+			restoreBeforeTool()
 			s.hideGoalCheck = false
 			cp.TokensIn += runRes.InputTokens
 			cp.TokensOut += runRes.OutputTokens
@@ -814,6 +868,7 @@ func (s *Session) RunResumableTask(ctx context.Context, cfg ResumableTaskConfig)
 			cp.BestCandidate = finalText
 			cp.NextPrompt = ""
 			cp.PartialMutations = nil
+			cp.InFlightOp = nil
 			markOp(writeOpKey)
 			if err := persist(StageWritingFiles, "", VerifyUnknown); err != nil {
 				return newTurnResult("error", totalTurns, cp.TokensIn, cp.TokensOut), cp, err

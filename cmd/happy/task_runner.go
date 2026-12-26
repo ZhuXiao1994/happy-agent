@@ -103,10 +103,23 @@ func inspectCheckpoint(path, wsRoot string) (checkpointStatus, error) {
 		st.CanAutoResume = false
 		warns = append(warns, fmt.Sprintf("检查点工作区(%s)与当前工作区(%s)不一致", cp.WorkspaceRoot, wsRoot))
 	}
-	if len(cp.PartialMutations) > 0 {
+	if len(cp.PartialMutations) > 0 || cp.InFlightOp != nil {
 		st.NeedsPartialConfirm = true
 		st.CanAutoResume = false
-		warns = append(warns, fmt.Sprintf("上次中断前已执行部分写入/命令操作(%s)，需人工核对后显式确认续跑", strings.Join(cp.PartialMutations, ", ")))
+		tools := append([]string(nil), cp.PartialMutations...)
+		if cp.InFlightOp != nil && cp.InFlightOp.ToolName != "" {
+			found := false
+			for _, t := range tools {
+				if t == cp.InFlightOp.ToolName {
+					found = true
+					break
+				}
+			}
+			if !found {
+				tools = append(tools, cp.InFlightOp.ToolName)
+			}
+		}
+		warns = append(warns, fmt.Sprintf("上次中断前已执行部分写入/命令操作(%s)，需人工核对后显式确认续跑", strings.Join(tools, ", ")))
 	}
 	if wsRoot != "" && !st.WorkspaceMismatch {
 		if err := core.VerifyWorkspaceHashes(wsRoot, cp.WorkspaceHashes); err != nil {
@@ -139,6 +152,72 @@ func inspectCheckpoint(path, wsRoot string) (checkpointStatus, error) {
 	}
 	st.Warning = strings.Join(warns, "；")
 	return st, nil
+}
+
+// permissionRank 将批准档位映射为严格度序（值越小越严格）。
+func permissionRank(p core.PermissionLevel) int {
+	switch p {
+	case core.PermReadOnly:
+		return 0
+	case core.PermAsk:
+		return 1
+	case core.PermAuto:
+		return 2
+	default:
+		return 1
+	}
+}
+
+// intersectPermission 取检查点原授权与当前运行策略中更严格的一项，确保恢复绝不提权。
+func intersectPermission(orig, cur core.PermissionLevel) core.PermissionLevel {
+	if orig == "" {
+		return cur
+	}
+	if cur == "" {
+		return orig
+	}
+	if permissionRank(orig) <= permissionRank(cur) {
+		return orig
+	}
+	return cur
+}
+
+// intersectBoundary 取原检查点边界与当前边界中更严格的一项（workspace < global）。
+func intersectBoundary(orig, cur string) string {
+	o := strings.ToLower(strings.TrimSpace(orig))
+	c := strings.ToLower(strings.TrimSpace(cur))
+	if o == "workspace" || c == "workspace" {
+		return "workspace"
+	}
+	if o == "global" || c == "global" {
+		return "global"
+	}
+	return "workspace"
+}
+
+func currentPermLevel(mode string, approvalOverride core.PermissionLevel) core.PermissionLevel {
+	if approvalOverride != "" {
+		return approvalOverride
+	}
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case "plan":
+		return core.PermReadOnly
+	case "yolo", "goal", "loop":
+		return core.PermAuto
+	default:
+		return core.PermAsk
+	}
+}
+
+func modeForPerm(p core.PermissionLevel) string {
+	switch p {
+	case core.PermReadOnly:
+		return "plan"
+	case core.PermAuto:
+		return "yolo"
+	default:
+		return "default"
+	}
 }
 
 // buildTaskProfile 把五模式预设 + 可选正交审批覆盖 + 校验规格展开为 ExecutionProfile。
