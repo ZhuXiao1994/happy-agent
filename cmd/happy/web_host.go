@@ -85,6 +85,10 @@ type webHost struct {
 	pendingAttachMsgs []core.Message // 已 /upload 但尚未发出下一轮提问的附件消息
 	rounds            []*webRound
 	roundSeq          int64
+
+	// OS 进程完整性与工作区可写性探针缓存（key = root + "|" + allowProbe）
+	envProbeKey   string
+	envProbeCache EnvWriteStatus
 }
 
 func newWebHost(live *liveSession) *webHost {
@@ -157,6 +161,7 @@ type webState struct {
 	UsageErr      string                `json:"usageErr,omitempty"`
 	EvidenceErr   string                `json:"evidenceErr,omitempty"`
 	CheckpointErr string                `json:"checkpointErr,omitempty"`
+	EnvWrite      EnvWriteStatus        `json:"envWrite"`
 }
 
 func (h *webHost) state() webState {
@@ -221,6 +226,20 @@ func (h *webHost) state() webState {
 	if err := l.CheckpointError(); err != nil {
 		s.CheckpointErr = err.Error()
 	}
+	allowProbe := s.Mode != "plan"
+	probeKey := s.Workspace + "|" + strconv.FormatBool(allowProbe)
+	h.mu.Lock()
+	cached := h.envProbeKey == probeKey
+	envSt := h.envProbeCache
+	h.mu.Unlock()
+	if !cached {
+		envSt = inspectEnvWriteStatus(s.Workspace, allowProbe)
+		h.mu.Lock()
+		h.envProbeKey = probeKey
+		h.envProbeCache = envSt
+		h.mu.Unlock()
+	}
+	s.EnvWrite = envSt
 	return s
 }
 

@@ -3,6 +3,8 @@ package tools
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -60,5 +62,25 @@ func TestIOErr_MissingParentDir(t *testing.T) {
 	// 提示必须指向"先建目录"，而不是笼统的"文件不存在"
 	if !strings.Contains(res.Content, "目录") {
 		t.Errorf("应提示是目录问题，实得: %s", res.Content)
+	}
+}
+
+func TestFriendlyIOErrorPermissionAttribution(t *testing.T) {
+	msg := describeWriteErr("ARCHITECTURE.md", fs.ErrPermission)
+	for _, want := range []string{
+		"ARCHITECTURE.md",
+		"不是 happy 的 Plan 只读模式",
+		"Low Integrity",
+		"attrib -R",
+		"icacls",
+	} {
+		if !strings.Contains(msg, want) {
+			t.Fatalf("expected %q in permission error, got: %s", want, msg)
+		}
+	}
+
+	raw := describeWriteErr("probe.txt", errors.New("open probe.txt: Access is denied."))
+	if !strings.Contains(raw, "不是 happy 的 Plan 只读模式") || !strings.Contains(raw, "Low Integrity") {
+		t.Fatalf("expected OS/sandbox attribution for Access is denied, got: %s", raw)
 	}
 }

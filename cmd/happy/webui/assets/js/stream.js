@@ -63,6 +63,38 @@ export function applyState(s) {
   el.boundaryBtn.classList.toggle('global', isGlobal);
   el.permLabel.textContent = t('perm.prefix') + combinedPerm;
   el.permBtn.classList.toggle('warn-pill', isGlobal);
+  const envW = s.envWrite || null;
+  const envLow = !!(envW && envW.lowIntegrity);
+  const envDirRO = !!(envW && !envLow && envW.workspaceProbed && !envW.workspaceWritable);
+  const envBlocked = envLow || envDirRO;
+  el.permBtn.classList.toggle('env-blocked', envBlocked);
+  if (envBlocked) {
+    const titleText = envLow ? t('env.lowIntegrityTitle') : t('env.dirReadOnlyTitle');
+    el.permBtn.title = `${t('perm.tip')}\n⚠ ${titleText}`;
+  } else {
+    el.permBtn.title = t('perm.tip');
+  }
+  if (el.envBanner) {
+    el.envBanner.classList.toggle('hidden', !envBlocked);
+    if (envBlocked) {
+      const titleText = envLow ? t('env.lowIntegrityTitle') : t('env.dirReadOnlyTitle');
+      const descText = envLow ? t('env.lowIntegrityDesc') : t('env.dirReadOnlyDesc');
+      const hint = envW.fixHint ? ` <code>${esc(envW.fixHint)}</code>` : '';
+      el.envBanner.innerHTML = `<strong>⚠ ${esc(titleText)}</strong><span>${esc(descText)}</span>${hint}`;
+    } else {
+      el.envBanner.innerHTML = '';
+    }
+  }
+  if (el.permEnvWarn) {
+    el.permEnvWarn.classList.toggle('hidden', !envBlocked);
+    if (envBlocked) {
+      const warnText = envLow ? t('env.permWarnLow') : t('env.permWarnDir');
+      const hint = envW.fixHint ? `<div><code>${esc(envW.fixHint)}</code></div>` : '';
+      el.permEnvWarn.innerHTML = `<strong>⚠ ${esc(warnText)}</strong>${hint}`;
+    } else {
+      el.permEnvWarn.innerHTML = '';
+    }
+  }
   $$('button[data-perm]', el.permMenu).forEach((b) => {
     b.classList.toggle('active', b.dataset.perm === bnd);
   });

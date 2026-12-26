@@ -2287,6 +2287,9 @@ func run(args []string) int {
 			_ = w.Close()
 		}
 	}()
+	if envSt := inspectEnvWriteStatus(wsPath, false); envSt.LowIntegrity {
+		fmt.Fprintf(os.Stderr, "\n[警告] %s\n       修复命令（普通终端执行后重启）：%s\n\n", envSt.Reason, envSt.FixHint)
+	}
 	if web != nil {
 		if err := web.Serve(ctx, webPort, !noBrowser); err != nil {
 			fmt.Fprintf(os.Stderr, "Web 错误: %v\n", err)

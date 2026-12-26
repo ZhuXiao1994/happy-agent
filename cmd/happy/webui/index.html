@@ -125,6 +125,7 @@
     </header>
 
     <div id="conn-banner" class="conn-banner hidden" data-i18n="tb.disconnected">与本地服务的连接已断开，正在重连…</div>
+    <div id="env-banner" class="env-banner hidden" role="alert"></div>
 
     <section id="scroller">
       <div id="stream"></div>
@@ -245,6 +246,7 @@
                 <span id="perm-label">权限: 当前目录 · 询问</span>
               </button>
               <div class="pop-menu wide perm-menu hidden" id="perm-menu">
+                <div class="perm-env-warn hidden" id="perm-env-warn"></div>
                 <div class="perm-sec-title" data-i18n="perm.secBoundary">操作范围 · Boundary</div>
                 <button data-perm="workspace">
                   <div class="pm-col"><span data-i18n="perm.wsOpt">当前目录 (Workspace)</span><small data-i18n="perm.wsDesc">读写严格限制在当前项目内</small></div>

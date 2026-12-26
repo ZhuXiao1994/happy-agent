@@ -496,6 +496,32 @@ body.busy .live-dot { background: var(--accent); opacity: 1; animation: pulse 1.
   font-size: 12px;
 }
 
+.env-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  padding: 7px 14px;
+  margin: 0;
+  background: var(--warn-soft);
+  color: var(--warn);
+  border-bottom: 1px solid color-mix(in srgb, var(--warn) 35%, transparent);
+  font-size: 12px;
+  line-height: 1.45;
+  flex-shrink: 0;
+}
+.env-banner strong { font-weight: 650; }
+.env-banner code {
+  padding: 1px 6px;
+  border-radius: 5px;
+  background: color-mix(in srgb, var(--surface) 75%, transparent);
+  border: 1px solid color-mix(in srgb, var(--warn) 30%, transparent);
+  font-family: var(--mono);
+  font-size: 11px;
+  user-select: all;
+  word-break: break-all;
+}
+
 /* ───────── 响应式 ───────── */
 @media (max-width: 900px) {
   #sidebar {
