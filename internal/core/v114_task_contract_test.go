@@ -203,3 +203,49 @@ func TestV114_GoalRevisionInvalidatesOldPASSAndSurvivesCompaction(t *testing.T) 
 		t.Fatalf("v2 validation must be CURRENT, got %s", got)
 	}
 }
+
+func TestV114_ExtractSpecHintsSingleLineClauseSplitting(t *testing.T) {
+	t.Run("single_line_long_prompt_trailing_constraints", func(t *testing.T) {
+		prompt := `完善 service.go 中 DeleteOrder(role, id string) error：1) 不存在的订单返回 ErrNotFound；2) 非 admin 角色调用 auth.go 的 CanDelete(role) 返回 ErrForbidden 且不删除订单；3) 删除成功时若 s.Audit != nil 调用 s.Audit.Record("delete", role, id)，失败或拒绝时绝不记录审计；4) 为 DeleteOrder 补充简洁 GoDoc 注释说明权限与审计规则。约束：不得修改导出函数签名，不得修改或跳过 service_test.go。`
+		acc, cons := extractSpecHints(prompt)
+		if len(acc) != 0 {
+			t.Fatalf("expected no acceptance hints, got %v", acc)
+		}
+		if len(cons) != 2 {
+			t.Fatalf("expected 2 clean constraints, got %d: %v", len(cons), cons)
+		}
+		if cons[0] != "不得修改导出函数签名" || cons[1] != "不得修改或跳过 service_test.go" {
+			t.Fatalf("unexpected split constraints: %v", cons)
+		}
+	})
+
+	t.Run("single_line_both_acceptance_and_constraints", func(t *testing.T) {
+		prompt := "重构认证模块。验收：go test ./... 全绿；约束：保持 token 格式兼容，不要修改导出签名，仅限工作区内改动。"
+		acc, cons := extractSpecHints(prompt)
+		if len(acc) != 1 || acc[0] != "go test ./... 全绿" {
+			t.Fatalf("unexpected acceptance: %v", acc)
+		}
+		if len(cons) != 3 || cons[0] != "保持 token 格式兼容" || cons[1] != "不要修改导出签名" || cons[2] != "仅限工作区内改动" {
+			t.Fatalf("unexpected constraints: %v", cons)
+		}
+	})
+
+	t.Run("comma_inside_non_constraint_phrase_not_split", func(t *testing.T) {
+		prompt := "改造接口\n约束：保持响应字段 id, name, status 兼容；不得删除旧路由。"
+		_, cons := extractSpecHints(prompt)
+		if len(cons) != 2 || !strings.Contains(cons[0], "id") || !strings.Contains(cons[0], "status") || cons[1] != "不得删除旧路由" {
+			t.Fatalf("unexpected constraints preserving internal commas: %v", cons)
+		}
+	})
+
+	t.Run("unlabeled_fallback_kept", func(t *testing.T) {
+		prompt := "不得破坏旧版 API\n所有新增单测 must pass"
+		acc, cons := extractSpecHints(prompt)
+		if len(cons) != 1 || cons[0] != "不得破坏旧版 API" {
+			t.Fatalf("unexpected unlabeled constraints: %v", cons)
+		}
+		if len(acc) != 1 || acc[0] != "所有新增单测 must pass" {
+			t.Fatalf("unexpected unlabeled acceptance: %v", acc)
+		}
+	})
+}

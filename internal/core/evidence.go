@@ -1249,21 +1249,116 @@ func appendUniqueTrimmed(dst []string, s string) []string {
 	return append(dst, s)
 }
 
+var (
+	constraintLabels = []string{"constraints：", "constraints:", "constraint：", "constraint:", "约束：", "约束:"}
+	acceptanceLabels = []string{"acceptance：", "acceptance:", "验收：", "验收:"}
+	clauseSplitHeads = []string{"不得", "禁止", "不要", "不可", "不能", "严禁", "保持", "兼容", "仅", "must not", "do not", "don't", "never ", "keep "}
+)
+
+func findEarliestLabel(line string, labels []string) (idx, labelLen int, ok bool) {
+	low := strings.ToLower(line)
+	bestIdx := -1
+	bestLen := 0
+	for _, lb := range labels {
+		i := strings.Index(low, strings.ToLower(lb))
+		if i >= 0 && (bestIdx < 0 || i < bestIdx || (i == bestIdx && len(lb) > bestLen)) {
+			bestIdx = i
+			bestLen = len(lb)
+		}
+	}
+	if bestIdx < 0 {
+		return 0, 0, false
+	}
+	return bestIdx, bestLen, true
+}
+
+func extractLabeledSegment(line string, selfLabels, otherLabels []string) (string, bool) {
+	idx, lbLen, ok := findEarliestLabel(line, selfLabels)
+	if !ok {
+		return "", false
+	}
+	rest := line[idx+lbLen:]
+	if otherIdx, _, hasOther := findEarliestLabel(rest, otherLabels); hasOther {
+		rest = rest[:otherIdx]
+	}
+	return strings.Trim(strings.TrimSpace(rest), "。.;；、"), true
+}
+
+func startsWithClauseHead(s string) bool {
+	t := strings.TrimSpace(s)
+	low := strings.ToLower(t)
+	for _, h := range clauseSplitHeads {
+		if strings.HasPrefix(low, strings.ToLower(h)) {
+			return true
+		}
+	}
+	return false
+}
+
+func splitConstraintClauses(seg string) []string {
+	var out []string
+	semiParts := strings.FieldsFunc(seg, func(r rune) bool { return r == '；' || r == ';' })
+	for _, part := range semiParts {
+		p := strings.Trim(strings.TrimSpace(part), "。.,，、")
+		if p == "" {
+			continue
+		}
+		commaParts := strings.FieldsFunc(p, func(r rune) bool { return r == '，' || r == ',' })
+		if len(commaParts) <= 1 {
+			out = append(out, p)
+			continue
+		}
+		cur := strings.TrimSpace(commaParts[0])
+		for _, cp := range commaParts[1:] {
+			trimmed := strings.TrimSpace(cp)
+			if trimmed == "" {
+				continue
+			}
+			if startsWithClauseHead(trimmed) {
+				if curCleaned := strings.Trim(cur, "。.,，、"); curCleaned != "" {
+					out = append(out, curCleaned)
+				}
+				cur = trimmed
+			} else {
+				cur += "，" + trimmed
+			}
+		}
+		if curCleaned := strings.Trim(cur, "。.,，、"); curCleaned != "" {
+			out = append(out, curCleaned)
+		}
+	}
+	return out
+}
+
 func extractSpecHints(prompt string) (acceptance, constraints []string) {
 	for _, raw := range strings.Split(strings.ReplaceAll(prompt, "\r\n", "\n"), "\n") {
 		line := strings.TrimSpace(strings.TrimLeft(strings.TrimSpace(raw), "-*• "))
 		if line == "" {
 			continue
 		}
+		hasLabeled := false
+		if seg, ok := extractLabeledSegment(line, constraintLabels, acceptanceLabels); ok {
+			hasLabeled = true
+			for _, c := range splitConstraintClauses(seg) {
+				constraints = appendUniqueTrimmed(constraints, clampInline(c, 200))
+			}
+		}
+		if seg, ok := extractLabeledSegment(line, acceptanceLabels, constraintLabels); ok {
+			hasLabeled = true
+			if cleaned := clampInline(seg, 200); cleaned != "" {
+				acceptance = appendUniqueTrimmed(acceptance, cleaned)
+			}
+		}
+		if hasLabeled {
+			continue
+		}
 		low := strings.ToLower(line)
 		switch {
 		case strings.Contains(line, "约束") || strings.Contains(line, "不得") ||
 			strings.Contains(line, "禁止") || strings.Contains(line, "不要破坏") ||
-			strings.Contains(line, "零外部依赖") || strings.Contains(low, "must not") ||
-			strings.Contains(low, "constraint:"):
+			strings.Contains(line, "零外部依赖") || strings.Contains(low, "must not"):
 			constraints = appendUniqueTrimmed(constraints, clampInline(line, 200))
-		case strings.Contains(line, "验收") || strings.Contains(low, "acceptance:") ||
-			strings.Contains(low, "must pass"):
+		case strings.Contains(line, "验收") || strings.Contains(low, "must pass"):
 			acceptance = appendUniqueTrimmed(acceptance, clampInline(line, 200))
 		}
 	}
