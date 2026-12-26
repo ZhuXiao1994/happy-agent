@@ -175,9 +175,10 @@ type iterativeTaskOptions struct {
 	WorkspaceRoot       string
 	CheckpointPath      string
 	ResumeFrom          *core.DurableCheckpoint
-	AllowWorkspaceDrift bool
-	ConfirmPartialRetry bool
-	OnStagePersist      func(stage core.TaskStage, cp core.DurableCheckpoint)
+	AllowWorkspaceDrift   bool
+	ConfirmPartialRetry   bool
+	ConfirmBudgetOverride bool
+	OnStagePersist        func(stage core.TaskStage, cp core.DurableCheckpoint)
 }
 
 // runIterativeTask 是 CLI / TUI / Web 共用的正式可恢复迭代任务调度入口（V113-I01）。
@@ -214,9 +215,10 @@ func runIterativeTask(ctx context.Context, sess *core.Session, opts iterativeTas
 		WorkspaceRoot:       opts.WorkspaceRoot,
 		CheckpointPath:      opts.CheckpointPath,
 		ResumeFrom:          opts.ResumeFrom,
-		AllowWorkspaceDrift: opts.AllowWorkspaceDrift,
-		ConfirmPartialRetry: opts.ConfirmPartialRetry,
-		OnStagePersist:      opts.OnStagePersist,
+		AllowWorkspaceDrift:   opts.AllowWorkspaceDrift,
+		ConfirmPartialRetry:   opts.ConfirmPartialRetry,
+		ConfirmBudgetOverride: opts.ConfirmBudgetOverride,
+		OnStagePersist:        opts.OnStagePersist,
 	}
 	return sess.RunResumableTask(ctx, cfg)
 }

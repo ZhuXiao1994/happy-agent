@@ -189,8 +189,9 @@ func run(args []string) int {
 		checkCmdArg    string // --check "<cmd>"（阶段四：程序化验证命令）
 		resumeTaskArg  string // --resume-task [id|path]（V113-I01：恢复未完成任务检查点，区分于 --last）
 		hasResumeTask  bool
-		allowDriftArg  bool   // --allow-drift：显式确认忽略工作区漂移继续恢复
-		forceResumeArg bool   // --force-resume：显式确认重跑半完成写入阶段
+		allowDriftArg    bool // --allow-drift：显式确认忽略工作区漂移继续恢复
+		forceResumeArg   bool // --force-resume：显式确认重跑半完成写入阶段
+		confirmBudgetArg bool // --confirm-budget：显式确认覆盖/上调检查点预算上限
 		rootArg        string // --workspace 指定的初始工作区（T5：--root 已删除）
 		provArg        string
 		boundaryArg    string = "workspace"
@@ -287,6 +288,8 @@ func run(args []string) int {
 			allowDriftArg = true
 		case a == "--force-resume":
 			forceResumeArg = true
+		case a == "--confirm-budget":
+			confirmBudgetArg = true
 		case a == "--workspace" && i+1 < len(args):
 			i++
 			rootArg = args[i]
@@ -926,6 +929,13 @@ func run(args []string) int {
 			fmt.Fprintf(os.Stderr, "加载任务检查点失败: %v\n", lerr)
 			return 2
 		}
+		if cp.SessionID != "" {
+			if urecs, uerr := loadSessionUsage(store.Dir, cp.SessionID); uerr != nil {
+				fmt.Fprintf(os.Stderr, "[警告] 加载会话用量失败: %v\n", uerr)
+			} else if len(urecs) > 0 {
+				usageLedger.ReplaceRecords(urecs)
+			}
+		}
 		var out *os.File = os.Stdout
 		w := bufio.NewWriter(out)
 		taskSystem := system
@@ -933,13 +943,19 @@ func run(args []string) int {
 			taskSystem = core.BuildGoalSystem(system, cp.Objective)
 		}
 		sess := core.NewSession(core.LoopConfig{
-			Model:                wrapProviderModel(model, cfg.Provider.Name),
-			Tools:                runner,
-			System:               taskSystem,
-			MaxTurns:             cfg.MaxTurns,
-			MaxTokens:            cfg.MaxOutput,
-			ContextBudget:        budget,
-			Summarizer:           &core.Summarizer{Model: model},
+			Model:         wrapProviderModel(model, cfg.Provider.Name),
+			Tools:         runner,
+			System:        taskSystem,
+			MaxTurns:      cfg.MaxTurns,
+			MaxTokens:     cfg.MaxOutput,
+			ContextBudget: budget,
+			Summarizer:    &core.Summarizer{Model: model},
+			SummarizerFor: func() *core.Summarizer {
+				if summarizerRole.Configured && summarizerRole.Model != nil {
+					return &core.Summarizer{Model: summarizerRole.Model}
+				}
+				return &core.Summarizer{Model: wrapProviderModel(model, cfg.Provider.Name)}
+			},
 			Cost:                 costTracker,
 			UsageLedger:          usageLedger,
 			PricingFor:           pricingFn,
@@ -974,8 +990,9 @@ func run(args []string) int {
 			WorkspaceRoot:       wsPath,
 			CheckpointPath:      cpPath,
 			ResumeFrom:          &cp,
-			AllowWorkspaceDrift: allowDriftArg,
-			ConfirmPartialRetry: forceResumeArg,
+			AllowWorkspaceDrift:   allowDriftArg,
+			ConfirmPartialRetry:   forceResumeArg,
+			ConfirmBudgetOverride: confirmBudgetArg,
 		})
 		w.Flush()
 		if rerr != nil {
@@ -1064,6 +1081,13 @@ func run(args []string) int {
 			}
 		}
 
+		sessID := sid
+		cpPath := ""
+		if writer != nil {
+			sessID = writer.ID()
+			cpPath = checkpointFilePath(store.Dir, writer.ID())
+		}
+
 		sess := core.NewSession(core.LoopConfig{
 			Model:         wrapProviderModel(model, cfg.Provider.Name),
 			Tools:         runner,
@@ -1085,7 +1109,7 @@ func run(args []string) int {
 			JudgeReasoningEffort: judgeRole.Thinking,
 			WorkspaceRoot:        wsPath,
 			Guard:                pojiaGuard,
-			SessionID:            sid,
+			SessionID:            sessID,
 			PlanMode:             curMode == "plan" || approvalOverride == core.PermReadOnly,
 			OnEvent:              recSink,
 		})
@@ -1100,12 +1124,6 @@ func run(args []string) int {
 			sess.SetLedger(restoredEvidence)
 		}
 
-		cpPath := ""
-		sessID := sid
-		if writer != nil {
-			sessID = writer.ID()
-			cpPath = checkpointFilePath(store.Dir, writer.ID())
-		}
 		var checkSpec *core.CheckSpec
 		if strings.TrimSpace(checkCmdArg) != "" {
 			checkSpec = &core.CheckSpec{Command: strings.TrimSpace(checkCmdArg), CWD: wsPath}
@@ -1170,7 +1188,9 @@ func run(args []string) int {
 				}
 			}
 		} else {
+			restoreChat := sess.BindTaskContext(sessID, fmt.Sprintf("chat-%d", time.Now().UnixNano()))
 			res = sess.Run(ctx, single)
+			restoreChat()
 		}
 		// Bash 改动的告知（里程碑 165）。
 		//

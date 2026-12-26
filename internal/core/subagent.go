@@ -61,6 +61,26 @@ const defaultSubagentTimeout = 5 * time.Minute
 
 // RunExplore 跑一次探索型 subagent（上下文隔离，docs/04 §4.2）。
 func RunExplore(ctx context.Context, cfg SubagentConfig, question string) SubagentResult {
+	if rc, ok := taskRuntimeContextFrom(ctx); ok {
+		if rc.TaskID != "" {
+			cfg.TaskID = rc.TaskID
+		}
+		if rc.SessionID != "" {
+			cfg.SessionID = rc.SessionID
+		}
+		if rc.Cost != nil {
+			cfg.Cost = rc.Cost
+		}
+		if cfg.UsageLedger == nil && rc.UsageLedger != nil {
+			cfg.UsageLedger = rc.UsageLedger
+		}
+		if cfg.PricingFor == nil && rc.PricingFor != nil {
+			cfg.PricingFor = rc.PricingFor
+		}
+	}
+	if cfg.Cost != nil && cfg.Cost.Exceeded() {
+		return SubagentResult{Err: fmt.Errorf("探索子代理停止：%s", cfg.Cost.StopNote())}
+	}
 	if cfg.MaxTurns <= 0 {
 		cfg.MaxTurns = 30
 	}

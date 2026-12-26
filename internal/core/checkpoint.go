@@ -63,9 +63,16 @@ type DurableCheckpoint struct {
 	CompletedOps         []string           `json:"completed_ops,omitempty"`
 	PartialMutations     []string           `json:"partial_mutations,omitempty"`
 	NextPrompt           string             `json:"next_prompt,omitempty"`
-	BudgetUSD            float64            `json:"budget_usd,omitempty"`
-	SpentUSD             float64            `json:"spent_usd,omitempty"`
-	TokensIn             int                `json:"tokens_in"`
+	BudgetUSD            float64             `json:"budget_usd,omitempty"`
+	SpentUSD             float64             `json:"spent_usd,omitempty"`
+	EstimatedSpentUSD    float64             `json:"estimated_spent_usd,omitempty"`
+	UnknownUsageCalls    int                 `json:"unknown_usage_calls,omitempty"`
+	UnknownCostCalls     int                 `json:"unknown_cost_calls,omitempty"`
+	UnknownBudgetPolicy  UnknownBudgetPolicy `json:"unknown_budget_policy,omitempty"`
+	BudgetCallIDs        []string            `json:"budget_call_ids,omitempty"`
+	MaxDurationMs        int64               `json:"max_duration_ms,omitempty"`
+	ElapsedMs            int64               `json:"elapsed_ms,omitempty"`
+	TokensIn             int                 `json:"tokens_in"`
 	TokensOut            int                `json:"tokens_out"`
 	Evidence             EvidenceSnapshot   `json:"evidence"`
 	Reviews              []LoopReviewRecord `json:"reviews,omitempty"`
@@ -249,6 +256,43 @@ func VerifyWorkspaceHashes(root string, expected map[string]string) error {
 	return nil
 }
 
+func (cp DurableCheckpoint) budgetSnapshot() BudgetSnapshot {
+	return BudgetSnapshot{
+		BudgetUSD:         cp.BudgetUSD,
+		SpentUSD:          cp.SpentUSD,
+		EstimatedSpentUSD: cp.EstimatedSpentUSD,
+		UnknownUsageCalls: cp.UnknownUsageCalls,
+		UnknownCostCalls:  cp.UnknownCostCalls,
+		UnknownPolicy:     cp.UnknownBudgetPolicy,
+		CallIDs:           cp.BudgetCallIDs,
+	}
+}
+
+func resolveBudgetPolicy(cpBudget, curBudget float64, cpPolicy, curPolicy UnknownBudgetPolicy, confirmOverride bool) (float64, UnknownBudgetPolicy) {
+	if confirmOverride {
+		return curBudget, curPolicy
+	}
+	effBudget := 0.0
+	switch {
+	case cpBudget > 0 && curBudget > 0:
+		effBudget = cpBudget
+		if curBudget < effBudget {
+			effBudget = curBudget
+		}
+	case cpBudget > 0:
+		effBudget = cpBudget
+	case curBudget > 0:
+		effBudget = curBudget
+	}
+	effPolicy := cpPolicy
+	if cpPolicy == UnknownBudgetStrict || curPolicy == UnknownBudgetStrict {
+		effPolicy = UnknownBudgetStrict
+	} else if effPolicy == "" {
+		effPolicy = curPolicy
+	}
+	return effBudget, effPolicy
+}
+
 func normalizeGoalStatus(s string) string {
 	switch strings.ToLower(strings.TrimSpace(s)) {
 	case "met":
@@ -298,8 +342,9 @@ type ResumableTaskConfig struct {
 	TrackedFiles        []string           // 需要做磁盘字节指纹校验的文件列表（自动合并账本中改过的文件）
 	CheckpointPath      string             // 非空时每个阶段边界自动原子落盘
 	ResumeFrom          *DurableCheckpoint // 非空时从检查点恢复续跑
-	AllowWorkspaceDrift bool               // false 时发现工作区被外部修改立即拒绝静默继续
-	ConfirmPartialRetry bool               // false 时发现上次中断前有半完成写入操作立即拒绝静默重跑
+	AllowWorkspaceDrift   bool               // false 时发现工作区被外部修改立即拒绝静默继续
+	ConfirmPartialRetry   bool               // false 时发现上次中断前有半完成写入操作立即拒绝静默重跑
+	ConfirmBudgetOverride bool               // false 时恢复预算与当前策略取安全交集，禁止静默上调或取消上限
 	// OnStagePersist 可选测试/诊断钩子：每次检查点落盘后触发（便于确定性测试四阶段中断）。
 	OnStagePersist func(stage TaskStage, cp DurableCheckpoint)
 }
@@ -329,10 +374,10 @@ func (s *Session) RunResumableTask(ctx context.Context, cfg ResumableTaskConfig)
 		}
 	}
 	if cp.TaskID == "" {
-		cp.TaskID = s.activeTaskID()
+		cp.TaskID = nextGeneratedTaskID("task")
 	}
 	if cp.SessionID == "" {
-		cp.SessionID = s.cfg.SessionID
+		cp.SessionID = s.activeSessionID()
 	}
 
 	wsRoot := cfg.WorkspaceRoot
@@ -342,8 +387,29 @@ func (s *Session) RunResumableTask(ctx context.Context, cfg ResumableTaskConfig)
 	completedSet := map[string]bool{}
 	resuming := cfg.ResumeFrom != nil
 	reverifyOnlyFromCompleted := false
+	origCost := s.cost
+	restoreCost := func() {}
+	defer func() { restoreCost() }()
+	priorElapsedMs := int64(0)
+	runStart := now()
+	var effMaxDur time.Duration
 	if resuming {
 		cp = *cfg.ResumeFrom
+		if cp.TaskID == "" {
+			if cfg.TaskID != "" {
+				cp.TaskID = cfg.TaskID
+			} else {
+				cp.TaskID = nextGeneratedTaskID("task")
+			}
+		}
+		if cp.SessionID == "" {
+			if cfg.SessionID != "" {
+				cp.SessionID = cfg.SessionID
+			} else {
+				cp.SessionID = s.activeSessionID()
+			}
+		}
+		priorElapsedMs = cp.ElapsedMs
 		if wsRoot == "" {
 			wsRoot = cp.WorkspaceRoot
 		}
@@ -421,12 +487,39 @@ func (s *Session) RunResumableTask(ctx context.Context, cfg ResumableTaskConfig)
 		}
 		// 用户已显式确认继续：清除半完成告警标记
 		cp.PartialMutations = nil
-		// 恢复预算与历史消耗，绝不因重启重置预算上限
-		if s.cost != nil {
-			if cp.BudgetUSD > 0 && s.cost.Budget <= 0 {
-				s.cost.Budget = cp.BudgetUSD
+		// 恢复任务预算与历史消耗：无 tracker 时强制初始化，有 tracker 时与当前策略取安全交集，
+		// 绝不因重启绕过、丢失、上调或双计预算消耗。
+		if origCost != nil || cp.BudgetUSD > 0 || cp.UnknownBudgetPolicy == UnknownBudgetStrict {
+			curBudget := 0.0
+			var curPolicy UnknownBudgetPolicy
+			if origCost != nil {
+				curBudget = origCost.Budget
+				curPolicy = origCost.UnknownPolicy
 			}
-			s.cost.RestoreSpent(cp.SpentUSD, 0, 0)
+			effBudget, effPolicy := resolveBudgetPolicy(cp.BudgetUSD, curBudget, cp.UnknownBudgetPolicy, curPolicy, cfg.ConfirmBudgetOverride)
+			if origCost == nil {
+				taskCT := &CostTracker{Budget: effBudget, UnknownPolicy: effPolicy}
+				taskCT.BindTaskID(cp.TaskID)
+				taskCT.RestoreBudgetState(cp.budgetSnapshot())
+				s.cost = taskCT
+				restoreCost = func() { s.cost = nil }
+			} else if origCost.TaskID() != "" && origCost.TaskID() != cp.TaskID && (origCost.Cost() > 0 || origCost.EstimatedCost() > 0) {
+				taskCT := origCost.ClonePolicy(effBudget, effPolicy)
+				taskCT.BindTaskID(cp.TaskID)
+				taskCT.RestoreBudgetState(cp.budgetSnapshot())
+				s.cost = taskCT
+				restoreCost = func() { s.cost = origCost }
+			} else {
+				prevBudget, prevPolicy := origCost.Budget, origCost.UnknownPolicy
+				origCost.Budget = effBudget
+				origCost.UnknownPolicy = effPolicy
+				origCost.BindTaskID(cp.TaskID)
+				origCost.RestoreBudgetState(cp.budgetSnapshot())
+				restoreCost = func() {
+					origCost.Budget = prevBudget
+					origCost.UnknownPolicy = prevPolicy
+				}
+			}
 		}
 		// 恢复任务规格、证据账本与审稿历史
 		evDrifted := false
@@ -491,6 +584,22 @@ func (s *Session) RunResumableTask(ctx context.Context, cfg ResumableTaskConfig)
 			cp.GoalCandidateVersion = ""
 		}
 	}
+	// 显式绑定本轮任务的真实 SessionID / TaskID（绝不用 SessionID 冒充新 TaskID）
+	restoreTaskCtx := s.BindTaskContext(cp.SessionID, cp.TaskID)
+	defer restoreTaskCtx()
+
+	// 新任务若底层共享 CostTracker 上已有其他任务消费，切出独立任务预算避免跨任务误串花费
+	if !resuming && origCost != nil {
+		if origCost.TaskID() != "" && origCost.TaskID() != cp.TaskID && (origCost.Cost() > 0 || origCost.EstimatedCost() > 0) {
+			taskCT := origCost.ClonePolicy(origCost.Budget, origCost.UnknownPolicy)
+			taskCT.BindTaskID(cp.TaskID)
+			s.cost = taskCT
+			restoreCost = func() { s.cost = origCost }
+		} else {
+			origCost.BindTaskID(cp.TaskID)
+		}
+	}
+
 	if wsRoot != "" && s.Ledger().WorkspaceRoot() == "" {
 		s.Ledger().BindWorkspace(wsRoot)
 	}
@@ -528,9 +637,19 @@ func (s *Session) RunResumableTask(ctx context.Context, cfg ResumableTaskConfig)
 		cp.WorkspaceUnknown = cp.Evidence.Checkpoint.WorkspaceUnknown
 		cp.Reviews = s.ReviewHistory()
 		if s.cost != nil {
-			cp.BudgetUSD = s.cost.Budget
-			cp.SpentUSD = s.cost.Cost()
+			bs := s.cost.Snapshot()
+			cp.BudgetUSD = bs.BudgetUSD
+			cp.SpentUSD = bs.SpentUSD
+			cp.EstimatedSpentUSD = bs.EstimatedSpentUSD
+			cp.UnknownUsageCalls = bs.UnknownUsageCalls
+			cp.UnknownCostCalls = bs.UnknownCostCalls
+			cp.UnknownBudgetPolicy = bs.UnknownPolicy
+			cp.BudgetCallIDs = bs.CallIDs
 		}
+		if effMaxDur > 0 {
+			cp.MaxDurationMs = effMaxDur.Milliseconds()
+		}
+		cp.ElapsedMs = priorElapsedMs + now().Sub(runStart).Milliseconds()
 		if hashes, err := ComputeWorkspaceHashes(wsRoot, collectFiles()); err == nil {
 			cp.WorkspaceHashes = hashes
 		}
@@ -558,7 +677,30 @@ func (s *Session) RunResumableTask(ctx context.Context, cfg ResumableTaskConfig)
 	if maxDur <= 0 {
 		maxDur = defaultLoopMaxDuration
 	}
-	deadline := now().Add(maxDur)
+	effMaxDur = maxDur
+	if resuming && cp.MaxDurationMs > 0 {
+		savedDur := time.Duration(cp.MaxDurationMs) * time.Millisecond
+		if cfg.MaxDuration <= 0 || savedDur < effMaxDur {
+			effMaxDur = savedDur
+		}
+	}
+	remaining := effMaxDur
+	if resuming && priorElapsedMs > 0 {
+		remaining = effMaxDur - time.Duration(priorElapsedMs)*time.Millisecond
+		if remaining <= 0 {
+			reason := "loop-timeout"
+			if isGoalFlow {
+				reason = "goal-timeout"
+			}
+			pErr := persist(StageInterrupted, reason, VerifyUnknown)
+			r := newTurnResult(reason, 0, cp.TokensIn, cp.TokensOut)
+			r.VerifyStatus = VerifyUnknown
+			r.Final = cp.BestCandidate
+			s.UsageLedger().SetTaskVerifyStatus(cp.TaskID, VerifyUnknown)
+			return r, cp, pErr
+		}
+	}
+	deadline := now().Add(remaining)
 	if dl, ok := ctx.Deadline(); ok && dl.Before(deadline) {
 		deadline = dl
 	}

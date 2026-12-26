@@ -388,7 +388,9 @@ func (l *liveSession) Run(ctx context.Context, text string) core.TurnResult {
 		l.lastLoopRefined = refined
 		l.mu.Unlock()
 	} else {
+		restoreChat := s.BindTaskContext(sessID, fmt.Sprintf("chat-%d", time.Now().UnixNano()))
 		res = s.Run(turnCtx, text)
+		restoreChat()
 	}
 
 	// 记录 assistant 输出。
