@@ -152,12 +152,16 @@ type liveSession struct {
 	refreshModels   func(providerName string) ([]string, error)
 
 	// 角色路由与统一用量账本（阶段三：按会话隔离持久化 + 周期汇总）
-	rolesGet     func() map[string]config.RoleConfig
-	rolesSet     func(role string, rc config.RoleConfig) error
-	usageLedger  *core.UsageLedger
-	usageErr     error  // 最近一次用量/账单持久化或加载失败错误（不得静默吞掉）
-	billingHome  string // 独立账单根目录（<home>/billing/）
-	usageSummary func() core.TaskUsageSummary
+	rolesGet         func() map[string]config.RoleConfig
+	rolesSet         func(role string, rc config.RoleConfig) error
+	usageLedger      *core.UsageLedger
+	usageErr         error  // 最近一次用量/账单持久化或加载失败错误（不得静默吞掉）
+	evidenceErr      error  // 最近一次证据账本保存/恢复/漂移告警（V113-I02）
+	checkpointErr    error  // 最近一次可恢复任务检查点落盘失败错误（V113-I01）
+	billingHome      string // 独立账单根目录（<home>/billing/）
+	usageSummary     func() core.TaskUsageSummary
+	criticTools      core.ToolRunner      // 继承主 Gate/Guard 边界的只读工具集（V113-I03）
+	approvalOverride core.PermissionLevel // 可选正交审批覆盖（--approval）
 
 	// 会话统计（底栏展示）：累计轮次/步数/模型用时/工具用时/TTFT。
 	// 由 Run 与 RecordToolEvent 在事件流里增量累计。
@@ -270,7 +274,27 @@ func (l *liveSession) Run(ctx context.Context, text string) core.TurnResult {
 	var res core.TurnResult
 	l.mu.Lock()
 	l.lastLoopRefined = 0
+	l.checkpointErr = nil
+	boundary := l.boundary
+	appOverride := l.approvalOverride
+	criticTools := l.criticTools
+	root := l.wsRoot
+	st := l.store
+	checkCmd := strings.TrimSpace(l.loopCheckCmd)
 	l.mu.Unlock()
+	cpPath := ""
+	sessID := ""
+	if w != nil {
+		sessID = w.ID()
+		if st != nil {
+			cpPath = checkpointFilePath(st.Dir, w.ID())
+		}
+	}
+	var checkSpec *core.CheckSpec
+	if checkCmd != "" {
+		checkSpec = &core.CheckSpec{Command: checkCmd, CWD: root}
+	}
+
 	if mode == "goal" {
 		obj := goalObj
 		if obj == "" {
@@ -287,14 +311,32 @@ func (l *liveSession) Run(ctx context.Context, text string) core.TurnResult {
 				l.mu.Unlock()
 			}
 		}
-		var met bool
 		maxDur := time.Duration(0)
 		if l.goalMaxMinutes > 0 {
 			maxDur = time.Duration(l.goalMaxMinutes) * time.Minute
 		}
-		res, met = s.RunGoal(turnCtx, text, core.GoalConfig{
-			Objective: obj, MaxTurns: 200, MaxDuration: maxDur,
+		var cpErr error
+		res, _, cpErr = runIterativeTask(turnCtx, s, iterativeTaskOptions{
+			TaskID:           fmt.Sprintf("goal-%d", time.Now().UnixNano()),
+			SessionID:        sessID,
+			Mode:             "goal",
+			Boundary:         boundary,
+			ApprovalOverride: appOverride,
+			UserPrompt:       text,
+			Objective:        obj,
+			Check:            checkSpec,
+			CriticTools:      criticTools,
+			MaxRounds:        200,
+			MaxDuration:      maxDur,
+			WorkspaceRoot:    root,
+			CheckpointPath:   cpPath,
 		})
+		if cpErr != nil {
+			l.mu.Lock()
+			l.checkpointErr = cpErr
+			l.mu.Unlock()
+		}
+		met := res.VerifyStatus == core.VerifyPass
 		if l.onGoalDone != nil {
 			l.onGoalDone(met)
 		}
@@ -303,24 +345,37 @@ func (l *liveSession) Run(ctx context.Context, text string) core.TurnResult {
 		maxRounds := l.loopMaxRounds
 		maxMin := l.loopMaxMinutes
 		focus := l.loopFocus
-		checkCmd := l.loopCheckCmd
-		root := l.wsRoot
 		l.mu.Unlock()
 		var maxDur time.Duration
 		if maxMin > 0 {
 			maxDur = time.Duration(maxMin) * time.Minute
 		}
-		var checkSpec *core.CheckSpec
-		if strings.TrimSpace(checkCmd) != "" {
-			checkSpec = &core.CheckSpec{Command: strings.TrimSpace(checkCmd), CWD: root}
-		}
-		var refined int
-		res, refined = s.RunLoopRefine(turnCtx, text, core.LoopRefineConfig{
-			MaxRounds:   maxRounds,
-			MaxDuration: maxDur,
-			Focus:       focus,
-			Check:       checkSpec,
+		var cp core.DurableCheckpoint
+		var cpErr error
+		res, cp, cpErr = runIterativeTask(turnCtx, s, iterativeTaskOptions{
+			TaskID:           fmt.Sprintf("loop-%d", time.Now().UnixNano()),
+			SessionID:        sessID,
+			Mode:             "loop",
+			Boundary:         boundary,
+			ApprovalOverride: appOverride,
+			UserPrompt:       text,
+			Focus:            focus,
+			Check:            checkSpec,
+			CriticTools:      criticTools,
+			MaxRounds:        maxRounds,
+			MaxDuration:      maxDur,
+			WorkspaceRoot:    root,
+			CheckpointPath:   cpPath,
 		})
+		if cpErr != nil {
+			l.mu.Lock()
+			l.checkpointErr = cpErr
+			l.mu.Unlock()
+		}
+		refined := cp.Round - 1
+		if refined < 0 {
+			refined = 0
+		}
 		l.mu.Lock()
 		l.lastLoopRefined = refined
 		l.mu.Unlock()
@@ -336,11 +391,12 @@ func (l *liveSession) Run(ctx context.Context, text string) core.TurnResult {
 	if w != nil {
 		w.NoteTurn(text)
 		l.recAppend(w, session.Record{T: "assistant", Text: res.Final, Reason: res.Reason})
-		// 阶段二：将完整任务级证据账本（含本地 diff 与完整测试日志）落盘到会话目录旁侧文件。
+		// 阶段二 & V113-I02：将完整任务级证据账本原子落盘，失败显式记录不静默。
 		if l.store != nil && s != nil && s.Ledger().HasEvidence() {
-			if raw, merr := s.Ledger().MarshalJSON(); merr == nil {
-				evPath := filepath.Join(l.store.Dir, "sessions", w.ID()+".evidence.json")
-				_ = os.WriteFile(evPath, raw, 0o600)
+			if serr := saveSessionEvidence(l.store.Dir, w.ID(), s.Ledger()); serr != nil {
+				l.mu.Lock()
+				l.evidenceErr = fmt.Errorf("保存证据账本失败: %w", serr)
+				l.mu.Unlock()
 			}
 		}
 		// 阶段三+：将当前会话的用量与费用账本落盘到 <id>.usage.json。
@@ -737,6 +793,10 @@ func (l *liveSession) NewSession() error {
 		s.History().Reset()
 		s.Ledger().Reset()
 	}
+	l.mu.Lock()
+	l.evidenceErr = nil
+	l.checkpointErr = nil
+	l.mu.Unlock()
 	l.resetUsageLedger()
 	return nil
 }
@@ -781,6 +841,8 @@ func (l *liveSession) ClearSession() error {
 	// 历史现在为空，且 writer 就是这份空历史对应的文件 → /export 直接读文件即可。
 	l.restoredHistory = false
 	l.recErr = nil
+	l.evidenceErr = nil
+	l.checkpointErr = nil
 	l.goalObjective = ""
 	l.loopFocus = ""
 	// 会话统计归零（底栏的 轮/步/模型用时/工具用时/TTFT 都是"当前会话的内容"）。
@@ -1062,6 +1124,183 @@ func (l *liveSession) UsageError() error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return l.usageErr
+}
+
+// EvidenceError 返回最近一次证据账本加载/保存/版本漂移告警（V113-I02）。
+func (l *liveSession) EvidenceError() error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.evidenceErr
+}
+
+// CheckpointError 返回最近一次检查点持久化错误（V113-I01）。
+func (l *liveSession) CheckpointError() error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.checkpointErr
+}
+
+// SetCriticTools 注入继承主 Gate/Guard 边界的受限只读工具集（供 Loop Judge 核查代码，V113-I03）。
+func (l *liveSession) SetCriticTools(r core.ToolRunner) {
+	l.mu.Lock()
+	l.criticTools = r
+	l.mu.Unlock()
+}
+
+// loadEvidenceLedgerFor 从磁盘恢复指定会话的证据账本并校验工作区漂移（V113-I02）。
+// 损坏/解析失败/漂移/未知态一律写入 evidenceErr 供 UI/CLI 明确提示，绝不静默采用错误证据。
+func (l *liveSession) loadEvidenceLedgerFor(storeDir, sessionID string) {
+	l.mu.Lock()
+	s := l.sess
+	wsRoot := l.wsRoot
+	l.mu.Unlock()
+	if s == nil {
+		return
+	}
+	led, warn, err := loadSessionEvidence(storeDir, sessionID, wsRoot)
+	if err != nil {
+		s.SetLedger(core.NewEvidenceLedger())
+		if wsRoot != "" {
+			s.Ledger().BindWorkspace(wsRoot)
+		}
+		l.mu.Lock()
+		l.evidenceErr = err
+		l.mu.Unlock()
+		return
+	}
+	if led != nil {
+		s.SetLedger(led)
+	} else {
+		s.SetLedger(core.NewEvidenceLedger())
+		if wsRoot != "" {
+			s.Ledger().BindWorkspace(wsRoot)
+		}
+	}
+	l.mu.Lock()
+	if warn != "" {
+		l.evidenceErr = errors.New(warn)
+	} else {
+		l.evidenceErr = nil
+	}
+	l.mu.Unlock()
+}
+
+// InspectCheckpoint 预检指定前缀（空则优先当前会话或最近未完成任务）的可恢复检查点状态。
+func (l *liveSession) InspectCheckpoint(prefix string) (checkpointStatus, error) {
+	l.mu.Lock()
+	st := l.store
+	w := l.writer
+	wsRoot := l.wsRoot
+	l.mu.Unlock()
+	if st == nil {
+		return checkpointStatus{}, fmt.Errorf("未启用会话存储")
+	}
+	ref := strings.TrimSpace(prefix)
+	if ref == "" && w != nil {
+		cand := checkpointFilePath(st.Dir, w.ID())
+		if _, err := os.Stat(cand); err == nil {
+			return inspectCheckpoint(cand, wsRoot)
+		}
+	}
+	p, err := findCheckpointFile(st.Dir, ref)
+	if err != nil {
+		return checkpointStatus{}, err
+	}
+	return inspectCheckpoint(p, wsRoot)
+}
+
+// CheckpointSummary 返回当前可恢复任务检查点的单行摘要（供 TUI `/resume-task` 展示）。
+func (l *liveSession) CheckpointSummary(prefix string) (string, error) {
+	cs, err := l.InspectCheckpoint(prefix)
+	if err != nil {
+		return "", err
+	}
+	cp := cs.Checkpoint
+	line := fmt.Sprintf("task=%s stage=%s round=%d/%d stop=%s verify=%s spent=$%.4f",
+		cp.TaskID, cp.Stage, cp.Round, cp.MaxRounds, cp.StopReason, cp.VerifyStatus, cp.SpentUSD)
+	if cs.Warning != "" {
+		line += " [告警: " + cs.Warning + "]"
+	}
+	return line, nil
+}
+
+// ResumeTask 从落盘任务检查点显式恢复未完成任务（严格区分于 Resume 恢复对话历史，V113-I01）。
+func (l *liveSession) ResumeTask(ctx context.Context, prefix string, allowDrift, confirmPartial bool) (core.TurnResult, error) {
+	l.mu.Lock()
+	st := l.store
+	s := l.sess
+	w := l.writer
+	wsRoot := l.wsRoot
+	criticTools := l.criticTools
+	maxMin := l.loopMaxMinutes
+	if maxMin <= 0 {
+		maxMin = l.goalMaxMinutes
+	}
+	l.mu.Unlock()
+	if st == nil || s == nil {
+		return core.TurnResult{Reason: "error"}, fmt.Errorf("当前会话不支持任务检查点恢复")
+	}
+	ref := strings.TrimSpace(prefix)
+	if ref == "" && w != nil {
+		cand := checkpointFilePath(st.Dir, w.ID())
+		if _, err := os.Stat(cand); err == nil {
+			ref = cand
+		}
+	}
+	p, err := findCheckpointFile(st.Dir, ref)
+	if err != nil {
+		return core.TurnResult{Reason: "error"}, err
+	}
+	cp, err := core.LoadCheckpoint(p)
+	if err != nil {
+		return core.TurnResult{Reason: "error"}, err
+	}
+	var maxDur time.Duration
+	if maxMin > 0 {
+		maxDur = time.Duration(maxMin) * time.Minute
+	}
+	turnCtx, cancel := context.WithCancelCause(ctx)
+	l.mu.Lock()
+	l.cancelTurn = cancel
+	l.cancelRequested = false
+	l.mu.Unlock()
+	defer func() {
+		l.mu.Lock()
+		l.cancelTurn = nil
+		l.cancelRequested = false
+		l.mu.Unlock()
+		cancel(nil)
+	}()
+
+	res, _, runErr := runIterativeTask(turnCtx, s, iterativeTaskOptions{
+		TaskID:              cp.TaskID,
+		SessionID:           cp.SessionID,
+		Check:               cp.Check,
+		CriticTools:         criticTools,
+		MaxRounds:           cp.MaxRounds,
+		MaxDuration:         maxDur,
+		WorkspaceRoot:       wsRoot,
+		CheckpointPath:      p,
+		ResumeFrom:          &cp,
+		AllowWorkspaceDrift: allowDrift,
+		ConfirmPartialRetry: confirmPartial,
+	})
+	if runErr != nil {
+		return res, runErr
+	}
+	sid := cp.SessionID
+	if sid == "" && w != nil {
+		sid = w.ID()
+	}
+	if sid != "" {
+		if serr := saveSessionEvidence(st.Dir, sid, s.Ledger()); serr != nil {
+			l.mu.Lock()
+			l.evidenceErr = fmt.Errorf("保存证据账本失败: %w", serr)
+			l.mu.Unlock()
+		}
+		_ = saveSessionUsage(st.Dir, sid, l.activeUsageLedger())
+	}
+	return res, nil
 }
 
 func (l *liveSession) persistUsageLedger() {
@@ -1422,6 +1661,7 @@ func (l *liveSession) Resume(prefix string) error {
 	l.restoredHistory = true
 	l.mu.Unlock()
 	l.loadUsageLedgerFor(st.Dir, entry.ID)
+	l.loadEvidenceLedgerFor(st.Dir, entry.ID)
 	return nil
 }
 

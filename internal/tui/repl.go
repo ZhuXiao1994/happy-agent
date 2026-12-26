@@ -262,6 +262,12 @@ type trashSession interface {
 	EmptyTrash() (int, error)
 }
 
+// taskResumer 是 Session 的可选扩展接口：显式恢复未完成任务检查点（严格区分于 /resume 恢复对话历史，V113-I01）。
+type taskResumer interface {
+	CheckpointSummary(prefix string) (string, error)
+	ResumeTask(ctx context.Context, prefix string, allowDrift, confirmPartial bool) (core.TurnResult, error)
+}
+
 // ModelStatusInfo 是 /model 命令的展示数据。
 type ModelStatusInfo struct {
 	Current     string   // 当前 provider 名
@@ -1218,6 +1224,48 @@ func (r *REPL) handleCommand(cmd string) bool {
 		} else {
 			// 换了会话就换一屏：旧会话的文字留着会被误当成当前上下文。
 			r.afterSessionLoad(i18n.Tf("resume.done", arg))
+		}
+		r.out.Flush()
+
+	case "/resume-task":
+		tr, ok := r.Sess.(taskResumer)
+		if !ok {
+			fmt.Fprintln(r.out, style.FG(style.Warn, "当前会话不支持任务检查点恢复"))
+			r.out.Flush()
+			return true
+		}
+		var prefix string
+		allowDrift, confirmPartial, inspectOnly := false, false, false
+		for _, tok := range strings.Fields(arg) {
+			switch tok {
+			case "--allow-drift":
+				allowDrift = true
+			case "--force", "--force-resume":
+				confirmPartial = true
+			case "--status", "--inspect":
+				inspectOnly = true
+			default:
+				if prefix == "" {
+					prefix = tok
+				}
+			}
+		}
+		if inspectOnly {
+			if summary, err := tr.CheckpointSummary(prefix); err != nil {
+				fmt.Fprintf(r.out, "%s\n", style.FG(style.Error, err.Error()))
+			} else {
+				fmt.Fprintf(r.out, "%s\n", style.FG(style.Accent, summary))
+			}
+			r.out.Flush()
+			return true
+		}
+		res, err := tr.ResumeTask(context.Background(), prefix, allowDrift, confirmPartial)
+		if err != nil {
+			fmt.Fprintf(r.out, "%s\n", style.FG(style.Error, "任务恢复中止: "+err.Error()))
+		} else {
+			r.showRunNotice(res)
+			fmt.Fprintf(r.out, "%s\n", style.FG(style.Accent,
+				fmt.Sprintf("[任务恢复完成] reason=%s verify=%s", res.Reason, res.VerifyStatus)))
 		}
 		r.out.Flush()
 

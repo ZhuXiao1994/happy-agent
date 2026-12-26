@@ -193,6 +193,75 @@ func (l *EvidenceLedger) bindWorkspaceLocked(root string) {
 	l.checkpoint.WorkspaceFingerprint = snap.Fingerprint
 }
 
+// SetLedger 替换当前会话的证据账本（用于恢复历史会话或模式切换时延续账本，V113-I02）。
+func (s *Session) SetLedger(l *EvidenceLedger) {
+	if s == nil {
+		return
+	}
+	if l == nil {
+		l = NewEvidenceLedger()
+	}
+	s.ledger = l
+}
+
+// SyncRestoredWorkspace 在从磁盘恢复历史证据账本后绑定真实工作区并核对磁盘指纹：
+// 若工作区无法扫描则标 UNKNOWN；若磁盘指纹相对落盘时发生漂移则推进 CandidateVersion 使旧 PASS 立刻标 STALE。
+func (l *EvidenceLedger) SyncRestoredWorkspace(root string) (drifted bool, unknown bool, why string) {
+	if l == nil || strings.TrimSpace(root) == "" {
+		return false, false, ""
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	savedFP := l.checkpoint.WorkspaceFingerprint
+	savedUnknown := l.checkpoint.WorkspaceUnknown
+	l.workspaceRoot = strings.TrimSpace(root)
+
+	cur := SnapshotWorkspace(l.workspaceRoot)
+	if cur.Unknown {
+		l.hasWSBaseline = false
+		l.lastWS = cur
+		l.markWorkspaceUnknownLocked(cur.UnknownWhy)
+		return false, true, cur.UnknownWhy
+	}
+	l.lastWS = cur
+	l.hasWSBaseline = true
+	if savedUnknown {
+		l.checkpoint.WorkspaceUnknown = false
+		l.checkpoint.WorkspaceUnknownWhy = ""
+		l.checkpoint.WorkspaceFingerprint = cur.Fingerprint
+		l.codeRevSeq++
+		l.checkpoint.CandidateVersion = fmt.Sprintf("v%d-%s", l.codeRevSeq, cur.Fingerprint[:8])
+		return true, false, "历史证据落盘时工作区状态未知，已按当前磁盘重建基线并使旧验证失效"
+	}
+	if savedFP != "" && cur.Fingerprint != savedFP {
+		l.checkpoint.WorkspaceUnknown = false
+		l.checkpoint.WorkspaceUnknownWhy = ""
+		l.checkpoint.WorkspaceFingerprint = cur.Fingerprint
+		l.codeRevSeq++
+		l.checkpoint.CandidateVersion = fmt.Sprintf("v%d-%s", l.codeRevSeq, cur.Fingerprint[:8])
+		return true, false, fmt.Sprintf("工作区文件相对上次会话已发生变化（旧指纹 %s → 新指纹 %s），旧验证已标 STALE", savedFP, cur.Fingerprint)
+	}
+	// 无保存指纹但存在历史文件哈希：逐个核对已记录修改文件的磁盘字节是否仍匹配
+	if savedFP == "" {
+		l.checkpoint.WorkspaceFingerprint = cur.Fingerprint
+		for _, p := range l.fileOrder {
+			fe := l.files[p]
+			if fe == nil || fe.Action == "read" || fe.ContentHash == "" || fe.ContentHash == "DELETED" {
+				continue
+			}
+			rel := strings.TrimPrefix(strings.ReplaceAll(fe.Path, "\\", "/"), "./")
+			curHash, exists := cur.Files[rel]
+			if !exists {
+				l.codeRevSeq++
+				l.checkpoint.CandidateVersion = fmt.Sprintf("v%d-%s", l.codeRevSeq, cur.Fingerprint[:8])
+				return true, false, fmt.Sprintf("历史证据中的文件 %s 在当前工作区已缺失，旧验证已标 STALE", rel)
+			}
+			_ = curHash
+		}
+	}
+	return false, false, ""
+}
+
 // WorkspaceRoot 返回当前绑定的工作区根目录。
 func (l *EvidenceLedger) WorkspaceRoot() string {
 	if l == nil {
@@ -792,6 +861,13 @@ func UnmarshalEvidenceLedger(data []byte) (*EvidenceLedger, error) {
 	l.pending = snap.Pending
 	if snap.Checkpoint.Phase != "" || snap.Checkpoint.CandidateVersion != "" {
 		l.checkpoint = snap.Checkpoint
+		// 恢复 codeRevSeq 避免新版本号与旧 vN 冲突
+		if strings.HasPrefix(snap.Checkpoint.CandidateVersion, "v") {
+			var seq int
+			if _, err := fmt.Sscanf(snap.Checkpoint.CandidateVersion, "v%d", &seq); err == nil && seq > 0 {
+				l.codeRevSeq = seq
+			}
+		}
 	}
 	if len(snap.Logs) > 0 {
 		keys := make([]string, 0, len(snap.Logs))

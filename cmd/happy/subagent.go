@@ -64,11 +64,12 @@ type workspaceToolsConfig struct {
 
 // workspaceToolsBundle 是工作区工具装配结果。
 type workspaceToolsBundle struct {
-	Guard  *perm.Guard
-	Gate   *perm.Gate
-	Hook   *policy.Hook
-	Reg    *tools.Registry
-	Runner core.ToolRunner
+	Guard       *perm.Guard
+	Gate        *perm.Gate
+	Hook        *policy.Hook
+	Reg         *tools.Registry
+	Runner      core.ToolRunner
+	CriticTools core.ToolRunner // 继承主 Gate/Guard 边界的受限只读工具集（Read/Glob/Grep），供 Judge 核查代码（V113-I03）
 }
 
 // assembleWorkspaceTools 统一构建工作区的权限守卫、权限闸门、主 Agent 与探索子代理工具链。
@@ -92,16 +93,19 @@ func assembleWorkspaceTools(cfg workspaceToolsConfig) (*workspaceToolsBundle, er
 	reg.Add(&tools.Write{Root: cfg.Root})
 	reg.Add(&tools.Bash{Root: cfg.Root})
 
+	// 始终构建继承主 Gate/Guard 边界的受限只读工具集，供 Explore 子代理与 Loop Judge 复用（V113-I03）。
+	roTools := tools.NewRegistry()
+	roTools.Add(&tools.Read{Root: cfg.Root})
+	roTools.Add(&tools.Glob{Root: cfg.Root})
+	roTools.Add(&tools.Grep{Root: cfg.Root})
+	roHook := policy.NewSubagentHook(gate, cfg.Root)
+	roRunner := tools.AsRunnerWithHook(roTools, roHook)
+
 	if cfg.EnableSubagent {
-		subTools := tools.NewRegistry()
-		subTools.Add(&tools.Read{Root: cfg.Root})
-		subTools.Add(&tools.Glob{Root: cfg.Root})
-		subTools.Add(&tools.Grep{Root: cfg.Root})
-		subHook := policy.NewSubagentHook(gate, cfg.Root)
 		reg.Add(&subagentTool{
 			cfg: core.SubagentConfig{
 				Model:           cfg.Model,
-				Tools:           tools.AsRunnerWithHook(subTools, subHook),
+				Tools:           roRunner,
 				MaxTurns:        30,
 				MaxTokens:       cfg.MaxOutputTokens,
 				ContextBudget:   cfg.SubagentContextBudget,
@@ -119,10 +123,11 @@ func assembleWorkspaceTools(cfg workspaceToolsConfig) (*workspaceToolsBundle, er
 	}
 
 	return &workspaceToolsBundle{
-		Guard:  g,
-		Gate:   gate,
-		Hook:   h,
-		Reg:    reg,
-		Runner: tools.AsRunnerWithHook(reg, h),
+		Guard:       g,
+		Gate:        gate,
+		Hook:        h,
+		Reg:         reg,
+		Runner:      tools.AsRunnerWithHook(reg, h),
+		CriticTools: roRunner,
 	}, nil
 }

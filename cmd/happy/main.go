@@ -183,25 +183,29 @@ func applyPermMode(gate *perm.Gate, guard *perm.Guard, mode string) {
 func run(args []string) int {
 	// 【阶段 0】参数解析：把所有开关解析进局部变量。未知的 -开头参数直接报错退出（退出码 2）。
 	var (
-		single      string
-		modeArg     string
-		approvalArg string // --approval read-only|ask|auto（阶段四：显式批准档位覆盖）
-		checkCmdArg string // --check "<cmd>"（阶段四：程序化验证命令）
-		rootArg     string // --workspace 指定的初始工作区（T5：--root 已删除）
-		provArg     string
-		boundaryArg string = "workspace"
-		yoloArg     bool
-		verbose     bool
-		lastArg     bool
-		pojiaArg    *bool
-		doctorArg   bool
-		showVer     bool
-		showHelp    bool
-		dumpCfg     bool
-		pojiaDetect bool
-		webArg      bool   // --web：启动浏览器前端（docs/design/20 阶段1）
-		webPortArg  string // --web=PORT
-		noBrowser   bool   // --no-browser：--web 时不自动打开浏览器
+		single         string
+		modeArg        string
+		approvalArg    string // --approval read-only|ask|auto（阶段四：显式批准档位覆盖）
+		checkCmdArg    string // --check "<cmd>"（阶段四：程序化验证命令）
+		resumeTaskArg  string // --resume-task [id|path]（V113-I01：恢复未完成任务检查点，区分于 --last）
+		hasResumeTask  bool
+		allowDriftArg  bool   // --allow-drift：显式确认忽略工作区漂移继续恢复
+		forceResumeArg bool   // --force-resume：显式确认重跑半完成写入阶段
+		rootArg        string // --workspace 指定的初始工作区（T5：--root 已删除）
+		provArg        string
+		boundaryArg    string = "workspace"
+		yoloArg        bool
+		verbose        bool
+		lastArg        bool
+		pojiaArg       *bool
+		doctorArg      bool
+		showVer        bool
+		showHelp       bool
+		dumpCfg        bool
+		pojiaDetect    bool
+		webArg         bool   // --web：启动浏览器前端（docs/design/20 阶段1）
+		webPortArg     string // --web=PORT
+		noBrowser      bool   // --no-browser：--web 时不自动打开浏览器
 	)
 	for i := 0; i < len(args); i++ {
 		a := args[i]
@@ -270,6 +274,19 @@ func run(args []string) int {
 			checkCmdArg = args[i]
 		case strings.HasPrefix(a, "--check="):
 			checkCmdArg = strings.TrimPrefix(a, "--check=")
+		case a == "--resume-task":
+			hasResumeTask = true
+			if i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") {
+				i++
+				resumeTaskArg = args[i]
+			}
+		case strings.HasPrefix(a, "--resume-task="):
+			hasResumeTask = true
+			resumeTaskArg = strings.TrimPrefix(a, "--resume-task=")
+		case a == "--allow-drift":
+			allowDriftArg = true
+		case a == "--force-resume":
+			forceResumeArg = true
 		case a == "--workspace" && i+1 < len(args):
 			i++
 			rootArg = args[i]
@@ -538,6 +555,7 @@ func run(args []string) int {
 		system       string // 完整 system prompt（破甲组装后）
 		store        *session.Store
 		wsPath       string // 当前工作区绝对路径（对外叫 workspace）
+		criticTools  core.ToolRunner
 		activeLedger func() *core.EvidenceLedger
 	)
 
@@ -705,6 +723,7 @@ func run(args []string) int {
 			return fmt.Errorf("初始化权限守卫失败: %w", gerr)
 		}
 		g, gate, h := wsBundle.Guard, wsBundle.Gate, wsBundle.Hook
+		criticTools = wsBundle.CriticTools
 		// 记下当前工作区的判定器，供 /mode 切换时同步模式（里程碑 206）。
 		curGate, curGuard = gate, g
 		if approvalOverride != "" {
@@ -857,6 +876,7 @@ func run(args []string) int {
 	_, _, _ = session.PurgeAllExpiredTrash(happyHome(), time.Now())
 
 	var restored []session.Record
+	var restoredEvidence *core.EvidenceLedger
 	if lastArg {
 		entry, err := store.LastEntry()
 		if err != nil {
@@ -869,12 +889,116 @@ func run(args []string) int {
 			return 2
 		}
 		restored = rec
-		if urecs, uerr := loadSessionUsage(store.Dir, entry.ID); uerr == nil && len(urecs) > 0 {
+		if urecs, uerr := loadSessionUsage(store.Dir, entry.ID); uerr != nil {
+			fmt.Fprintf(os.Stderr, "[警告] 加载会话用量失败: %v\n", uerr)
+		} else if len(urecs) > 0 {
 			usageLedger.ReplaceRecords(urecs)
+		}
+		if led, warn, evErr := loadSessionEvidence(store.Dir, entry.ID, wsPath); evErr != nil {
+			fmt.Fprintf(os.Stderr, "[警告] %v（已拒绝采用损坏证据）\n", evErr)
+		} else if led != nil {
+			restoredEvidence = led
+			if warn != "" {
+				fmt.Fprintf(os.Stderr, "[警告] %s\n", warn)
+			}
 		}
 		if verbose {
 			fmt.Fprintf(os.Stderr, "[session] 恢复 %s（%d 条记录）\n", entry.ID, len(rec))
 		}
+	}
+
+	// V113-I03：用户指定 --check 时不得静默忽略；非迭代模式明确限制。
+	if strings.TrimSpace(checkCmdArg) != "" && single != "" && cfg.Mode != "loop" && cfg.Mode != "goal" {
+		fmt.Fprintf(os.Stderr, "错误：--check 仅支持 --mode loop 或 --mode goal（当前模式为 %s），不静默忽略校验命令\n", cfg.Mode)
+		return 2
+	}
+
+	if hasResumeTask {
+		// V113-I01：正式 CLI 未完成任务恢复入口（严格区分于 --last 对话历史恢复）。
+		cpPath, ferr := findCheckpointFile(store.Dir, resumeTaskArg)
+		if ferr != nil {
+			fmt.Fprintf(os.Stderr, "恢复任务失败: %v\n", ferr)
+			return 2
+		}
+		cp, lerr := core.LoadCheckpoint(cpPath)
+		if lerr != nil {
+			fmt.Fprintf(os.Stderr, "加载任务检查点失败: %v\n", lerr)
+			return 2
+		}
+		var out *os.File = os.Stdout
+		w := bufio.NewWriter(out)
+		taskSystem := system
+		if cp.Objective != "" && (cp.Profile.Verifier == core.VerifierSelf || cp.Profile.Verifier == core.VerifierCheck) {
+			taskSystem = core.BuildGoalSystem(system, cp.Objective)
+		}
+		sess := core.NewSession(core.LoopConfig{
+			Model:                wrapProviderModel(model, cfg.Provider.Name),
+			Tools:                runner,
+			System:               taskSystem,
+			MaxTurns:             cfg.MaxTurns,
+			MaxTokens:            cfg.MaxOutput,
+			ContextBudget:        budget,
+			Summarizer:           &core.Summarizer{Model: model},
+			Cost:                 costTracker,
+			UsageLedger:          usageLedger,
+			PricingFor:           pricingFn,
+			JudgeModel:           judgeRole.Model,
+			JudgeReasoningEffort: judgeRole.Thinking,
+			WorkspaceRoot:        wsPath,
+			Guard:                pojiaGuard,
+			SessionID:            cp.SessionID,
+			TaskID:               cp.TaskID,
+			PlanMode:             cp.Profile.Permission == core.PermReadOnly,
+			OnEvent:              func(e core.Event) { renderEvent(w, e) },
+		})
+		usageLedger.SetOnRecord(func(rec core.UsageRecord) {
+			if berr := appendBillingRecord(happyHome(), rec); berr != nil {
+				fmt.Fprintf(os.Stderr, "\n[警告] 独立历史消费账单写入失败: %v\n", berr)
+			}
+		})
+		activeLedger = func() *core.EvidenceLedger { return sess.Ledger() }
+		var maxDur time.Duration
+		if cfg.LoopMaxMinutes > 0 {
+			maxDur = time.Duration(cfg.LoopMaxMinutes) * time.Minute
+		} else if cfg.GoalMaxMinutes > 0 {
+			maxDur = time.Duration(cfg.GoalMaxMinutes) * time.Minute
+		}
+		res, _, rerr := runIterativeTask(ctx, sess, iterativeTaskOptions{
+			TaskID:              cp.TaskID,
+			SessionID:           cp.SessionID,
+			Check:               cp.Check,
+			CriticTools:         criticTools,
+			MaxRounds:           cp.MaxRounds,
+			MaxDuration:         maxDur,
+			WorkspaceRoot:       wsPath,
+			CheckpointPath:      cpPath,
+			ResumeFrom:          &cp,
+			AllowWorkspaceDrift: allowDriftArg,
+			ConfirmPartialRetry: forceResumeArg,
+		})
+		w.Flush()
+		if rerr != nil {
+			fmt.Fprintf(os.Stderr, "\n[任务恢复中止] %v\n", rerr)
+			return 2
+		}
+		if res.Reason != "completed" {
+			if msg := reasonText(&res); msg != "" {
+				fmt.Fprintf(w, "\n[%s]\n", msg)
+				w.Flush()
+			}
+		}
+		if cp.SessionID != "" {
+			if serr := saveSessionEvidence(store.Dir, cp.SessionID, sess.Ledger()); serr != nil {
+				fmt.Fprintf(os.Stderr, "\n[警告] 保存证据账本失败: %v\n", serr)
+			}
+			if uerr := saveSessionUsage(store.Dir, cp.SessionID, usageLedger); uerr != nil {
+				fmt.Fprintf(os.Stderr, "\n[警告] 保存会话用量失败: %v\n", uerr)
+			}
+		}
+		if res.Reason == "error" {
+			return 1
+		}
+		return 0
 	}
 
 	if single != "" {
@@ -971,29 +1095,71 @@ func run(args []string) int {
 		})
 		activeLedger = func() *core.EvidenceLedger { return sess.Ledger() }
 		restoreHistory(sess, restored)
+		if restoredEvidence != nil {
+			sess.SetLedger(restoredEvidence)
+		}
+
+		cpPath := ""
+		sessID := sid
+		if writer != nil {
+			sessID = writer.ID()
+			cpPath = checkpointFilePath(store.Dir, writer.ID())
+		}
+		var checkSpec *core.CheckSpec
+		if strings.TrimSpace(checkCmdArg) != "" {
+			checkSpec = &core.CheckSpec{Command: strings.TrimSpace(checkCmdArg), CWD: wsPath}
+		}
 
 		var res core.TurnResult
 		if cfg.Mode == "goal" && goalObjective != "" {
-			var met bool
-			res, met = sess.RunGoal(ctx, single, core.GoalConfig{
-				Objective: goalObjective, MaxTurns: cfg.MaxTurns,
-				MaxDuration: time.Duration(cfg.GoalMaxMinutes) * time.Minute,
+			var cpErr error
+			res, _, cpErr = runIterativeTask(ctx, sess, iterativeTaskOptions{
+				TaskID:           fmt.Sprintf("goal-%d", time.Now().UnixNano()),
+				SessionID:        sessID,
+				Mode:             "goal",
+				Boundary:         boundaryArg,
+				ApprovalOverride: approvalOverride,
+				UserPrompt:       single,
+				Objective:        goalObjective,
+				Check:            checkSpec,
+				CriticTools:      criticTools,
+				MaxRounds:        cfg.MaxTurns,
+				MaxDuration:      time.Duration(cfg.GoalMaxMinutes) * time.Minute,
+				WorkspaceRoot:    wsPath,
+				CheckpointPath:   cpPath,
 			})
+			if cpErr != nil {
+				fmt.Fprintf(os.Stderr, "\n[警告] 检查点写入失败: %v\n", cpErr)
+			}
+			met := res.VerifyStatus == core.VerifyPass
 			if verbose {
-				fmt.Fprintf(os.Stderr, "[goal] 完成=%v 结束原因=%s\n", met, res.Reason)
+				fmt.Fprintf(os.Stderr, "[goal] 完成=%v 结束原因=%s 验证状态=%s\n", met, res.Reason, res.VerifyStatus)
 			}
 			fmt.Fprintf(w, "\n%s\n", statusLine(met))
 		} else if cfg.Mode == "loop" {
-			var refined int
-			var checkSpec *core.CheckSpec
-			if strings.TrimSpace(checkCmdArg) != "" {
-				checkSpec = &core.CheckSpec{Command: strings.TrimSpace(checkCmdArg), CWD: wsPath}
-			}
-			res, refined = sess.RunLoopRefine(ctx, single, core.LoopRefineConfig{
-				MaxRounds:   cfg.LoopMaxRounds,
-				MaxDuration: time.Duration(cfg.LoopMaxMinutes) * time.Minute,
-				Check:       checkSpec,
+			var cp core.DurableCheckpoint
+			var cpErr error
+			res, cp, cpErr = runIterativeTask(ctx, sess, iterativeTaskOptions{
+				TaskID:           fmt.Sprintf("loop-%d", time.Now().UnixNano()),
+				SessionID:        sessID,
+				Mode:             "loop",
+				Boundary:         boundaryArg,
+				ApprovalOverride: approvalOverride,
+				UserPrompt:       single,
+				Check:            checkSpec,
+				CriticTools:      criticTools,
+				MaxRounds:        cfg.LoopMaxRounds,
+				MaxDuration:      time.Duration(cfg.LoopMaxMinutes) * time.Minute,
+				WorkspaceRoot:    wsPath,
+				CheckpointPath:   cpPath,
 			})
+			if cpErr != nil {
+				fmt.Fprintf(os.Stderr, "\n[警告] 检查点写入失败: %v\n", cpErr)
+			}
+			refined := cp.Round - 1
+			if refined < 0 {
+				refined = 0
+			}
 			if verbose {
 				fmt.Fprintf(os.Stderr, "[loop] 优化轮数=%d 结束原因=%s 验证状态=%s\n", refined, res.Reason, res.VerifyStatus)
 			}
@@ -1031,6 +1197,9 @@ func run(args []string) int {
 			if err := writer.Close(); err != nil && recFailed == nil {
 				recFailed = err
 			}
+			if err := saveSessionEvidence(store.Dir, writer.ID(), sess.Ledger()); err != nil && recFailed == nil {
+				recFailed = fmt.Errorf("保存证据账本失败: %w", err)
+			}
 			if err := saveSessionUsage(store.Dir, writer.ID(), usageLedger); err != nil && recFailed == nil {
 				recFailed = fmt.Errorf("保存会话用量失败: %w", err)
 			}
@@ -1058,10 +1227,12 @@ func run(args []string) int {
 		loopMaxRounds: cfg.LoopMaxRounds, loopMaxMinutes: cfg.LoopMaxMinutes,
 		loopCheckCmd:   strings.TrimSpace(checkCmdArg),
 		pojiaGuardImpl: pojiaGuardImpl, sessionID: sid, snapDir: snapDir,
-		usageLedger: usageLedger,
-		thinking:    loadThinking(), // /think 跨重启记忆
-		bashChanges: &bashChanges,
-		wsRoot:      wsPath,
+		usageLedger:      usageLedger,
+		criticTools:      criticTools,
+		approvalOverride: approvalOverride,
+		thinking:         loadThinking(), // /think 跨重启记忆
+		bashChanges:      &bashChanges,
+		wsRoot:           wsPath,
 		// `--last` 恢复的历史不在本次新建的会话文件里：/export 要从内存历史取。
 		restoredHistory: len(restored) > 0,
 	}
@@ -1107,7 +1278,7 @@ func run(args []string) int {
 			WorkspaceRoot:        wsPath,
 			Guard:                pojiaGuard,
 			SessionID:            sid,
-			PlanMode:             mode == "plan",
+			PlanMode:             mode == "plan" || approvalOverride == core.PermReadOnly,
 			OnEvent:              sink,
 			ReasoningEffort:      live.thinking,
 			// 每轮请求前刷新"用户最近一条消息"：MCP 工具描述总量预算（T3）用它判定
@@ -1124,6 +1295,9 @@ func run(args []string) int {
 			}
 		} else {
 			restoreHistory(s, restored)
+			if restoredEvidence != nil {
+				s.SetLedger(restoredEvidence)
+			}
 		}
 		return s
 	}
@@ -1218,7 +1392,10 @@ func run(args []string) int {
 		live.undo = undo
 		live.writer = nil
 		live.wsRoot = abs
+		live.criticTools = criticTools
 		live.recErr = nil
+		live.evidenceErr = nil
+		live.checkpointErr = nil
 		live.goalObjective = ""
 		live.restoredHistory = false // 新工作区从零开始，writer 与新历史一致
 		live.mu.Unlock()
@@ -1322,6 +1499,7 @@ func run(args []string) int {
 		live.undo = undo
 		live.writer = nw
 		live.wsRoot = abs
+		live.criticTools = criticTools
 		// writer 就是这个会话文件本身，历史与文件一致 → /export 直接读文件即可。
 		live.restoredHistory = false
 		live.recErr = nil
@@ -1331,6 +1509,7 @@ func run(args []string) int {
 			_ = oldW.Close()
 		}
 		live.loadUsageLedgerFor(store.Dir, entry.ID)
+		live.loadEvidenceLedgerFor(store.Dir, entry.ID)
 		_ = store.SetLast(nw.ID())
 		logger.Info("切换到会话", "会话", entry.ID, "工作区", abs)
 		return nil
@@ -1394,10 +1573,16 @@ func run(args []string) int {
 	// 在重建会话之前完成（里程碑 206）。
 	live.rebuild = func(mode string) *core.Session {
 		var carry []core.Message
+		var carryLedger *core.EvidenceLedger
 		if live.sess != nil {
 			carry = live.sess.History().Snapshot()
+			carryLedger = live.sess.Ledger()
 		}
-		return makeSess(mode, sink, carry)
+		ns := makeSess(mode, sink, carry)
+		if carryLedger != nil {
+			ns.SetLedger(carryLedger)
+		}
+		return ns
 	}
 	// 模式切换时把新模式推给权限层，并记住它供工作区重建使用。
 	live.permMode = syncPermMode
@@ -1410,10 +1595,16 @@ func run(args []string) int {
 		st.Enabled = pojiaOn
 		system = pojia.BuildText(st, middle) // 更新闭包 system
 		var carry []core.Message
+		var carryLedger *core.EvidenceLedger
 		if live.sess != nil {
 			carry = live.sess.History().Snapshot()
+			carryLedger = live.sess.Ledger()
 		}
-		return makeSess(live.mode, sink, carry)
+		ns := makeSess(live.mode, sink, carry)
+		if carryLedger != nil {
+			ns.SetLedger(carryLedger)
+		}
+		return ns
 	}
 
 	// /model：展示与切换 provider（里程碑 179）。

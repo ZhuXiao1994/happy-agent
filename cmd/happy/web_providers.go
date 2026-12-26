@@ -502,3 +502,40 @@ func (h *webHost) handleUsage(w http.ResponseWriter, r *http.Request) {
 		PersistError:     errStr,
 	})
 }
+
+func (h *webHost) handleCheckpointGet(w http.ResponseWriter, r *http.Request) {
+	prefix := strings.TrimSpace(r.URL.Query().Get("prefix"))
+	cs, err := h.live.InspectCheckpoint(prefix)
+	if err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]any{"exists": false, "error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, cs)
+}
+
+func (h *webHost) handleCheckpointResume(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Prefix         string `json:"prefix"`
+		AllowDrift     bool   `json:"allowDrift"`
+		ConfirmPartial bool   `json:"confirmPartial"`
+	}
+	if !readJSON(w, r, &req) {
+		return
+	}
+	res, err := h.live.ResumeTask(h.baseCtx, req.Prefix, req.AllowDrift, req.ConfirmPartial)
+	if err != nil {
+		writeJSON(w, http.StatusConflict, map[string]any{
+			"ok":     false,
+			"error":  err.Error(),
+			"reason": res.Reason,
+		})
+		return
+	}
+	h.pushState()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":           true,
+		"reason":       res.Reason,
+		"verifyStatus": string(res.VerifyStatus),
+		"final":        res.Final,
+	})
+}
