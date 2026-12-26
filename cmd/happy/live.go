@@ -388,7 +388,9 @@ func (l *liveSession) Run(ctx context.Context, text string) core.TurnResult {
 		l.lastLoopRefined = refined
 		l.mu.Unlock()
 	} else {
+		restoreChat := s.BindTaskContext(sessID, fmt.Sprintf("chat-%d", time.Now().UnixNano()))
 		res = s.Run(turnCtx, text)
+		restoreChat()
 	}
 
 	// 记录 assistant 输出。
@@ -1193,7 +1195,7 @@ func (l *liveSession) loadEvidenceLedgerFor(storeDir, sessionID string) {
 	l.mu.Unlock()
 }
 
-// InspectCheckpoint 预检指定前缀（空则优先当前会话或最近未完成任务）的可恢复检查点状态。
+// InspectCheckpoint 预检指定前缀（空则仅检查当前活跃会话，避免跨会话误串）的可恢复检查点状态。
 func (l *liveSession) InspectCheckpoint(prefix string) (checkpointStatus, error) {
 	l.mu.Lock()
 	st := l.store
@@ -1209,6 +1211,7 @@ func (l *liveSession) InspectCheckpoint(prefix string) (checkpointStatus, error)
 		if _, err := os.Stat(cand); err == nil {
 			return inspectCheckpoint(cand, wsRoot)
 		}
+		return checkpointStatus{}, fmt.Errorf("当前会话(%s)没有可恢复的任务检查点", w.ID())
 	}
 	p, err := findCheckpointFile(st.Dir, ref)
 	if err != nil {
@@ -1233,6 +1236,7 @@ func (l *liveSession) CheckpointSummary(prefix string) (string, error) {
 }
 
 // ResumeTask 从落盘任务检查点显式恢复未完成任务（严格区分于 Resume 恢复对话历史，V113-I01）。
+// 强制执行跨会话隔离与权限/边界交集，绝不串入其他会话或突破原授权与当前策略。
 func (l *liveSession) ResumeTask(ctx context.Context, prefix string, allowDrift, confirmPartial bool) (core.TurnResult, error) {
 	l.mu.Lock()
 	st := l.store
@@ -1240,6 +1244,12 @@ func (l *liveSession) ResumeTask(ctx context.Context, prefix string, allowDrift,
 	w := l.writer
 	wsRoot := l.wsRoot
 	criticTools := l.criticTools
+	prevMode := l.mode
+	prevBoundary := l.boundary
+	appOverride := l.approvalOverride
+	permModeFn := l.permMode
+	permBoundaryFn := l.permBoundary
+	switchSessFn := l.switchSession
 	maxMin := l.loopMaxMinutes
 	if maxMin <= 0 {
 		maxMin = l.goalMaxMinutes
@@ -1251,9 +1261,10 @@ func (l *liveSession) ResumeTask(ctx context.Context, prefix string, allowDrift,
 	ref := strings.TrimSpace(prefix)
 	if ref == "" && w != nil {
 		cand := checkpointFilePath(st.Dir, w.ID())
-		if _, err := os.Stat(cand); err == nil {
-			ref = cand
+		if _, err := os.Stat(cand); err != nil {
+			return core.TurnResult{Reason: "error"}, fmt.Errorf("当前会话(%s)没有可恢复的任务检查点", w.ID())
 		}
+		ref = cand
 	}
 	p, err := findCheckpointFile(st.Dir, ref)
 	if err != nil {
@@ -1263,6 +1274,43 @@ func (l *liveSession) ResumeTask(ctx context.Context, prefix string, allowDrift,
 	if err != nil {
 		return core.TurnResult{Reason: "error"}, err
 	}
+	// 跨会话隔离：若检查点归属其他会话，先尝试显式切换；无法切换则拒绝污染当前会话。
+	if cp.SessionID != "" && (w == nil || w.ID() != cp.SessionID) {
+		switched := false
+		if switchSessFn != nil && wsRoot != "" {
+			if serr := switchSessFn(wsRoot, cp.SessionID); serr == nil {
+				switched = true
+				l.mu.Lock()
+				st = l.store
+				s = l.sess
+				w = l.writer
+				wsRoot = l.wsRoot
+				criticTools = l.criticTools
+				l.mu.Unlock()
+			}
+		}
+		if !switched && w != nil && w.ID() != cp.SessionID {
+			return core.TurnResult{Reason: "error"}, fmt.Errorf("检查点属于会话 %s，与当前会话 %s 不一致，请先切换到对应会话后再恢复", cp.SessionID, w.ID())
+		}
+	}
+
+	// 权限与边界交集：恢复绝不高于原检查点授权或当前运行策略。
+	effPerm := intersectPermission(cp.Profile.Permission, currentPermLevel(prevMode, appOverride))
+	effBoundary := intersectBoundary(cp.Profile.Boundary, prevBoundary)
+	cp.Profile.Permission = effPerm
+	cp.Profile.Boundary = effBoundary
+
+	restorePlan := s.SetPlanMode(effPerm == core.PermReadOnly)
+	defer restorePlan()
+	if permModeFn != nil {
+		permModeFn(modeForPerm(effPerm))
+		defer permModeFn(prevMode)
+	}
+	if permBoundaryFn != nil {
+		permBoundaryFn(effBoundary)
+		defer permBoundaryFn(prevBoundary)
+	}
+
 	var maxDur time.Duration
 	if maxMin > 0 {
 		maxDur = time.Duration(maxMin) * time.Minute

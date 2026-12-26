@@ -2,6 +2,7 @@ package core
 
 import (
 	"fmt"
+	"sort"
 	"sync"
 )
 
@@ -17,6 +18,17 @@ const (
 	UnknownBudgetStrict UnknownBudgetPolicy = "strict"
 )
 
+// BudgetSnapshot 是可跨重启耐久化的任务预算控制器状态快照（V113.1-C）。
+type BudgetSnapshot struct {
+	BudgetUSD         float64             `json:"budget_usd,omitempty"`
+	SpentUSD          float64             `json:"spent_usd,omitempty"`
+	EstimatedSpentUSD float64             `json:"estimated_spent_usd,omitempty"`
+	UnknownUsageCalls int                 `json:"unknown_usage_calls,omitempty"`
+	UnknownCostCalls  int                 `json:"unknown_cost_calls,omitempty"`
+	UnknownPolicy     UnknownBudgetPolicy `json:"unknown_policy,omitempty"`
+	CallIDs           []string            `json:"call_ids,omitempty"`
+}
+
 // CostTracker 累计全角色 token 用量与按调用冻结的美元成本，并与 UsageLedger 保持同一事实来源（docs/02 §4 T5 & V113-P1-02）。
 //
 // Budget <= 0 时默认不限制；并发安全（主会话与 Explore 子代理可安全共享同一个实例）。
@@ -31,17 +43,57 @@ type CostTracker struct {
 	// UnknownPolicy 控制预算启用期间遇到未知费率/未知用量时的处理策略（空默认 UnknownBudgetWarn）。
 	UnknownPolicy UnknownBudgetPolicy
 
+	taskID            string // 绑定的任务 ID，防止连续任务误共享累计花费
 	totalIn           int
 	totalOut          int
 	legacyIn          int     // 仅由旧接口 Add() 累加，避免与 RecordUsage 重复计费
 	legacyOut         int     // 同上
 	priorSpentUSD     float64 // 检查点恢复时继承的既有已消费金额（阶段四，防止重启丢失预算）
+	priorEstimatedUSD float64 // 检查点恢复时继承的既有估算消费金额
+	priorUnknownUsage int     // 检查点恢复时继承的既有未知用量调用数
+	priorUnknownCost  int     // 检查点恢复时继承的既有未知费率调用数
 	frozenCostUSD     float64 // 通过 RecordUsage 按调用当次独立费率冻结的已确认美元金额
 	estimatedCostUSD  float64 // 用量缺失但费率已知时的保守估算金额（与已确认金额分栏，但纳入预算保护）
 	unknownUsageCalls int
 	unknownCostCalls  int
 	overrunRiskCount  int
 	seenCalls         map[string]struct{} // 按 CallID 去重，防止重试/恢复路径双计
+}
+
+// BindTaskID 绑定当前预算控制器归属的任务 ID。
+func (c *CostTracker) BindTaskID(id string) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.taskID = id
+	c.mu.Unlock()
+}
+
+// TaskID 返回当前预算控制器归属的任务 ID。
+func (c *CostTracker) TaskID() string {
+	if c == nil {
+		return ""
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.taskID
+}
+
+// ClonePolicy 基于当前兜底单价创建一个全新的任务级预算控制器（不携带旧任务花费）。
+func (c *CostTracker) ClonePolicy(budget float64, policy UnknownBudgetPolicy) *CostTracker {
+	if c == nil {
+		return &CostTracker{Budget: budget, UnknownPolicy: policy}
+	}
+	c.mu.RLock()
+	inM, outM := c.InputPerMillion, c.OutputPerMillion
+	c.mu.RUnlock()
+	return &CostTracker{
+		InputPerMillion:  inM,
+		OutputPerMillion: outM,
+		Budget:           budget,
+		UnknownPolicy:    policy,
+	}
 }
 
 // Add 兼容旧接口：按 CostTracker 兜底单价累加一次用量，返回是否已超预算。
@@ -123,6 +175,79 @@ func (c *CostTracker) RestoreSpent(spentUSD float64, inTok, outTok int) {
 	}
 }
 
+// Snapshot 返回当前预算控制器的完整可持久化快照。
+func (c *CostTracker) Snapshot() BudgetSnapshot {
+	if c == nil {
+		return BudgetSnapshot{}
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	var ids []string
+	if len(c.seenCalls) > 0 {
+		ids = make([]string, 0, len(c.seenCalls))
+		for id := range c.seenCalls {
+			ids = append(ids, id)
+		}
+		sort.Strings(ids)
+	}
+	return BudgetSnapshot{
+		BudgetUSD:         c.Budget,
+		SpentUSD:          c.costLocked(),
+		EstimatedSpentUSD: c.estimatedCostLocked(),
+		UnknownUsageCalls: c.priorUnknownUsage + c.unknownUsageCalls,
+		UnknownCostCalls:  c.priorUnknownCost + c.unknownCostCalls,
+		UnknownPolicy:     c.UnknownPolicy,
+		CallIDs:           ids,
+	}
+}
+
+// RestoreBudgetState 在恢复检查点时幂等对账既往花费、估算费用、未知调用计数与 CallID 集合，
+// 同一 liveSession 重复恢复绝不双计，跨进程重启也不会丢失任何已消费或未知风险计数。
+func (c *CostTracker) RestoreBudgetState(snap BudgetSnapshot) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	allPresent := len(snap.CallIDs) > 0
+	for _, id := range snap.CallIDs {
+		if id == "" {
+			continue
+		}
+		if _, ok := c.seenCalls[id]; !ok {
+			allPresent = false
+			break
+		}
+	}
+	if !allPresent {
+		liveCost := c.frozenCostUSD +
+			float64(c.legacyIn)/1e6*c.InputPerMillion +
+			float64(c.legacyOut)/1e6*c.OutputPerMillion
+		if needed := snap.SpentUSD - liveCost; needed > c.priorSpentUSD {
+			c.priorSpentUSD = needed
+		}
+		if needed := snap.EstimatedSpentUSD - c.estimatedCostUSD; needed > c.priorEstimatedUSD {
+			c.priorEstimatedUSD = needed
+		}
+		if needed := snap.UnknownUsageCalls - c.unknownUsageCalls; needed > c.priorUnknownUsage {
+			c.priorUnknownUsage = needed
+		}
+		if needed := snap.UnknownCostCalls - c.unknownCostCalls; needed > c.priorUnknownCost {
+			c.priorUnknownCost = needed
+		}
+	}
+	if len(snap.CallIDs) > 0 {
+		if c.seenCalls == nil {
+			c.seenCalls = make(map[string]struct{}, len(snap.CallIDs))
+		}
+		for _, id := range snap.CallIDs {
+			if id != "" {
+				c.seenCalls[id] = struct{}{}
+			}
+		}
+	}
+}
+
 func (c *CostTracker) costLocked() float64 {
 	return c.priorSpentUSD +
 		c.frozenCostUSD +
@@ -130,15 +255,24 @@ func (c *CostTracker) costLocked() float64 {
 		float64(c.legacyOut)/1e6*c.OutputPerMillion
 }
 
+func (c *CostTracker) estimatedCostLocked() float64 {
+	return c.priorEstimatedUSD + c.estimatedCostUSD
+}
+
 func (c *CostTracker) effectiveCostLocked() float64 {
-	return c.costLocked() + c.estimatedCostUSD
+	return c.costLocked() + c.estimatedCostLocked()
+}
+
+func (c *CostTracker) totalUnknownLocked() (unknownUsage, unknownCost int) {
+	return c.priorUnknownUsage + c.unknownUsageCalls, c.priorUnknownCost + c.unknownCostCalls
 }
 
 func (c *CostTracker) exceededLocked() bool {
 	if c.Budget <= 0 {
 		return false
 	}
-	if c.UnknownPolicy == UnknownBudgetStrict && (c.unknownCostCalls > 0 || c.unknownUsageCalls > 0) {
+	uu, uc := c.totalUnknownLocked()
+	if c.UnknownPolicy == UnknownBudgetStrict && (uc > 0 || uu > 0) {
 		return true
 	}
 	return c.effectiveCostLocked() >= c.Budget
@@ -161,7 +295,7 @@ func (c *CostTracker) EstimatedCost() float64 {
 	}
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	return c.estimatedCostUSD
+	return c.estimatedCostLocked()
 }
 
 // EffectiveCost 返回用于预算控制的总额（已确认 + 估算）。
@@ -191,7 +325,7 @@ func (c *CostTracker) UnknownCalls() (unknownUsage, unknownCost int) {
 	}
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	return c.unknownUsageCalls, c.unknownCostCalls
+	return c.totalUnknownLocked()
 }
 
 // OverrunRiskCount 返回调用前估算提示存在单次超额风险的次数。
@@ -211,7 +345,8 @@ func (c *CostTracker) BudgetUncertain() bool {
 	}
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	return c.unknownCostCalls > 0 || c.unknownUsageCalls > 0
+	uu, uc := c.totalUnknownLocked()
+	return uc > 0 || uu > 0
 }
 
 // Exceeded 报告是否已达预算上限（含严格模式下的未知费用保护）。
@@ -231,13 +366,15 @@ func (c *CostTracker) StopNote() string {
 	}
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	if c.UnknownPolicy == UnknownBudgetStrict && (c.unknownCostCalls > 0 || c.unknownUsageCalls > 0) && c.effectiveCostLocked() < c.Budget {
+	uu, uc := c.totalUnknownLocked()
+	est := c.estimatedCostLocked()
+	if c.UnknownPolicy == UnknownBudgetStrict && (uc > 0 || uu > 0) && c.effectiveCostLocked() < c.Budget {
 		return fmt.Sprintf("（成本预算严格模式：存在未知用量(%d)或未知费率(%d)调用，为防止失控消费已停止；已确认 $%.4f / 上限 $%.4f）",
-			c.unknownUsageCalls, c.unknownCostCalls, c.costLocked(), c.Budget)
+			uu, uc, c.costLocked(), c.Budget)
 	}
-	if c.estimatedCostUSD > 0 || c.unknownCostCalls > 0 || c.unknownUsageCalls > 0 {
+	if est > 0 || uc > 0 || uu > 0 {
 		return fmt.Sprintf("（已达成本预算上限 $%.4f：已确认 $%.4f，估算 $%.4f，未知用量 %d / 未知费率 %d，停止）",
-			c.Budget, c.costLocked(), c.estimatedCostUSD, c.unknownUsageCalls, c.unknownCostCalls)
+			c.Budget, c.costLocked(), est, uu, uc)
 	}
 	return fmt.Sprintf("（已达成本预算上限 $%.4f：已确认 $%.4f，停止）", c.Budget, c.costLocked())
 }

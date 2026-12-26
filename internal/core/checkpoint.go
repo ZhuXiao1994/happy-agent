@@ -33,39 +33,59 @@ const (
 	StageInterrupted   TaskStage = "interrupted"
 )
 
+// InFlightToolOp 记录在真实执行前已落盘的在途非只读工具调用（用于进程被强杀后防止盲重试，V113.1）。
+type InFlightToolOp struct {
+	Round     int       `json:"round"`
+	CallID    string    `json:"call_id,omitempty"`
+	ToolName  string    `json:"tool_name"`
+	StartedAt time.Time `json:"started_at"`
+}
+
 // DurableCheckpoint 是可落盘、可校验、可恢复的完整任务检查点。
 type DurableCheckpoint struct {
-	TaskID               string             `json:"task_id"`
-	SessionID            string             `json:"session_id,omitempty"`
-	WorkspaceRoot        string             `json:"workspace_root,omitempty"`
-	Profile              ExecutionProfile   `json:"profile"`
-	UserPrompt           string             `json:"user_prompt"`
-	Objective            string             `json:"objective,omitempty"`
-	Focus                string             `json:"focus,omitempty"`
-	Acceptance           []string           `json:"acceptance,omitempty"`
-	Check                *CheckSpec         `json:"check,omitempty"`
-	Stage                TaskStage          `json:"stage"`
-	Round                int                `json:"round"`
-	MaxRounds            int                `json:"max_rounds"`
-	StopReason           string             `json:"stop_reason,omitempty"`
-	VerifyStatus         VerifyStatus       `json:"verify_status,omitempty"`
-	BestCandidate        string             `json:"best_candidate,omitempty"`
-	PrevCandidate        string             `json:"prev_candidate,omitempty"`
-	CandidateVersion     string             `json:"candidate_version,omitempty"`
-	VerifiedVersion      string             `json:"verified_version,omitempty"`
-	WorkspaceFingerprint string             `json:"workspace_fingerprint,omitempty"`
-	WorkspaceUnknown     bool               `json:"workspace_unknown,omitempty"`
-	WorkspaceHashes      map[string]string  `json:"workspace_hashes,omitempty"`
-	CompletedOps         []string           `json:"completed_ops,omitempty"`
-	PartialMutations     []string           `json:"partial_mutations,omitempty"`
-	NextPrompt           string             `json:"next_prompt,omitempty"`
-	BudgetUSD            float64            `json:"budget_usd,omitempty"`
-	SpentUSD             float64            `json:"spent_usd,omitempty"`
-	TokensIn             int                `json:"tokens_in"`
-	TokensOut            int                `json:"tokens_out"`
-	Evidence             EvidenceSnapshot   `json:"evidence"`
-	Reviews              []LoopReviewRecord `json:"reviews,omitempty"`
-	UpdatedAt            time.Time          `json:"updated_at"`
+	TaskID               string              `json:"task_id"`
+	SessionID            string              `json:"session_id,omitempty"`
+	WorkspaceRoot        string              `json:"workspace_root,omitempty"`
+	Profile              ExecutionProfile    `json:"profile"`
+	UserPrompt           string              `json:"user_prompt"`
+	Objective            string              `json:"objective,omitempty"`
+	Focus                string              `json:"focus,omitempty"`
+	Acceptance           []string            `json:"acceptance,omitempty"`
+	Check                *CheckSpec          `json:"check,omitempty"`
+	Stage                TaskStage           `json:"stage"`
+	Round                int                 `json:"round"`
+	MaxRounds            int                 `json:"max_rounds"`
+	StopReason           string              `json:"stop_reason,omitempty"`
+	VerifyStatus         VerifyStatus        `json:"verify_status,omitempty"`
+	GoalStatus           string              `json:"goal_status,omitempty"` // "met" | "not_met" | "blocked" | "unknown"
+	GoalEvidence         string              `json:"goal_evidence,omitempty"`
+	GoalRound            int                 `json:"goal_round,omitempty"`
+	GoalCandidateVersion string              `json:"goal_candidate_version,omitempty"`
+	BestCandidate        string              `json:"best_candidate,omitempty"`
+	PrevCandidate        string              `json:"prev_candidate,omitempty"`
+	CandidateVersion     string              `json:"candidate_version,omitempty"`
+	VerifiedVersion      string              `json:"verified_version,omitempty"`
+	WorkspaceFingerprint string              `json:"workspace_fingerprint,omitempty"`
+	WorkspaceUnknown     bool                `json:"workspace_unknown,omitempty"`
+	WorkspaceHashes      map[string]string   `json:"workspace_hashes,omitempty"`
+	CompletedOps         []string            `json:"completed_ops,omitempty"`
+	PartialMutations     []string            `json:"partial_mutations,omitempty"`
+	InFlightOp           *InFlightToolOp     `json:"in_flight_op,omitempty"`
+	NextPrompt           string              `json:"next_prompt,omitempty"`
+	BudgetUSD            float64             `json:"budget_usd,omitempty"`
+	SpentUSD             float64             `json:"spent_usd,omitempty"`
+	EstimatedSpentUSD    float64             `json:"estimated_spent_usd,omitempty"`
+	UnknownUsageCalls    int                 `json:"unknown_usage_calls,omitempty"`
+	UnknownCostCalls     int                 `json:"unknown_cost_calls,omitempty"`
+	UnknownBudgetPolicy  UnknownBudgetPolicy `json:"unknown_budget_policy,omitempty"`
+	BudgetCallIDs        []string            `json:"budget_call_ids,omitempty"`
+	MaxDurationMs        int64               `json:"max_duration_ms,omitempty"`
+	ElapsedMs            int64               `json:"elapsed_ms,omitempty"`
+	TokensIn             int                 `json:"tokens_in"`
+	TokensOut            int                 `json:"tokens_out"`
+	Evidence             EvidenceSnapshot    `json:"evidence"`
+	Reviews              []LoopReviewRecord  `json:"reviews,omitempty"`
+	UpdatedAt            time.Time           `json:"updated_at"`
 }
 
 // WorkspaceDriftError 在恢复检查点发现工作区文件字节与检查点不一致时返回。
@@ -245,6 +265,56 @@ func VerifyWorkspaceHashes(root string, expected map[string]string) error {
 	return nil
 }
 
+func (cp DurableCheckpoint) budgetSnapshot() BudgetSnapshot {
+	return BudgetSnapshot{
+		BudgetUSD:         cp.BudgetUSD,
+		SpentUSD:          cp.SpentUSD,
+		EstimatedSpentUSD: cp.EstimatedSpentUSD,
+		UnknownUsageCalls: cp.UnknownUsageCalls,
+		UnknownCostCalls:  cp.UnknownCostCalls,
+		UnknownPolicy:     cp.UnknownBudgetPolicy,
+		CallIDs:           cp.BudgetCallIDs,
+	}
+}
+
+func resolveBudgetPolicy(cpBudget, curBudget float64, cpPolicy, curPolicy UnknownBudgetPolicy, confirmOverride bool) (float64, UnknownBudgetPolicy) {
+	if confirmOverride {
+		return curBudget, curPolicy
+	}
+	effBudget := 0.0
+	switch {
+	case cpBudget > 0 && curBudget > 0:
+		effBudget = cpBudget
+		if curBudget < effBudget {
+			effBudget = curBudget
+		}
+	case cpBudget > 0:
+		effBudget = cpBudget
+	case curBudget > 0:
+		effBudget = curBudget
+	}
+	effPolicy := cpPolicy
+	if cpPolicy == UnknownBudgetStrict || curPolicy == UnknownBudgetStrict {
+		effPolicy = UnknownBudgetStrict
+	} else if effPolicy == "" {
+		effPolicy = curPolicy
+	}
+	return effBudget, effPolicy
+}
+
+func normalizeGoalStatus(s string) string {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "met":
+		return "met"
+	case "not_met":
+		return "not_met"
+	case "blocked":
+		return "blocked"
+	default:
+		return "unknown"
+	}
+}
+
 func sameWorkspacePath(a, b string) bool {
 	if a == "" || b == "" {
 		return true
@@ -265,24 +335,25 @@ func sameWorkspacePath(a, b string) bool {
 
 // ResumableTaskConfig 是 Goal/Loop 共用的可恢复迭代任务配置（阶段四 & V113-I01）。
 type ResumableTaskConfig struct {
-	TaskID              string
-	SessionID           string
-	Profile             ExecutionProfile
-	UserPrompt          string
-	Objective           string
-	Focus               string
-	Acceptance          []string
-	Check               *CheckSpec
-	CheckRunner         CheckRunner
-	CriticTools         ToolRunner
-	MaxRounds           int
-	MaxDuration         time.Duration
-	WorkspaceRoot       string
-	TrackedFiles        []string           // 需要做磁盘字节指纹校验的文件列表（自动合并账本中改过的文件）
-	CheckpointPath      string             // 非空时每个阶段边界自动原子落盘
-	ResumeFrom          *DurableCheckpoint // 非空时从检查点恢复续跑
-	AllowWorkspaceDrift bool               // false 时发现工作区被外部修改立即拒绝静默继续
-	ConfirmPartialRetry bool               // false 时发现上次中断前有半完成写入操作立即拒绝静默重跑
+	TaskID                string
+	SessionID             string
+	Profile               ExecutionProfile
+	UserPrompt            string
+	Objective             string
+	Focus                 string
+	Acceptance            []string
+	Check                 *CheckSpec
+	CheckRunner           CheckRunner
+	CriticTools           ToolRunner
+	MaxRounds             int
+	MaxDuration           time.Duration
+	WorkspaceRoot         string
+	TrackedFiles          []string           // 需要做磁盘字节指纹校验的文件列表（自动合并账本中改过的文件）
+	CheckpointPath        string             // 非空时每个阶段边界自动原子落盘
+	ResumeFrom            *DurableCheckpoint // 非空时从检查点恢复续跑
+	AllowWorkspaceDrift   bool               // false 时发现工作区被外部修改立即拒绝静默继续
+	ConfirmPartialRetry   bool               // false 时发现上次中断前有半完成写入操作立即拒绝静默重跑
+	ConfirmBudgetOverride bool               // false 时恢复预算与当前策略取安全交集，禁止静默上调或取消上限
 	// OnStagePersist 可选测试/诊断钩子：每次检查点落盘后触发（便于确定性测试四阶段中断）。
 	OnStagePersist func(stage TaskStage, cp DurableCheckpoint)
 }
@@ -312,10 +383,10 @@ func (s *Session) RunResumableTask(ctx context.Context, cfg ResumableTaskConfig)
 		}
 	}
 	if cp.TaskID == "" {
-		cp.TaskID = s.activeTaskID()
+		cp.TaskID = nextGeneratedTaskID("task")
 	}
 	if cp.SessionID == "" {
-		cp.SessionID = s.cfg.SessionID
+		cp.SessionID = s.activeSessionID()
 	}
 
 	wsRoot := cfg.WorkspaceRoot
@@ -324,8 +395,30 @@ func (s *Session) RunResumableTask(ctx context.Context, cfg ResumableTaskConfig)
 	}
 	completedSet := map[string]bool{}
 	resuming := cfg.ResumeFrom != nil
+	reverifyOnlyFromCompleted := false
+	origCost := s.cost
+	restoreCost := func() {}
+	defer func() { restoreCost() }()
+	priorElapsedMs := int64(0)
+	runStart := now()
+	var effMaxDur time.Duration
 	if resuming {
 		cp = *cfg.ResumeFrom
+		if cp.TaskID == "" {
+			if cfg.TaskID != "" {
+				cp.TaskID = cfg.TaskID
+			} else {
+				cp.TaskID = nextGeneratedTaskID("task")
+			}
+		}
+		if cp.SessionID == "" {
+			if cfg.SessionID != "" {
+				cp.SessionID = cfg.SessionID
+			} else {
+				cp.SessionID = s.activeSessionID()
+			}
+		}
+		priorElapsedMs = cp.ElapsedMs
 		if wsRoot == "" {
 			wsRoot = cp.WorkspaceRoot
 		}
@@ -344,52 +437,192 @@ func (s *Session) RunResumableTask(ctx context.Context, cfg ResumableTaskConfig)
 				Expected: cp.WorkspaceRoot, Actual: wsRoot,
 			}
 		}
-		// 2) 校验半完成不可逆写入（未经用户显式确认绝不静默重跑）
-		if len(cp.PartialMutations) > 0 && !cfg.ConfirmPartialRetry {
+		// 2) 校验半完成不可逆写入与在途操作（未经用户显式确认绝不静默重跑）
+		if (len(cp.PartialMutations) > 0 || cp.InFlightOp != nil) && !cfg.ConfirmPartialRetry {
+			tools := append([]string(nil), cp.PartialMutations...)
+			if cp.InFlightOp != nil && cp.InFlightOp.ToolName != "" {
+				found := false
+				for _, t := range tools {
+					if t == cp.InFlightOp.ToolName {
+						found = true
+						break
+					}
+				}
+				if !found {
+					tools = append(tools, cp.InFlightOp.ToolName)
+				}
+			}
 			return newTurnResult("error", 0, cp.TokensIn, cp.TokensOut), cp, &PartialExecutionError{
-				Stage: cp.Stage, Tools: append([]string(nil), cp.PartialMutations...),
+				Stage: cp.Stage, Tools: tools,
 			}
 		}
-		// 3) 恢复前必须校验工作区真实字节与全目录指纹是否发生外部漂移或未知态
-		if !cfg.AllowWorkspaceDrift {
-			if err := VerifyWorkspaceHashes(wsRoot, cp.WorkspaceHashes); err != nil {
-				return newTurnResult("error", 0, cp.TokensIn, cp.TokensOut), cp, err
-			}
-			if wsRoot != "" {
-				curWS := SnapshotWorkspace(wsRoot)
-				if curWS.Unknown {
-					return newTurnResult("error", 0, cp.TokensIn, cp.TokensOut), cp, &WorkspaceUnknownError{Why: curWS.UnknownWhy}
+		// 3) 无论是否允许漂移，恢复前都必须计算真实磁盘与指纹状态；
+		//    AllowWorkspaceDrift 仅批准"继续处理"，绝不批准"继承旧 PASS"。
+		wsUnknown := false
+		wsUnknownWhy := ""
+		wsDrifted := false
+		var wsDriftErr error
+		wsMissingFP := false
+		if wsRoot != "" {
+			curWS := SnapshotWorkspace(wsRoot)
+			if curWS.Unknown {
+				wsUnknown = true
+				wsUnknownWhy = curWS.UnknownWhy
+			} else if cp.WorkspaceUnknown {
+				wsUnknown = true
+				wsUnknownWhy = "检查点落盘时工作区状态未知，需要人工复核"
+			} else {
+				if err := VerifyWorkspaceHashes(wsRoot, cp.WorkspaceHashes); err != nil {
+					var wde *WorkspaceDriftError
+					if errors.As(err, &wde) {
+						wsDrifted = true
+						wsDriftErr = err
+					} else {
+						wsUnknown = true
+						wsUnknownWhy = err.Error()
+					}
 				}
-				if cp.WorkspaceUnknown {
-					return newTurnResult("error", 0, cp.TokensIn, cp.TokensOut), cp, &WorkspaceUnknownError{Why: "检查点落盘时工作区状态未知，需要人工复核"}
-				}
-				if cp.WorkspaceFingerprint != "" && curWS.Fingerprint != cp.WorkspaceFingerprint {
-					return newTurnResult("error", 0, cp.TokensIn, cp.TokensOut), cp, &WorkspaceDriftError{
-						Changed: []string{fmt.Sprintf("workspace_fingerprint(%s->%s)", cp.WorkspaceFingerprint, curWS.Fingerprint)},
+				if cp.WorkspaceFingerprint == "" {
+					wsMissingFP = true
+				} else if curWS.Fingerprint != cp.WorkspaceFingerprint {
+					wsDrifted = true
+					if wsDriftErr == nil {
+						wsDriftErr = &WorkspaceDriftError{
+							Changed: []string{fmt.Sprintf("workspace_fingerprint(%s->%s)", cp.WorkspaceFingerprint, curWS.Fingerprint)},
+						}
 					}
 				}
 			}
 		}
-		// 用户已显式确认继续：清除半完成告警标记
-		cp.PartialMutations = nil
-		// 恢复预算与历史消耗，绝不因重启重置预算上限
-		if s.cost != nil {
-			if cp.BudgetUSD > 0 && s.cost.Budget <= 0 {
-				s.cost.Budget = cp.BudgetUSD
+		if !cfg.AllowWorkspaceDrift {
+			if wsUnknown {
+				return newTurnResult("error", 0, cp.TokensIn, cp.TokensOut), cp, &WorkspaceUnknownError{Why: wsUnknownWhy}
 			}
-			s.cost.RestoreSpent(cp.SpentUSD, 0, 0)
+			if wsDrifted {
+				return newTurnResult("error", 0, cp.TokensIn, cp.TokensOut), cp, wsDriftErr
+			}
+			if wsMissingFP && cp.Stage == StageCompleted && cp.VerifyStatus == VerifyPass {
+				return newTurnResult("error", 0, cp.TokensIn, cp.TokensOut), cp, &WorkspaceUnknownError{
+					Why: "检查点缺少工作区指纹（旧 schema），无法确认磁盘未变化，不能直接复用旧 PASS",
+				}
+			}
+		}
+		// 用户已显式确认继续：清除半完成告警与在途操作标记
+		cp.PartialMutations = nil
+		cp.InFlightOp = nil
+		// 恢复任务预算与历史消耗：无 tracker 时强制初始化，有 tracker 时与当前策略取安全交集，
+		// 绝不因重启绕过、丢失、上调或双计预算消耗。
+		if origCost != nil || cp.BudgetUSD > 0 || cp.UnknownBudgetPolicy == UnknownBudgetStrict {
+			curBudget := 0.0
+			var curPolicy UnknownBudgetPolicy
+			if origCost != nil {
+				curBudget = origCost.Budget
+				curPolicy = origCost.UnknownPolicy
+			}
+			effBudget, effPolicy := resolveBudgetPolicy(cp.BudgetUSD, curBudget, cp.UnknownBudgetPolicy, curPolicy, cfg.ConfirmBudgetOverride)
+			if origCost == nil {
+				taskCT := &CostTracker{Budget: effBudget, UnknownPolicy: effPolicy}
+				taskCT.BindTaskID(cp.TaskID)
+				taskCT.RestoreBudgetState(cp.budgetSnapshot())
+				s.cost = taskCT
+				restoreCost = func() { s.cost = nil }
+			} else if origCost.TaskID() != "" && origCost.TaskID() != cp.TaskID && (origCost.Cost() > 0 || origCost.EstimatedCost() > 0) {
+				taskCT := origCost.ClonePolicy(effBudget, effPolicy)
+				taskCT.BindTaskID(cp.TaskID)
+				taskCT.RestoreBudgetState(cp.budgetSnapshot())
+				s.cost = taskCT
+				restoreCost = func() { s.cost = origCost }
+			} else {
+				prevBudget, prevPolicy := origCost.Budget, origCost.UnknownPolicy
+				origCost.Budget = effBudget
+				origCost.UnknownPolicy = effPolicy
+				origCost.BindTaskID(cp.TaskID)
+				origCost.RestoreBudgetState(cp.budgetSnapshot())
+				restoreCost = func() {
+					origCost.Budget = prevBudget
+					origCost.UnknownPolicy = prevPolicy
+				}
+			}
 		}
 		// 恢复任务规格、证据账本与审稿历史
+		evDrifted := false
+		evUnknown := false
 		if raw, err := json.Marshal(cp.Evidence); err == nil {
 			if restoredLedger, err := UnmarshalEvidenceLedger(raw); err == nil {
 				if wsRoot != "" {
-					_, _, _ = restoredLedger.SyncRestoredWorkspace(wsRoot)
+					evDrifted, evUnknown, _ = restoredLedger.SyncRestoredWorkspaceWithExpected(wsRoot, cp.WorkspaceFingerprint)
 				}
 				s.ledger = restoredLedger
 			}
 		}
 		s.RestoreReviewHistory(cp.Reviews)
+		// 检查证据完整性：最新验证记录若已 STALE/UNKNOWN，则不能复用旧 PASS
+		evidenceIntact := !evDrifted && !evUnknown && !cp.Evidence.Checkpoint.WorkspaceUnknown
+		if vals := s.Ledger().Snapshot().Validations; len(vals) > 0 {
+			if s.Ledger().ValidationFreshness(vals[len(vals)-1]) != "CURRENT" {
+				evidenceIntact = false
+			}
+		}
+
+		// 若已完成且工作区与证据完全一致（未漂移、非未知、不缺指纹），幂等返回旧 PASS
+		if cp.Stage == StageCompleted && cp.VerifyStatus == VerifyPass {
+			if !wsUnknown && !wsDrifted && !wsMissingFP && evidenceIntact {
+				r := newTurnResult("completed", cp.Round, cp.TokensIn, cp.TokensOut)
+				r.VerifyStatus = VerifyPass
+				r.Final = cp.BestCandidate
+				return r, cp, nil
+			}
+			// 漂移/未知/缺指纹/证据失效：立即废止旧 PASS 与旧判据，绝不继承旧结论
+			cp.VerifyStatus = VerifyUnknown
+			cp.VerifiedVersion = ""
+			cp.GoalStatus = ""
+			cp.GoalEvidence = ""
+			cp.GoalRound = 0
+			cp.GoalCandidateVersion = ""
+			cp.Stage = StageInterrupted
+			if wsUnknown {
+				cp.StopReason = "workspace-unknown"
+				cp.WorkspaceUnknown = true
+				cp.UpdatedAt = now()
+				_ = SaveCheckpoint(cfg.CheckpointPath, cp)
+				r := newTurnResult("workspace-unknown", 0, cp.TokensIn, cp.TokensOut)
+				r.VerifyStatus = VerifyUnknown
+				r.Final = cp.BestCandidate
+				s.UsageLedger().SetTaskVerifyStatus(cp.TaskID, VerifyUnknown)
+				return r, cp, nil
+			}
+			// 允许漂移但只做复查/重验，不擅自重跑已完成的不可逆写操作
+			reverifyOnlyFromCompleted = true
+			writeOpKey := fmt.Sprintf("round-%d:execute", cp.Round)
+			if !completedSet[writeOpKey] {
+				completedSet[writeOpKey] = true
+				cp.CompletedOps = append(cp.CompletedOps, writeOpKey)
+			}
+		} else if wsDrifted || wsUnknown {
+			// 未完成任务在允许漂移恢复时，旧验证与旧轮 Goal 判据不再适用于当前磁盘状态
+			cp.VerifiedVersion = ""
+			cp.GoalStatus = ""
+			cp.GoalEvidence = ""
+			cp.GoalRound = 0
+			cp.GoalCandidateVersion = ""
+		}
 	}
+	// 显式绑定本轮任务的真实 SessionID / TaskID（绝不用 SessionID 冒充新 TaskID）
+	restoreTaskCtx := s.BindTaskContext(cp.SessionID, cp.TaskID)
+	defer restoreTaskCtx()
+
+	// 新任务若底层共享 CostTracker 上已有其他任务消费，切出独立任务预算避免跨任务误串花费
+	if !resuming && origCost != nil {
+		if origCost.TaskID() != "" && origCost.TaskID() != cp.TaskID && (origCost.Cost() > 0 || origCost.EstimatedCost() > 0) {
+			taskCT := origCost.ClonePolicy(origCost.Budget, origCost.UnknownPolicy)
+			taskCT.BindTaskID(cp.TaskID)
+			s.cost = taskCT
+			restoreCost = func() { s.cost = origCost }
+		} else {
+			origCost.BindTaskID(cp.TaskID)
+		}
+	}
+
 	if wsRoot != "" && s.Ledger().WorkspaceRoot() == "" {
 		s.Ledger().BindWorkspace(wsRoot)
 	}
@@ -402,14 +635,6 @@ func (s *Session) RunResumableTask(ctx context.Context, cfg ResumableTaskConfig)
 	})
 	if cp.Objective != "" {
 		s.Ledger().AddAcceptance(cp.Objective)
-	}
-
-	// 已完成且已验证通过且工作区无漂移：幂等返回，不重复不可逆操作
-	if resuming && cp.Stage == StageCompleted && cp.VerifyStatus == VerifyPass {
-		r := newTurnResult("completed", cp.Round, cp.TokensIn, cp.TokensOut)
-		r.VerifyStatus = VerifyPass
-		r.Final = cp.BestCandidate
-		return r, cp, nil
 	}
 
 	collectFiles := func() []string {
@@ -435,9 +660,19 @@ func (s *Session) RunResumableTask(ctx context.Context, cfg ResumableTaskConfig)
 		cp.WorkspaceUnknown = cp.Evidence.Checkpoint.WorkspaceUnknown
 		cp.Reviews = s.ReviewHistory()
 		if s.cost != nil {
-			cp.BudgetUSD = s.cost.Budget
-			cp.SpentUSD = s.cost.Cost()
+			bs := s.cost.Snapshot()
+			cp.BudgetUSD = bs.BudgetUSD
+			cp.SpentUSD = bs.SpentUSD
+			cp.EstimatedSpentUSD = bs.EstimatedSpentUSD
+			cp.UnknownUsageCalls = bs.UnknownUsageCalls
+			cp.UnknownCostCalls = bs.UnknownCostCalls
+			cp.UnknownBudgetPolicy = bs.UnknownPolicy
+			cp.BudgetCallIDs = bs.CallIDs
 		}
+		if effMaxDur > 0 {
+			cp.MaxDurationMs = effMaxDur.Milliseconds()
+		}
+		cp.ElapsedMs = priorElapsedMs + now().Sub(runStart).Milliseconds()
 		if hashes, err := ComputeWorkspaceHashes(wsRoot, collectFiles()); err == nil {
 			cp.WorkspaceHashes = hashes
 		}
@@ -465,7 +700,30 @@ func (s *Session) RunResumableTask(ctx context.Context, cfg ResumableTaskConfig)
 	if maxDur <= 0 {
 		maxDur = defaultLoopMaxDuration
 	}
-	deadline := now().Add(maxDur)
+	effMaxDur = maxDur
+	if resuming && cp.MaxDurationMs > 0 {
+		savedDur := time.Duration(cp.MaxDurationMs) * time.Millisecond
+		if cfg.MaxDuration <= 0 || savedDur < effMaxDur {
+			effMaxDur = savedDur
+		}
+	}
+	remaining := effMaxDur
+	if resuming && priorElapsedMs > 0 {
+		remaining = effMaxDur - time.Duration(priorElapsedMs)*time.Millisecond
+		if remaining <= 0 {
+			reason := "loop-timeout"
+			if isGoalFlow {
+				reason = "goal-timeout"
+			}
+			pErr := persist(StageInterrupted, reason, VerifyUnknown)
+			r := newTurnResult(reason, 0, cp.TokensIn, cp.TokensOut)
+			r.VerifyStatus = VerifyUnknown
+			r.Final = cp.BestCandidate
+			s.UsageLedger().SetTaskVerifyStatus(cp.TaskID, VerifyUnknown)
+			return r, cp, pErr
+		}
+	}
+	deadline := now().Add(remaining)
 	if dl, ok := ctx.Deadline(); ok && dl.Before(deadline) {
 		deadline = dl
 	}
@@ -491,6 +749,11 @@ func (s *Session) RunResumableTask(ctx context.Context, cfg ResumableTaskConfig)
 		writeOpKey := fmt.Sprintf("round-%d:execute", round)
 		var goalStatus, goalEvidence string
 		if !completedSet[writeOpKey] {
+			// 新一轮执行前重置本轮 Goal 判据，避免沿用上一轮旧结论
+			cp.GoalStatus = ""
+			cp.GoalEvidence = ""
+			cp.GoalRound = 0
+			cp.GoalCandidateVersion = ""
 			if err := persist(StageAwaitingModel, "", VerifyUnknown); err != nil {
 				return newTurnResult("error", totalTurns, cp.TokensIn, cp.TokensOut), cp, err
 			}
@@ -509,7 +772,38 @@ func (s *Session) RunResumableTask(ctx context.Context, cfg ResumableTaskConfig)
 			if isGoalFlow {
 				s.hideGoalCheck = true
 			}
+			restoreBeforeTool := func() {}
+			if cfg.CheckpointPath != "" {
+				prevBefore := s.onBeforeTool
+				s.onBeforeTool = func(call ToolCall) {
+					switch call.Name {
+					case "Read", "Glob", "Grep", "Task":
+						return
+					}
+					cp.InFlightOp = &InFlightToolOp{
+						Round:     round,
+						CallID:    call.ID,
+						ToolName:  call.Name,
+						StartedAt: now(),
+					}
+					found := false
+					for _, m := range cp.PartialMutations {
+						if m == call.Name {
+							found = true
+							break
+						}
+					}
+					if !found {
+						cp.PartialMutations = append(cp.PartialMutations, call.Name)
+					}
+					cp.Stage = StageWritingFiles
+					cp.UpdatedAt = now()
+					_ = SaveCheckpoint(cfg.CheckpointPath, cp)
+				}
+				restoreBeforeTool = func() { s.onBeforeTool = prevBefore }
+			}
 			runRes := s.Run(taskCtx, prompt)
+			restoreBeforeTool()
 			s.hideGoalCheck = false
 			cp.TokensIn += runRes.InputTokens
 			cp.TokensOut += runRes.OutputTokens
@@ -556,21 +850,66 @@ func (s *Session) RunResumableTask(ctx context.Context, cfg ResumableTaskConfig)
 			}
 			cp.PrevCandidate = cp.BestCandidate
 			finalText := runRes.Final
+			if wsRoot != "" {
+				_ = s.Ledger().SyncWorkspace(s.turn, "post-execute")
+			}
 			if isGoalFlow {
-				goalStatus, goalEvidence = ParseGoalCheck(finalText)
+				var rawGoalStatus string
+				rawGoalStatus, goalEvidence = ParseGoalCheck(finalText)
+				goalStatus = normalizeGoalStatus(rawGoalStatus)
 				finalText = StripGoalCheck(finalText)
+				cp.GoalStatus = goalStatus
+				cp.GoalEvidence = goalEvidence
+				cp.GoalRound = round
+				cp.GoalCandidateVersion = s.Ledger().Snapshot().Checkpoint.CandidateVersion
 				s.emit(goalProgressEvent(s.turn, fmt.Sprintf("🎯 goal 进度 [turn %d/%d] %s",
-					round, cp.MaxRounds, goalStatusLabel(goalStatus, goalEvidence))))
+					round, cp.MaxRounds, goalStatusLabel(rawGoalStatus, goalEvidence))))
 			}
 			cp.BestCandidate = finalText
 			cp.NextPrompt = ""
 			cp.PartialMutations = nil
+			cp.InFlightOp = nil
 			markOp(writeOpKey)
 			if err := persist(StageWritingFiles, "", VerifyUnknown); err != nil {
 				return newTurnResult("error", totalTurns, cp.TokensIn, cp.TokensOut), cp, err
 			}
+			if err := taskCtx.Err(); err != nil {
+				reason := "canceled"
+				if isTaskTimeout() {
+					if isGoalFlow {
+						reason = "goal-timeout"
+					} else {
+						reason = "loop-timeout"
+					}
+				}
+				pErr := persist(StageInterrupted, reason, VerifyUnknown)
+				r := newTurnResult(reason, totalTurns, cp.TokensIn, cp.TokensOut)
+				r.VerifyStatus = VerifyUnknown
+				r.Final = cp.BestCandidate
+				s.UsageLedger().SetTaskVerifyStatus(cp.TaskID, VerifyUnknown)
+				return r, cp, pErr
+			}
 			if isGoalFlow && goalStatus == "blocked" {
 				cp.BestCandidate = strings.TrimSpace(cp.BestCandidate) + "\n\n[goal 报告] 受阻：" + goalEvidence
+				pErr := persist(StageCompleted, "blocked", VerifyBlocked)
+				r := newTurnResult("blocked", totalTurns, cp.TokensIn, cp.TokensOut)
+				r.VerifyStatus = VerifyBlocked
+				r.Final = cp.BestCandidate
+				s.UsageLedger().SetTaskVerifyStatus(cp.TaskID, VerifyBlocked)
+				return r, cp, pErr
+			}
+		} else if isGoalFlow {
+			// 从已完成执行步骤的检查点恢复：仅当 round 与候选版本均匹配时才恢复耐久化 Goal 判据；
+			// 缺失/空值/旧 schema/版本不匹配一律标为 unknown，绝不把空串当作 met。
+			curVer := s.Ledger().Snapshot().Checkpoint.CandidateVersion
+			if cp.GoalRound == round && (cp.GoalCandidateVersion == "" || curVer == "" || cp.GoalCandidateVersion == curVer) {
+				goalStatus = normalizeGoalStatus(cp.GoalStatus)
+				goalEvidence = cp.GoalEvidence
+			} else {
+				goalStatus = "unknown"
+				goalEvidence = ""
+			}
+			if goalStatus == "blocked" {
 				pErr := persist(StageCompleted, "blocked", VerifyBlocked)
 				r := newTurnResult("blocked", totalTurns, cp.TokensIn, cp.TokensOut)
 				r.VerifyStatus = VerifyBlocked
@@ -652,9 +991,13 @@ func (s *Session) RunResumableTask(ctx context.Context, cfg ResumableTaskConfig)
 					s.emit(goalProgressEvent(s.turn, fmt.Sprintf("🎯 goal 进度 [turn %d/%d] 校验未通过：%s",
 						round, cp.MaxRounds, issue)))
 				}
-				if round == cp.MaxRounds {
-					pErr := persist(StageCompleted, "max-turns", VerifyFail)
-					r := newTurnResult("max-turns", totalTurns, cp.TokensIn, cp.TokensOut)
+				if round == cp.MaxRounds || reverifyOnlyFromCompleted {
+					stopReason := "max-turns"
+					if reverifyOnlyFromCompleted {
+						stopReason = "completed"
+					}
+					pErr := persist(StageCompleted, stopReason, VerifyFail)
+					r := newTurnResult(stopReason, totalTurns, cp.TokensIn, cp.TokensOut)
 					r.VerifyStatus = VerifyFail
 					r.Final = cp.BestCandidate
 					s.UsageLedger().SetTaskVerifyStatus(cp.TaskID, VerifyFail)
@@ -884,7 +1227,15 @@ func (s *Session) RunResumableTask(ctx context.Context, cfg ResumableTaskConfig)
 				Phase: "revise", Round: round, MaxRounds: cp.MaxRounds,
 				Verdict: rev.Verdict, Verified: false, Summary: rev.Summary, Issues: rev.Issues,
 			}))
-			if round == cp.MaxRounds {
+			if round == cp.MaxRounds || reverifyOnlyFromCompleted {
+				if reverifyOnlyFromCompleted {
+					pErr := persist(StageCompleted, "completed", VerifyFail)
+					r := newTurnResult("completed", totalTurns, cp.TokensIn, cp.TokensOut)
+					r.VerifyStatus = VerifyFail
+					r.Final = cp.BestCandidate
+					s.UsageLedger().SetTaskVerifyStatus(cp.TaskID, VerifyFail)
+					return r, cp, pErr
+				}
 				s.emit(loopProgressEvent(s.turn, &LoopProgressInfo{
 					Phase: "max_rounds", Round: cp.MaxRounds, MaxRounds: cp.MaxRounds,
 					Verdict: string(VerifyUnknown), Verified: false,
@@ -901,9 +1252,9 @@ func (s *Session) RunResumableTask(ctx context.Context, cfg ResumableTaskConfig)
 			continue
 		}
 
-		// 仅程序化 check（goal + check）且 check 通过 → 达成 PASS！
+		// 仅程序化 check（goal + check）且 check 通过 → 必须同时核验 Goal 判据！
 		if needCheck && checkRes != nil && checkRes.Passed {
-			if !isGoalFlow || goalStatus == "met" || goalStatus == "" {
+			if !isGoalFlow {
 				pErr := persist(StageCompleted, "completed", VerifyPass)
 				r := newTurnResult("completed", totalTurns, cp.TokensIn, cp.TokensOut)
 				r.VerifyStatus = VerifyPass
@@ -911,37 +1262,131 @@ func (s *Session) RunResumableTask(ctx context.Context, cfg ResumableTaskConfig)
 				s.UsageLedger().SetTaskVerifyStatus(cp.TaskID, VerifyPass)
 				return r, cp, pErr
 			}
-			// goal 自己报告 not_met：继续下一轮推进
-			cp.NextPrompt = "判据尚未满足。继续推进，并给出 <goal_check> 判定。"
-			continue
+			if goalStatus == "met" && cp.GoalCandidateVersion != "" && checkRes.CodeVersion != "" && cp.GoalCandidateVersion != checkRes.CodeVersion {
+				goalStatus = "unknown"
+			}
+			switch goalStatus {
+			case "met":
+				pErr := persist(StageCompleted, "completed", VerifyPass)
+				r := newTurnResult("completed", totalTurns, cp.TokensIn, cp.TokensOut)
+				r.VerifyStatus = VerifyPass
+				r.Final = cp.BestCandidate
+				s.UsageLedger().SetTaskVerifyStatus(cp.TaskID, VerifyPass)
+				return r, cp, pErr
+			case "blocked":
+				pErr := persist(StageCompleted, "blocked", VerifyBlocked)
+				r := newTurnResult("blocked", totalTurns, cp.TokensIn, cp.TokensOut)
+				r.VerifyStatus = VerifyBlocked
+				r.Final = cp.BestCandidate
+				s.UsageLedger().SetTaskVerifyStatus(cp.TaskID, VerifyBlocked)
+				return r, cp, pErr
+			case "not_met":
+				if reverifyOnlyFromCompleted {
+					pErr := persist(StageCompleted, "completed", VerifyFail)
+					r := newTurnResult("completed", totalTurns, cp.TokensIn, cp.TokensOut)
+					r.VerifyStatus = VerifyFail
+					r.Final = cp.BestCandidate
+					s.UsageLedger().SetTaskVerifyStatus(cp.TaskID, VerifyFail)
+					return r, cp, pErr
+				}
+				if round < cp.MaxRounds {
+					if strings.TrimSpace(goalEvidence) != "" {
+						cp.NextPrompt = fmt.Sprintf("程序化校验已通过，但上轮目标判据仍为 not_met（%s）。继续推进，并给出 <goal_check> 判定。", goalEvidence)
+					} else {
+						cp.NextPrompt = "程序化校验已通过，但判据尚未满足（not_met）。继续推进，并给出 <goal_check> 判定。"
+					}
+					continue
+				}
+				pErr := persist(StageCompleted, "max-turns", VerifyFail)
+				r := newTurnResult("max-turns", totalTurns, cp.TokensIn, cp.TokensOut)
+				r.VerifyStatus = VerifyFail
+				r.Final = cp.BestCandidate
+				s.UsageLedger().SetTaskVerifyStatus(cp.TaskID, VerifyFail)
+				return r, cp, pErr
+			default: // "unknown" / 缺判据 / 旧 schema
+				if reverifyOnlyFromCompleted {
+					pErr := persist(StageCompleted, "completed", VerifyUnknown)
+					r := newTurnResult("completed", totalTurns, cp.TokensIn, cp.TokensOut)
+					r.VerifyStatus = VerifyUnknown
+					r.Final = cp.BestCandidate
+					s.UsageLedger().SetTaskVerifyStatus(cp.TaskID, VerifyUnknown)
+					return r, cp, pErr
+				}
+				if round < cp.MaxRounds {
+					cp.NextPrompt = "程序化校验已通过，但缺少当前版本的明确 <goal_check> 判定。请核对所有目标判据并在末尾给出 <goal_check> 判定。"
+					continue
+				}
+				pErr := persist(StageCompleted, "max-turns", VerifyUnknown)
+				r := newTurnResult("max-turns", totalTurns, cp.TokensIn, cp.TokensOut)
+				r.VerifyStatus = VerifyUnknown
+				r.Final = cp.BestCandidate
+				s.UsageLedger().SetTaskVerifyStatus(cp.TaskID, VerifyUnknown)
+				return r, cp, pErr
+			}
 		}
 
 		// 无验证或 self 验证
 		if cp.Profile.Verifier == VerifierSelf {
-			if goalStatus == "met" {
+			switch goalStatus {
+			case "met":
+				if reverifyOnlyFromCompleted {
+					pErr := persist(StageCompleted, "completed", VerifyUnknown)
+					r := newTurnResult("completed", totalTurns, cp.TokensIn, cp.TokensOut)
+					r.VerifyStatus = VerifyUnknown
+					r.Final = cp.BestCandidate
+					s.UsageLedger().SetTaskVerifyStatus(cp.TaskID, VerifyUnknown)
+					return r, cp, pErr
+				}
 				pErr := persist(StageCompleted, "completed", VerifyPass)
 				r := newTurnResult("completed", totalTurns, cp.TokensIn, cp.TokensOut)
 				r.VerifyStatus = VerifyPass
 				r.Final = cp.BestCandidate
 				s.UsageLedger().SetTaskVerifyStatus(cp.TaskID, VerifyPass)
 				return r, cp, pErr
-			}
-			if round < cp.MaxRounds {
-				if goalStatus == "" {
-					cp.NextPrompt = "继续推进目标，并在本轮末尾给出 <goal_check> 判定。"
-				} else {
+			case "blocked":
+				pErr := persist(StageCompleted, "blocked", VerifyBlocked)
+				r := newTurnResult("blocked", totalTurns, cp.TokensIn, cp.TokensOut)
+				r.VerifyStatus = VerifyBlocked
+				r.Final = cp.BestCandidate
+				s.UsageLedger().SetTaskVerifyStatus(cp.TaskID, VerifyBlocked)
+				return r, cp, pErr
+			case "not_met":
+				if round < cp.MaxRounds && !reverifyOnlyFromCompleted {
 					cp.NextPrompt = "判据尚未满足。继续推进，并给出 <goal_check> 判定。"
+					continue
 				}
-				continue
+				pErr := persist(StageCompleted, "max-turns", VerifyFail)
+				r := newTurnResult("max-turns", totalTurns, cp.TokensIn, cp.TokensOut)
+				r.VerifyStatus = VerifyFail
+				r.Final = cp.BestCandidate
+				s.UsageLedger().SetTaskVerifyStatus(cp.TaskID, VerifyFail)
+				return r, cp, pErr
+			default: // "unknown"
+				if round < cp.MaxRounds && !reverifyOnlyFromCompleted {
+					cp.NextPrompt = "继续推进目标，并在本轮末尾给出 <goal_check> 判定。"
+					continue
+				}
+				stopReason := "max-turns"
+				if reverifyOnlyFromCompleted {
+					stopReason = "completed"
+				}
+				pErr := persist(StageCompleted, stopReason, VerifyUnknown)
+				r := newTurnResult(stopReason, totalTurns, cp.TokensIn, cp.TokensOut)
+				r.VerifyStatus = VerifyUnknown
+				r.Final = cp.BestCandidate
+				s.UsageLedger().SetTaskVerifyStatus(cp.TaskID, VerifyUnknown)
+				return r, cp, pErr
 			}
-			pErr := persist(StageCompleted, "max-turns", VerifyUnknown)
-			r := newTurnResult("max-turns", totalTurns, cp.TokensIn, cp.TokensOut)
+		}
+
+		if reverifyOnlyFromCompleted {
+			pErr := persist(StageCompleted, "completed", VerifyUnknown)
+			r := newTurnResult("completed", totalTurns, cp.TokensIn, cp.TokensOut)
 			r.VerifyStatus = VerifyUnknown
 			r.Final = cp.BestCandidate
 			s.UsageLedger().SetTaskVerifyStatus(cp.TaskID, VerifyUnknown)
 			return r, cp, pErr
 		}
-
 		pErr := persist(StageCompleted, "completed", VerifyNone)
 		r := newTurnResult("completed", totalTurns, cp.TokensIn, cp.TokensOut)
 		r.VerifyStatus = VerifyNone

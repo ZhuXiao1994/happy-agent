@@ -105,6 +105,9 @@ type Session struct {
 	ledger              *EvidenceLedger    // 阶段二：任务级轻量证据账本
 	usageLedger         *UsageLedger       // 阶段三：统一模型调用与成本计量账本
 	reviewHistory       []LoopReviewRecord // 阶段四：Critic 审稿历史回放
+	activeTask          string
+	activeSession       string
+	onBeforeTool        func(ToolCall)
 }
 
 // NewSession 创建会话。
@@ -383,7 +386,10 @@ func (s *Session) Run(ctx context.Context, userText string) TurnResult {
 			}
 
 			s.emit(toolStartEvent(s.turn, call.ID, call.Name, string(call.Args)))
-			out, ok := s.cfg.Tools.Exec(ctx, call.Name, call.Args)
+			if s.onBeforeTool != nil {
+				s.onBeforeTool(call)
+			}
+			out, ok := s.cfg.Tools.Exec(s.toolContext(ctx), call.Name, call.Args)
 			if !ok {
 				// 模型调了不存在的工具时，光说"unknown tool"帮不上忙——
 				// 它只能再猜一次，白白消耗一轮。

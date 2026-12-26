@@ -7,8 +7,43 @@ import (
 	"context"
 	"fmt"
 	"strconv"
+	"sync/atomic"
 	"time"
 )
+
+var taskIDSeq uint64
+
+func nextGeneratedTaskID(prefix string) string {
+	if prefix == "" {
+		prefix = "task"
+	}
+	n := atomic.AddUint64(&taskIDSeq, 1)
+	return fmt.Sprintf("%s-%d-%d", prefix, now().UnixNano(), n)
+}
+
+type taskRuntimeCtxKey struct{}
+
+// TaskRuntimeContext 随工具调用 context 传递给探索子代理等下游调用方，
+// 确保所有子调用共享同一真实 SessionID / TaskID / CostTracker / UsageLedger。
+type TaskRuntimeContext struct {
+	SessionID   string
+	TaskID      string
+	Cost        *CostTracker
+	UsageLedger *UsageLedger
+	PricingFor  func(provider, model string) ModelPricing
+}
+
+func withTaskRuntimeContext(ctx context.Context, rc TaskRuntimeContext) context.Context {
+	return context.WithValue(ctx, taskRuntimeCtxKey{}, rc)
+}
+
+func taskRuntimeContextFrom(ctx context.Context) (TaskRuntimeContext, bool) {
+	if ctx == nil {
+		return TaskRuntimeContext{}, false
+	}
+	rc, ok := ctx.Value(taskRuntimeCtxKey{}).(TaskRuntimeContext)
+	return rc, ok
+}
 
 // ChatResult 是单次模型流式调用的聚合结果。
 type ChatResult struct {
@@ -42,11 +77,54 @@ func (s *Session) resolvePricing(prov, modelName string) ModelPricing {
 	return ModelPricing{}
 }
 
+func (s *Session) activeSessionID() string {
+	if s.activeSession != "" {
+		return s.activeSession
+	}
+	return s.cfg.SessionID
+}
+
 func (s *Session) activeTaskID() string {
+	if s.activeTask != "" {
+		return s.activeTask
+	}
 	if s.cfg.TaskID != "" {
 		return s.cfg.TaskID
 	}
 	return s.cfg.SessionID
+}
+
+// BindTaskContext 在当前任务生命周期内显式绑定真实的 sessionID 与 taskID，
+// 贯穿主模型、Explore 子代理、Summarizer、Judge、重试与账单；返回 restore 闭包还原原状态。
+func (s *Session) BindTaskContext(sessionID, taskID string) (restore func()) {
+	prevSess, prevTask := s.activeSession, s.activeTask
+	if sessionID != "" {
+		s.activeSession = sessionID
+	}
+	if taskID != "" {
+		s.activeTask = taskID
+	}
+	return func() {
+		s.activeSession = prevSess
+		s.activeTask = prevTask
+	}
+}
+
+// SetPlanMode 更新会话只读工具暴露开关，并返回恢复闭包（供任务恢复时临时收紧权限用）。
+func (s *Session) SetPlanMode(on bool) (restore func()) {
+	prev := s.cfg.PlanMode
+	s.cfg.PlanMode = on
+	return func() { s.cfg.PlanMode = prev }
+}
+
+func (s *Session) toolContext(ctx context.Context) context.Context {
+	return withTaskRuntimeContext(ctx, TaskRuntimeContext{
+		SessionID:   s.activeSessionID(),
+		TaskID:      s.activeTaskID(),
+		Cost:        s.cost,
+		UsageLedger: s.UsageLedger(),
+		PricingFor:  s.cfg.PricingFor,
+	})
 }
 
 // recordModelCall 将单次模型调用统一写入 UsageLedger 与 CostTracker（单一事实来源，冻结当次独立费率）。
@@ -69,7 +147,7 @@ func (s *Session) recordModelCallWithEstimate(stage ModelRole, m Model, u Usage,
 	}
 	pricing := s.resolvePricing(prov, modelName)
 	rec := UsageRecord{
-		SessionID:        s.cfg.SessionID,
+		SessionID:        s.activeSessionID(),
 		TaskID:           s.activeTaskID(),
 		Stage:            stage,
 		Provider:         prov,

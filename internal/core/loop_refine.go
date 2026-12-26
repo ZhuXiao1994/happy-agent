@@ -307,7 +307,7 @@ func (s *Session) RunLoopRefine(ctx context.Context, userText string, lcfg LoopR
 		r := newTurnResult(reason, totalTurns, totalIn, totalOut)
 		r.VerifyStatus = vs
 		r.Final = finalText
-		s.UsageLedger().SetTaskVerifyStatus(s.cfg.SessionID, vs)
+		s.UsageLedger().SetTaskVerifyStatus(s.activeTaskID(), vs)
 		return r
 	}
 
