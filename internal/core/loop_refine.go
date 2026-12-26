@@ -26,10 +26,12 @@ type LoopRefineConfig struct {
 
 // LoopReview 是干净视角 Critic 的结构化审稿结果。
 type LoopReview struct {
-	Verdict string   // "PASS" | "REVISE" | ""
-	Summary string   // 一句话总结
-	Issues  []string // REVISE 时的具体、可执行改进清单
-	Parsed  bool     // 是否成功解析到 <loop_review> 协议块
+	Verdict  string   // "PASS" | "REVISE" | "FAIL" | "UNKNOWN" | "BLOCKED" | ""
+	Summary  string   // 一句话总结
+	Issues   []string // 必须修复的实质问题清单（MUST）
+	Optional []string // 可选建议/润色意见（绝不触发额外轮次）
+	Criteria []string // 逐条验收项与证据引用（如 "R1: PASS [log:log-1]"）
+	Parsed   bool     // 是否成功解析到 <loop_review> 协议块
 }
 
 const (
@@ -40,27 +42,37 @@ const (
 	criticMaxToolSummary   = 2400
 )
 
-const loopCriticSystemPrompt = `你是一名严格、客观、克制的独立审稿人（Critic）。
-你会收到：用户的原始请求、助手当前给出的答案，以及（如有）工具执行/改动摘要。
-你的唯一职责是判断当前答案是否存在**实质性短板**，决定通过（PASS）还是退回优化（REVISE）。
+const loopCriticSystemPrompt = `你是一名严格、客观、克制的独立审稿人（Critic / Judge）。
+你会收到：用户的原始请求、验证上下文、证据账本（含可能的 TEST_FILES_MODIFIED 审计提示）、助手当前答案，以及（如有）工具执行/改动摘要。
+你的唯一职责是做**交付判定**，决定通过（PASS）、退回定向修复（REVISE / FAIL）、证据不足未验证（UNKNOWN）或外部受阻（BLOCKED）。严禁为改而改。
 
-判定红线（严禁为改而改）：
-1. 只有在发现真正影响正确性、完整性、可执行性或决策质量的实质缺陷时，才返回 REVISE，例如：
-   - 事实错误、逻辑漏洞、自相矛盾或关键结论缺乏依据；
-   - 遗漏了用户明确要求的核心部分、重要前置前提或关键边界/反例；
-   - 代码存在明显 bug、并发/安全隐患、未覆盖错误处理或关键改动未验证；
-   - 结构严重失焦、冗长混乱导致难以落地使用。
-2. 禁止因个人措辞偏好、细枝末节润色、强行凑条目或"显得更努力"而挑刺。
-3. 若当前答案已经准确、完整、结构清晰、无明显短板，必须立刻返回 PASS。
-4. issues 中的每条改进点必须具体、可执行，不超过 5 条，用与用户请求相同的语言书写。
+判定红线：
+1. 必须严格区分 **MUST（issues:）** 与 **OPTIONAL（optional:）**：
+   - issues（MUST，必须修复）：
+     - 未满足的用户原始目标或必达验收项（R1..Rn）；
+     - 违反用户不可变约束（C1..Cn）；
+     - 实质性事实错误、逻辑漏洞、自相矛盾或关键结论缺乏依据；
+     - 代码存在明显 bug、并发/安全隐患、未覆盖错误处理或缺失必需验证证据；
+     - 不合理的测试删除、跳过或弱化断言以掩盖失败。
+   - optional（OPTIONAL，不阻塞交付）：
+     - 措辞偏好、代码/排版美观润色、非必要的额外功能或锦上添花建议。
+2. 若全部 MUST 项均已满足且仅剩 optional 建议，**必须返回 verdict: PASS** 并留空 issues:（可选建议写入 optional:，绝不触发新轮次）。对于非代码任务同样适用：实质逻辑缺陷或遗漏关键约束进 issues，单纯润色进 optional。
+3. 若证据中出现 TEST_FILES_MODIFIED 告警（测试被跳过/删除/弱化），必须独立核查改动是否合理；严禁放过通过跳过或删改测试掩盖失败的行为。合理新增回归测试不属于篡改。
+4. 若任务明确要求运行测试、构建成功或接口实测结果，但验证上下文显示未运行程序化检查或无有效当前版本证据，必须返回 UNKNOWN 或 BLOCKED，严禁冒充程序测试 PASS。
+5. 未要求程序化检查的非代码任务，可依据实际文件/内容证据给出 PASS（审查通过）；逐项在 criteria 中引用当前证据。
+6. issues 中每条必须具体、可执行，不超过 5 条，用与用户请求相同的语言书写。
 
 你必须且只需输出下面这个固定结构块（不要放进代码围栏，也不要输出额外长文）：
 
 <loop_review>
-verdict: PASS | REVISE
-summary: <一句话总结审稿结论>
+verdict: PASS | REVISE | FAIL | UNKNOWN | BLOCKED
+summary: <一句话总结交付判定结论>
+criteria:
+- <可选：逐条验收项与证据引用，如 R1: PASS [log:log-1]>
 issues:
-- <若 verdict 为 REVISE，列出具体改进点；若为 PASS 可留空>
+- <若为 REVISE/FAIL，列出必须修复的实质问题；若为 PASS 必须留空>
+optional:
+- <可选：非阻塞的润色或优化建议，不触发额外轮次>
 </loop_review>`
 
 // ParseLoopReview 解析 Critic 返回的 <loop_review> 结构块。
@@ -78,8 +90,28 @@ func ParseLoopReview(text string) LoopReview {
 		rest = rest[:end]
 	}
 
+	const (
+		secNone = iota
+		secIssues
+		secOptional
+		secCriteria
+	)
 	var rev LoopReview
-	inIssues := false
+	section := secNone
+	appendSectionItem := func(sec int, raw string) {
+		item := cleanIssueItem(raw)
+		if item == "" || isEmptyIssuePlaceholder(item) {
+			return
+		}
+		switch sec {
+		case secIssues:
+			rev.Issues = append(rev.Issues, item)
+		case secOptional:
+			rev.Optional = append(rev.Optional, item)
+		case secCriteria:
+			rev.Criteria = append(rev.Criteria, item)
+		}
+	}
 	for _, rawLine := range strings.Split(strings.ReplaceAll(rest, "\r\n", "\n"), "\n") {
 		line := strings.TrimSpace(rawLine)
 		if line == "" {
@@ -88,35 +120,54 @@ func ParseLoopReview(text string) LoopReview {
 		lLow := strings.ToLower(line)
 		switch {
 		case strings.HasPrefix(lLow, "verdict:"):
-			inIssues = false
+			section = secNone
 			v := strings.ToUpper(strings.TrimSpace(line[len("verdict:"):]))
 			v = strings.Trim(v, "`*[] ")
-			if strings.HasPrefix(v, "PASS") {
+			switch {
+			case strings.HasPrefix(v, "PASS"):
 				rev.Verdict = "PASS"
-			} else if strings.HasPrefix(v, "REVISE") {
+			case strings.HasPrefix(v, "REVISE"):
 				rev.Verdict = "REVISE"
-			} else if strings.HasPrefix(v, "FAIL") {
+			case strings.HasPrefix(v, "FAIL"):
 				rev.Verdict = "FAIL"
-			} else if strings.HasPrefix(v, "BLOCKED") {
+			case strings.HasPrefix(v, "UNKNOWN"):
+				rev.Verdict = "UNKNOWN"
+			case strings.HasPrefix(v, "BLOCKED"):
 				rev.Verdict = "BLOCKED"
 			}
 		case strings.HasPrefix(lLow, "summary:"):
-			inIssues = false
+			section = secNone
 			rev.Summary = strings.TrimSpace(line[len("summary:"):])
 		case strings.HasPrefix(lLow, "issues:"):
-			inIssues = true
-			if inline := strings.TrimSpace(line[len("issues:"):]); inline != "" && !isEmptyIssuePlaceholder(inline) {
-				if item := cleanIssueItem(inline); item != "" {
-					rev.Issues = append(rev.Issues, item)
-				}
-			}
-		case inIssues:
-			if item := cleanIssueItem(line); item != "" && !isEmptyIssuePlaceholder(item) {
-				rev.Issues = append(rev.Issues, item)
-			}
+			section = secIssues
+			appendSectionItem(section, line[len("issues:"):])
+		case strings.HasPrefix(lLow, "must_fix:"):
+			section = secIssues
+			appendSectionItem(section, line[len("must_fix:"):])
+		case strings.HasPrefix(lLow, "must:"):
+			section = secIssues
+			appendSectionItem(section, line[len("must:"):])
+		case strings.HasPrefix(lLow, "optional:"):
+			section = secOptional
+			appendSectionItem(section, line[len("optional:"):])
+		case strings.HasPrefix(lLow, "suggestions:"):
+			section = secOptional
+			appendSectionItem(section, line[len("suggestions:"):])
+		case strings.HasPrefix(lLow, "nice_to_have:"):
+			section = secOptional
+			appendSectionItem(section, line[len("nice_to_have:"):])
+		case strings.HasPrefix(lLow, "criteria:"):
+			section = secCriteria
+			appendSectionItem(section, line[len("criteria:"):])
+		case strings.HasPrefix(lLow, "acceptance:"):
+			section = secCriteria
+			appendSectionItem(section, line[len("acceptance:"):])
+		case section != secNone:
+			appendSectionItem(section, line)
 		}
 	}
-	if rev.Verdict == "PASS" || rev.Verdict == "REVISE" || rev.Verdict == "FAIL" || rev.Verdict == "BLOCKED" {
+	switch rev.Verdict {
+	case "PASS", "REVISE", "FAIL", "UNKNOWN", "BLOCKED":
 		rev.Parsed = true
 	}
 	return rev
@@ -185,10 +236,21 @@ func (p *LoopProgressInfo) FormatLine() string {
 		}
 		return fmt.Sprintf("%s：发现 %d 处改进点 → 优化中", tag, n)
 	case "pass":
+		if p.VerifyKind == "review-only" {
+			if strings.TrimSpace(p.Summary) != "" {
+				return fmt.Sprintf("%s：审查通过（未运行程序化检查），提前收敛（%s）", tag, strings.TrimSpace(p.Summary))
+			}
+			return tag + "：审查通过（未运行程序化检查），提前收敛"
+		}
 		if strings.TrimSpace(p.Summary) != "" {
 			return fmt.Sprintf("%s：审稿通过，提前收敛（%s）", tag, strings.TrimSpace(p.Summary))
 		}
 		return tag + "：审稿通过，提前收敛"
+	case "no_progress":
+		if strings.TrimSpace(p.Summary) != "" {
+			return fmt.Sprintf("🔁 loop [%d/%d]：连续多轮同一失败且无进展，已停止（%s）", p.Round, p.MaxRounds, strings.TrimSpace(p.Summary))
+		}
+		return fmt.Sprintf("🔁 loop [%d/%d]：连续多轮同一失败且无进展，已停止", p.Round, p.MaxRounds)
 	case "unknown":
 		if strings.TrimSpace(p.Summary) != "" {
 			return fmt.Sprintf("%s：未验证 [UNKNOWN]（%s）", tag, strings.TrimSpace(p.Summary))
@@ -312,6 +374,10 @@ func (s *Session) RunLoopRefine(ctx context.Context, userText string, lcfg LoopR
 	}
 
 	// 2. 审稿 → 打磨闭环（最多 maxRounds 轮）
+	lastFailSig := ""
+	sameFailCount := 0
+	reanalyzed := false
+	hasCheck := lcfg.Check != nil && strings.TrimSpace(lcfg.Check.Command) != ""
 	for round := 1; round <= maxRounds; round++ {
 		if ctx.Err() != nil {
 			s.emit(loopProgressEvent(s.turn, &LoopProgressInfo{
@@ -372,6 +438,17 @@ func (s *Session) RunLoopRefine(ctx context.Context, userText string, lcfg LoopR
 					CheckPassed:      &passed,
 					CheckCodeVersion: cr.CodeVersion,
 				})
+				var stagAct StagnationAction
+				sig := BuildFailureSignature("check", fmt.Sprintf("exit=%d %s", cr.ExitCode, summarizeValidationOutput(cr.Output, true)), cr.CodeVersion)
+				lastFailSig, sameFailCount, reanalyzed, stagAct = AdvanceStagnation(lastFailSig, sameFailCount, reanalyzed, sig)
+				if stagAct == StagnationStop {
+					summary := "连续多次同一程序化验证失败且无进展，已停止"
+					s.emit(loopProgressEvent(s.turn, &LoopProgressInfo{
+						Phase: "no_progress", Round: round, MaxRounds: maxRounds,
+						Verdict: "FAIL", Verified: false, Summary: summary, Issues: []string{issue},
+					}))
+					return finishBest("no-progress", VerifyFail, nil), refinedRounds
+				}
 				s.emit(loopProgressEvent(s.turn, &LoopProgressInfo{
 					Phase: "revise", Round: round, MaxRounds: maxRounds,
 					Verdict: "FAIL", Verified: false,
@@ -382,11 +459,15 @@ func (s *Session) RunLoopRefine(ctx context.Context, userText string, lcfg LoopR
 					return finishBest("budget-exceeded", VerifyFail, nil), refinedRounds
 				}
 				refineStartIdx := len(s.history.Snapshot())
-				refRes := s.Run(loopCtx, buildRefinePrompt(LoopReview{
+				refPrompt := buildRefinePrompt(LoopReview{
 					Verdict: "FAIL",
 					Summary: "程序化验证命令未通过",
 					Issues:  []string{issue},
-				}, round, maxRounds))
+				}, round, maxRounds)
+				if stagAct == StagnationReanalyze {
+					refPrompt = BuildReanalyzeDirective("check", issue) + refPrompt
+				}
+				refRes := s.Run(loopCtx, refPrompt)
 				totalIn += refRes.InputTokens
 				totalOut += refRes.OutputTokens
 				totalTurns += refRes.TurnsRun
@@ -417,6 +498,7 @@ func (s *Session) RunLoopRefine(ctx context.Context, userText string, lcfg LoopR
 				toolSummary = ev
 			}
 		}
+		toolSummary = FormatCheckContextForJudge(hasCheck, checkRes) + toolSummary
 		if cmp := buildComparisonSection(prevDraft, bestDraft); cmp != "" {
 			toolSummary = cmp + toolSummary
 		}
@@ -531,20 +613,48 @@ func (s *Session) RunLoopRefine(ctx context.Context, userText string, lcfg LoopR
 				p := cr.Passed
 				checkPassedPtr = &p
 			}
+			verifyKind := "review-only"
+			if hasCheck && checkRes != nil && checkRes.Passed {
+				verifyKind = "programmatic+review"
+			}
 			summary := review.Summary
 			if summary == "" {
-				summary = "审稿通过，无实质短板"
+				if verifyKind == "review-only" {
+					summary = "审查通过（未运行程序化检查）"
+				} else {
+					summary = "审稿通过，无实质短板"
+				}
 			}
 			s.appendReviewRecord(LoopReviewRecord{
 				Round: round, CandidateVersion: curVer, Verdict: string(VerifyPass),
 				VerifyStatus: VerifyPass, Verified: true, Summary: summary,
+				Optional: review.Optional, Criteria: review.Criteria, VerifyKind: verifyKind,
 				CheckPassed: checkPassedPtr, CheckCodeVersion: checkVer,
 			})
 			s.emit(loopProgressEvent(s.turn, &LoopProgressInfo{
 				Phase: "pass", Round: round, MaxRounds: maxRounds,
 				Verdict: string(VerifyPass), Verified: true, Summary: summary,
+				Optional: review.Optional, VerifyKind: verifyKind,
 			}))
 			return finishBest("completed", VerifyPass, nil), refinedRounds
+		}
+		if review.Verdict == "UNKNOWN" {
+			summary := review.Summary
+			if summary == "" {
+				summary = "审稿判定证据不足（UNKNOWN），当前版本未经验证"
+			}
+			s.appendReviewRecord(LoopReviewRecord{
+				Round: round, CandidateVersion: curVer, Verdict: string(VerifyUnknown),
+				VerifyStatus: VerifyUnknown, Verified: false, Summary: summary,
+				Issues: review.Issues, Optional: review.Optional, Criteria: review.Criteria,
+				CheckPassed: checkPassedPtr, CheckCodeVersion: checkVer,
+			})
+			s.emit(loopProgressEvent(s.turn, &LoopProgressInfo{
+				Phase: "unknown", Round: round, MaxRounds: maxRounds,
+				Verdict: string(VerifyUnknown), Verified: false, Summary: summary,
+				Issues: review.Issues, Optional: review.Optional,
+			}))
+			return finishBest("completed", VerifyUnknown, nil), refinedRounds
 		}
 		if review.Verdict == "BLOCKED" {
 			summary := review.Summary
@@ -553,19 +663,27 @@ func (s *Session) RunLoopRefine(ctx context.Context, userText string, lcfg LoopR
 			}
 			s.appendReviewRecord(LoopReviewRecord{
 				Round: round, CandidateVersion: curVer, Verdict: string(VerifyBlocked),
-				VerifyStatus: VerifyBlocked, Verified: false, Summary: summary, Issues: review.Issues,
+				VerifyStatus: VerifyBlocked, Verified: false, Summary: summary,
+				Issues: review.Issues, Optional: review.Optional, Criteria: review.Criteria,
 				CheckPassed: checkPassedPtr, CheckCodeVersion: checkVer,
 			})
 			s.emit(loopProgressEvent(s.turn, &LoopProgressInfo{
 				Phase: "blocked", Round: round, MaxRounds: maxRounds,
-				Verdict: string(VerifyBlocked), Verified: false, Summary: summary, Issues: review.Issues,
+				Verdict: string(VerifyBlocked), Verified: false, Summary: summary,
+				Issues: review.Issues, Optional: review.Optional,
 			}))
 			return finishBest("blocked", VerifyBlocked, nil), refinedRounds
 		}
 		// REVISE / FAIL 但无具体改进清单：无法构造有效修改指令，也不得冒充 PASS（R-03）。
 		if len(review.Issues) == 0 {
 			summary := review.Summary
-			if summary == "" {
+			if len(review.Optional) > 0 {
+				if summary == "" {
+					summary = "审稿仅提出可选建议且无必须修复项，未触发额外轮次"
+				} else {
+					summary += "（仅含可选建议，无必须修复项，未触发额外轮次）"
+				}
+			} else if summary == "" {
 				summary = "审稿未给出具体可执行改进清单，当前版本未经验证"
 			} else {
 				summary += "（未给出可执行改进清单，当前版本未经验证）"
@@ -573,23 +691,38 @@ func (s *Session) RunLoopRefine(ctx context.Context, userText string, lcfg LoopR
 			s.appendReviewRecord(LoopReviewRecord{
 				Round: round, CandidateVersion: curVer, Verdict: string(VerifyUnknown),
 				VerifyStatus: VerifyUnknown, Verified: false, Summary: summary,
+				Optional: review.Optional, Criteria: review.Criteria,
 				CheckPassed: checkPassedPtr, CheckCodeVersion: checkVer,
 			})
 			s.emit(loopProgressEvent(s.turn, &LoopProgressInfo{
 				Phase: "unknown", Round: round, MaxRounds: maxRounds,
 				Verdict: string(VerifyUnknown), Verified: false, Summary: summary,
+				Optional: review.Optional,
 			}))
 			return finishBest("completed", VerifyUnknown, nil), refinedRounds
 		}
 
 		s.appendReviewRecord(LoopReviewRecord{
-			Round: round, CandidateVersion: curVer, Verdict: "REVISE",
-			VerifyStatus: VerifyFail, Verified: false, Summary: review.Summary, Issues: review.Issues,
+			Round: round, CandidateVersion: curVer, Verdict: review.Verdict,
+			VerifyStatus: VerifyFail, Verified: false, Summary: review.Summary,
+			Issues: review.Issues, Optional: review.Optional, Criteria: review.Criteria,
 			CheckPassed: checkPassedPtr, CheckCodeVersion: checkVer,
 		})
+		var stagAct StagnationAction
+		sig := BuildFailureSignature("judge", strings.Join(review.Issues, "; "), curVer)
+		lastFailSig, sameFailCount, reanalyzed, stagAct = AdvanceStagnation(lastFailSig, sameFailCount, reanalyzed, sig)
+		if stagAct == StagnationStop {
+			summary := firstNonEmptyText(review.Summary, "连续多次同一审稿问题且无进展，已停止")
+			s.emit(loopProgressEvent(s.turn, &LoopProgressInfo{
+				Phase: "no_progress", Round: round, MaxRounds: maxRounds,
+				Verdict: "FAIL", Verified: false, Summary: summary, Issues: review.Issues, Optional: review.Optional,
+			}))
+			return finishBest("no-progress", VerifyFail, nil), refinedRounds
+		}
 		s.emit(loopProgressEvent(s.turn, &LoopProgressInfo{
 			Phase: "revise", Round: round, MaxRounds: maxRounds,
-			Verdict: "REVISE", Verified: false, Summary: review.Summary, Issues: review.Issues,
+			Verdict: review.Verdict, Verified: false, Summary: review.Summary,
+			Issues: review.Issues, Optional: review.Optional,
 		}))
 
 		if ctx.Err() != nil {
@@ -612,6 +745,9 @@ func (s *Session) RunLoopRefine(ctx context.Context, userText string, lcfg LoopR
 
 		refineStartIdx := len(s.history.Snapshot())
 		refinePrompt := buildRefinePrompt(review, round, maxRounds)
+		if stagAct == StagnationReanalyze {
+			refinePrompt = BuildReanalyzeDirective("judge", review.Summary) + refinePrompt
+		}
 		refRes := s.Run(loopCtx, refinePrompt)
 		totalIn += refRes.InputTokens
 		totalOut += refRes.OutputTokens

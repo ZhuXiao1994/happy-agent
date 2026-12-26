@@ -358,6 +358,9 @@ type LoopReviewRecord struct {
 	Verified         bool         `json:"verified"`
 	Summary          string       `json:"summary,omitempty"`
 	Issues           []string     `json:"issues,omitempty"`
+	Optional         []string     `json:"optional,omitempty"`
+	Criteria         []string     `json:"criteria,omitempty"`
+	VerifyKind       string       `json:"verify_kind,omitempty"` // "programmatic+review" | "review-only" | "programmatic"
 	CheckPassed      *bool        `json:"check_passed,omitempty"`
 	CheckCodeVersion string       `json:"check_code_version,omitempty"`
 	RecordedAt       time.Time    `json:"recorded_at"`

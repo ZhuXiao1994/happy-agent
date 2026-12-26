@@ -1120,6 +1120,11 @@ func (l *EvidenceLedger) RenderCriticEvidence(maxBytes int) string {
 	var b strings.Builder
 	b.WriteString(l.RenderBrief(maxBytes / 2))
 
+	if sec := FormatTestAuditSection(AuditTestFileChanges(snap)); sec != "" {
+		b.WriteString("\n\n")
+		b.WriteString(sec)
+	}
+
 	// 附加已修改文件的关键 diff 片段，让 Critic 能核查真实改动而非只看文字自述。
 	var diffs []string
 	for _, f := range snap.Files {

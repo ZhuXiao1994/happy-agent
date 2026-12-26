@@ -78,13 +78,15 @@ const (
 
 // LoopProgressInfo 描述 loop 模式一轮审稿与打磨的进度（docs/design/23-loop-mode.md）。
 type LoopProgressInfo struct {
-	Phase     string   // "reviewing" | "revise" | "pass" | "unknown" | "blocked" | "max_rounds" | "timeout" | "canceled"
-	Round     int      // 当前审稿/优化轮次（1-based）
-	MaxRounds int      // 允许的最大优化轮数
-	Verdict   string   // "PASS" | "REVISE" | "FAIL" | "UNKNOWN" | "BLOCKED" | ""
-	Verified  bool     // 当前交付候选是否已经过有效审稿验证
-	Summary   string   // 本轮审稿一句话结论
-	Issues    []string // REVISE 时的具体改进清单
+	Phase      string   // "reviewing" | "revise" | "pass" | "unknown" | "blocked" | "max_rounds" | "timeout" | "canceled"
+	Round      int      // 当前审稿/优化轮次（1-based）
+	MaxRounds  int      // 允许的最大优化轮数
+	Verdict    string   // "PASS" | "REVISE" | "FAIL" | "UNKNOWN" | "BLOCKED" | ""
+	Verified   bool     // 当前交付候选是否已经过有效审稿验证
+	Summary    string   // 本轮审稿一句话结论
+	Issues     []string // REVISE 时的具体改进清单
+	Optional   []string // 可选建议（不触发额外轮次）
+	VerifyKind string   // "programmatic+review" | "review-only" | ""
 }
 
 // TurnResult 描述一轮结束的原因与验证状态。

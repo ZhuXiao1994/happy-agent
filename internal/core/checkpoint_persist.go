@@ -120,6 +120,9 @@ type DurableCheckpoint struct {
 	TokensOut               int                 `json:"tokens_out"`
 	Evidence                EvidenceSnapshot    `json:"evidence"`
 	Reviews                 []LoopReviewRecord  `json:"reviews,omitempty"`
+	LastFailureSig          string              `json:"last_failure_sig,omitempty"`
+	ConsecutiveSameFail     int                 `json:"consecutive_same_fail,omitempty"`
+	ReanalyzePrompted       bool                `json:"reanalyze_prompted,omitempty"`
 	UpdatedAt               time.Time           `json:"updated_at"`
 }
 
