@@ -258,8 +258,15 @@ func (s *Session) RunResumableTask(ctx context.Context, cfg ResumableTaskConfig)
 				if cfg.BillingLoadErr != nil {
 					s.cost.MarkBudgetUncertain("历史消费账单读取或解析失败: " + cfg.BillingLoadErr.Error())
 				}
-				if (cp.Stage == StageAwaitingModel || cp.Stage == StageJudging) && cp.StopReason == "" && newCalls == 0 && s.cost.Budget > 0 {
-					s.cost.MarkBudgetUncertain("检查点停留在未收敛的模型请求阶段且无新增已确认账单记录，可能存在未确认消耗")
+				if (cp.Stage == StageAwaitingModel || cp.Stage == StageJudging) &&
+					cp.StopReason == "" &&
+					(newCalls == 0 || effPolicy == UnknownBudgetStrict) &&
+					s.cost.Budget > 0 {
+					reason := "检查点停留在未收敛的模型请求阶段且无新增已确认账单记录，可能存在未确认消耗"
+					if newCalls > 0 {
+						reason = "检查点处于未收敛的模型请求阶段，即使已有部分账单也无法确认所有调用都已结算"
+					}
+					s.cost.MarkBudgetUncertain(reason)
 				}
 			}
 		}
