@@ -150,6 +150,7 @@ type webState struct {
 	ToolMs        int64                 `json:"toolMs"`
 	SnapshotErr   string                `json:"snapshotErr,omitempty"`
 	RecordErr     string                `json:"recordErr,omitempty"`
+	UsageErr      string                `json:"usageErr,omitempty"`
 }
 
 func (h *webHost) state() webState {
@@ -200,6 +201,9 @@ func (h *webHost) state() webState {
 	}
 	if err := l.RecordError(); err != nil {
 		s.RecordErr = err.Error()
+	}
+	if err := l.UsageError(); err != nil {
+		s.UsageErr = err.Error()
 	}
 	return s
 }

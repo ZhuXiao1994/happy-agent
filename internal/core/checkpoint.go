@@ -422,6 +422,13 @@ func (s *Session) RunResumableTask(ctx context.Context, cfg ResumableTaskConfig)
 		// 阶段 4：独立 Judge 审稿（VerifierJudge / VerifierCheckJudge）
 		needJudge := cp.Profile.Verifier == VerifierJudge || cp.Profile.Verifier == VerifierCheckJudge
 		if needJudge {
+			if s.cost != nil && s.cost.Exceeded() {
+				_ = persist(StageInterrupted, "budget-exceeded", VerifyUnknown)
+				r := newTurnResult("budget-exceeded", totalTurns, cp.TokensIn, cp.TokensOut)
+				r.VerifyStatus = VerifyUnknown
+				r.Final = cp.BestCandidate
+				return r, cp, nil
+			}
 			if err := persist(StageJudging, "", VerifyUnknown); err != nil {
 				return newTurnResult("error", totalTurns, cp.TokensIn, cp.TokensOut), cp, err
 			}
@@ -444,7 +451,10 @@ func (s *Session) RunResumableTask(ctx context.Context, cfg ResumableTaskConfig)
 			if cErr != nil {
 				reason := "completed"
 				st := StageCompleted
-				if errors.Is(cErr, errToolAborted) {
+				if errors.Is(cErr, errBudgetExceeded) {
+					reason = "budget-exceeded"
+					st = StageInterrupted
+				} else if errors.Is(cErr, errToolAborted) {
 					reason = "aborted"
 					st = StageInterrupted
 				} else if ctx.Err() != nil {

@@ -540,6 +540,21 @@ func run(args []string) int {
 		wsPath       string // 当前工作区绝对路径（对外叫 workspace）
 		activeLedger func() *core.EvidenceLedger
 	)
+
+	// T5 成本预算（未配置时不启用）；提前初始化以便初始 buildWorkspace 的 Explore 子代理共享同一预算控制器（V113-P1-02）。
+	var costTracker *core.CostTracker
+	if cfg.MaxBudgetUSD > 0 {
+		costTracker = &core.CostTracker{
+			InputPerMillion:  cfg.PriceInPerM,
+			OutputPerMillion: cfg.PriceOutPerM,
+			Budget:           cfg.MaxBudgetUSD,
+		}
+		if verbose {
+			fmt.Fprintf(os.Stderr, "[cost] 预算 $%.4f（输入 $%.4f/M，输出 $%.4f/M）\n",
+				cfg.MaxBudgetUSD, cfg.PriceInPerM, cfg.PriceOutPerM)
+		}
+	}
+	sid := fmt.Sprintf("s%d", time.Now().UnixNano())
 	// bashChanges 在 builder 之前声明：hook 的 bash 变更观察者要往它追加，
 	// 而 builder 会重新挂钩子（切换工作区时），所以要用指针共享同一个切片。
 	var bashChanges []string
@@ -678,7 +693,10 @@ func run(args []string) int {
 			Model:                 exploreRole.Model,
 			SubagentThinking:      exploreRole.Thinking,
 			UsageLedger:           usageLedger,
+			Cost:                  costTracker,
 			PricingFor:            pricingFn,
+			SessionID:             sid,
+			TaskID:                sid,
 			MaxOutputTokens:       cfg.MaxOutput,
 			SubagentContextBudget: effectiveContextSize(cfg.Provider.ContextSize) * 60 / 100,
 			ExternalTools:         mgr.Tools(),
@@ -797,20 +815,6 @@ func run(args []string) int {
 			pojiaState.Persona, pojiaState.Anchor, pojiaState.Guard, pojiaState.Profile)
 	}
 
-	// T5 成本预算（未配置时不启用）
-	var costTracker *core.CostTracker
-	if cfg.MaxBudgetUSD > 0 {
-		costTracker = &core.CostTracker{
-			InputPerMillion:  cfg.PriceInPerM,
-			OutputPerMillion: cfg.PriceOutPerM,
-			Budget:           cfg.MaxBudgetUSD,
-		}
-		if verbose {
-			fmt.Fprintf(os.Stderr, "[cost] 预算 $%.4f（输入 $%.4f/M，输出 $%.4f/M）\n",
-				cfg.MaxBudgetUSD, cfg.PriceInPerM, cfg.PriceOutPerM)
-		}
-	}
-
 	// contextBudgetFor 计算历史可用的 token 预算。
 	//
 	// 有显式 context.budget 用它；否则取当前模型上下文窗口的 70%。
@@ -851,7 +855,6 @@ func run(args []string) int {
 	_, _, _ = store.CleanSessions(session.DefaultSessionRetention())
 	// 回收站自动清理：删除超过 30 天（约一个月）的会话彻底清除。静默执行。
 	_, _, _ = session.PurgeAllExpiredTrash(happyHome(), time.Now())
-	sid := fmt.Sprintf("s%d", time.Now().UnixNano())
 
 	var restored []session.Record
 	if lastArg {
@@ -961,6 +964,11 @@ func run(args []string) int {
 			PlanMode:             curMode == "plan" || approvalOverride == core.PermReadOnly,
 			OnEvent:              recSink,
 		})
+		usageLedger.SetOnRecord(func(rec core.UsageRecord) {
+			if berr := appendBillingRecord(happyHome(), rec); berr != nil {
+				fmt.Fprintf(os.Stderr, "\n[警告] 独立历史消费账单写入失败: %v\n", berr)
+			}
+		})
 		activeLedger = func() *core.EvidenceLedger { return sess.Ledger() }
 		restoreHistory(sess, restored)
 
@@ -1023,7 +1031,9 @@ func run(args []string) int {
 			if err := writer.Close(); err != nil && recFailed == nil {
 				recFailed = err
 			}
-			_ = saveSessionUsage(store.Dir, writer.ID(), usageLedger)
+			if err := saveSessionUsage(store.Dir, writer.ID(), usageLedger); err != nil && recFailed == nil {
+				recFailed = fmt.Errorf("保存会话用量失败: %w", err)
+			}
 			if err := store.SetLast(writer.ID()); err != nil && recFailed == nil {
 				recFailed = err
 			}
@@ -1055,6 +1065,7 @@ func run(args []string) int {
 		// `--last` 恢复的历史不在本次新建的会话文件里：/export 要从内存历史取。
 		restoredHistory: len(restored) > 0,
 	}
+	live.attachBillingHook(happyHome())
 	activeLedger = func() *core.EvidenceLedger {
 		live.mu.Lock()
 		defer live.mu.Unlock()

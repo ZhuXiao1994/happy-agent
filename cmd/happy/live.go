@@ -155,6 +155,8 @@ type liveSession struct {
 	rolesGet     func() map[string]config.RoleConfig
 	rolesSet     func(role string, rc config.RoleConfig) error
 	usageLedger  *core.UsageLedger
+	usageErr     error  // 最近一次用量/账单持久化或加载失败错误（不得静默吞掉）
+	billingHome  string // 独立账单根目录（<home>/billing/）
 	usageSummary func() core.TaskUsageSummary
 
 	// 会话统计（底栏展示）：累计轮次/步数/模型用时/工具用时/TTFT。
@@ -769,7 +771,9 @@ func (l *liveSession) ClearSession() error {
 		st := l.store
 		l.mu.Unlock()
 		if st != nil {
+			// /clear 仅清空当前对话的展示用量与证据旁侧文件，不撤销 <home>/billing/ 中已发生的真实历史消费（V113-I04）。
 			_ = os.Remove(usageLedgerPath(st.Dir, w.ID()))
+			_ = os.Remove(filepath.Join(st.Dir, "sessions", w.ID()+".evidence.json"))
 		}
 	}
 
@@ -1033,6 +1037,33 @@ func (l *liveSession) activeUsageLedger() *core.UsageLedger {
 	return nil
 }
 
+func (l *liveSession) attachBillingHook(homeDir string) {
+	if l == nil || homeDir == "" {
+		return
+	}
+	l.mu.Lock()
+	l.billingHome = homeDir
+	ul := l.usageLedger
+	l.mu.Unlock()
+	if ul == nil {
+		return
+	}
+	ul.SetOnRecord(func(rec core.UsageRecord) {
+		if err := appendBillingRecord(homeDir, rec); err != nil {
+			l.mu.Lock()
+			l.usageErr = fmt.Errorf("保存历史消费账单失败: %w", err)
+			l.mu.Unlock()
+		}
+	})
+}
+
+// UsageError 返回最近一次用量/账单保存或读取错误（用于 UI 显式告警，禁止静默当 0）。
+func (l *liveSession) UsageError() error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.usageErr
+}
+
 func (l *liveSession) persistUsageLedger() {
 	l.mu.Lock()
 	st := l.store
@@ -1041,7 +1072,17 @@ func (l *liveSession) persistUsageLedger() {
 	if st == nil || w == nil {
 		return
 	}
-	_ = saveSessionUsage(st.Dir, w.ID(), l.activeUsageLedger())
+	if err := saveSessionUsage(st.Dir, w.ID(), l.activeUsageLedger()); err != nil {
+		l.mu.Lock()
+		l.usageErr = fmt.Errorf("保存会话用量失败: %w", err)
+		l.mu.Unlock()
+		return
+	}
+	l.mu.Lock()
+	if l.usageErr != nil && strings.HasPrefix(l.usageErr.Error(), "保存会话用量失败:") {
+		l.usageErr = nil
+	}
+	l.mu.Unlock()
 }
 
 func (l *liveSession) resetUsageLedger() {
@@ -1056,7 +1097,19 @@ func (l *liveSession) loadUsageLedgerFor(storeDir, sessionID string) {
 		return
 	}
 	recs, err := loadSessionUsage(storeDir, sessionID)
-	if err != nil || len(recs) == 0 {
+	if err != nil {
+		ul.Reset()
+		l.mu.Lock()
+		l.usageErr = fmt.Errorf("读取会话用量失败: %w", err)
+		l.mu.Unlock()
+		return
+	}
+	l.mu.Lock()
+	if l.usageErr != nil && strings.HasPrefix(l.usageErr.Error(), "读取会话用量失败:") {
+		l.usageErr = nil
+	}
+	l.mu.Unlock()
+	if len(recs) == 0 {
 		ul.Reset()
 		return
 	}
@@ -1079,6 +1132,12 @@ func (l *liveSession) UsageSummary() core.TaskUsageSummary {
 
 // UsageSummaryByScope 按维度汇总用量与费用：session（当前对话）/ today（今日）/ month（本月）。
 func (l *liveSession) UsageSummaryByScope(homeDir, scope string) (core.TaskUsageSummary, int) {
+	sum, cnt, _ := l.UsageSummaryByScopeWithErr(homeDir, scope)
+	return sum, cnt
+}
+
+// UsageSummaryByScopeWithErr 与 UsageSummaryByScope 相同，同时显式返回持久化/读取错误。
+func (l *liveSession) UsageSummaryByScopeWithErr(homeDir, scope string) (core.TaskUsageSummary, int, error) {
 	scope = normalizeUsageScope(scope)
 	if scope == "session" {
 		sum := l.UsageSummary()
@@ -1086,12 +1145,17 @@ func (l *liveSession) UsageSummaryByScope(homeDir, scope string) (core.TaskUsage
 		if sum.Calls > 0 {
 			cnt = 1
 		}
-		return sum, cnt
+		return sum, cnt, l.UsageError()
 	}
 	l.mu.Lock()
 	st := l.store
 	w := l.writer
+	bh := l.billingHome
+	uErr := l.usageErr
 	l.mu.Unlock()
+	if homeDir == "" {
+		homeDir = bh
+	}
 	activePath := ""
 	if st != nil && w != nil {
 		activePath = usageLedgerPath(st.Dir, w.ID())
@@ -1100,7 +1164,11 @@ func (l *liveSession) UsageSummaryByScope(homeDir, scope string) (core.TaskUsage
 	if ul := l.activeUsageLedger(); ul != nil {
 		activeRecs = ul.Records()
 	}
-	return aggregateUsageByScope(homeDir, activePath, activeRecs, scope, time.Now())
+	sum, cnt, aggErr := aggregateUsageByScopeWithErr(homeDir, activePath, activeRecs, scope, time.Now())
+	if aggErr != nil {
+		return sum, cnt, aggErr
+	}
+	return sum, cnt, uErr
 }
 
 // SetMode 切换模式并重建。

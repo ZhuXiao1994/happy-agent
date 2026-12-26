@@ -12,10 +12,19 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
+
+var usageCallSeq uint64
+
+func nextUsageCallID() string {
+	n := atomic.AddUint64(&usageCallSeq, 1)
+	return fmt.Sprintf("u-%d-%d", now().UnixNano(), n)
+}
 
 // ModelRole 标识模型调用所属的角色阶段。
 type ModelRole string
@@ -81,6 +90,8 @@ func (p ModelPricing) ComputeCost(inTok, outTok, cacheReadTok int) (float64, boo
 
 // UsageRecord 记录单次模型调用的完整计量与结果快照（费用在记录瞬间冻结，永不回溯重算）。
 type UsageRecord struct {
+	CallID           string       `json:"call_id,omitempty"`
+	SessionID        string       `json:"session_id,omitempty"`
 	TaskID           string       `json:"task_id"`
 	Stage            ModelRole    `json:"stage"`
 	Provider         string       `json:"provider,omitempty"`
@@ -93,6 +104,7 @@ type UsageRecord struct {
 	ActualCostUSD    float64      `json:"actual_cost_usd,omitempty"`
 	EstimatedCostUSD float64      `json:"estimated_cost_usd,omitempty"`
 	CostKnown        bool         `json:"cost_known"`
+	OverrunRisk      bool         `json:"overrun_risk,omitempty"`
 	Retries          int          `json:"retries,omitempty"`
 	DurationMs       int64        `json:"duration_ms"`
 	ErrorClass       ErrorClass   `json:"error_class,omitempty"`
@@ -136,8 +148,9 @@ type TaskUsageSummary struct {
 
 // UsageLedger 是并发安全的全阶段统一调用计量账本。
 type UsageLedger struct {
-	mu      sync.RWMutex
-	records []UsageRecord
+	mu       sync.RWMutex
+	records  []UsageRecord
+	onRecord func(UsageRecord)
 }
 
 // NewUsageLedger 创建空用量账本。
@@ -145,10 +158,23 @@ func NewUsageLedger() *UsageLedger {
 	return &UsageLedger{}
 }
 
+// SetOnRecord 注册单条模型调用入账后的即时回调（用于崩溃前即时追加独立账单日志，V113-I04）。
+func (l *UsageLedger) SetOnRecord(fn func(UsageRecord)) {
+	if l == nil {
+		return
+	}
+	l.mu.Lock()
+	l.onRecord = fn
+	l.mu.Unlock()
+}
+
 // Record 写入一条模型调用记录，并按传入的 pricing 当场冻结计算费用。
 func (l *UsageLedger) Record(rec UsageRecord, pricing ModelPricing) UsageRecord {
 	if l == nil {
 		return rec
+	}
+	if rec.CallID == "" {
+		rec.CallID = nextUsageCallID()
 	}
 	if rec.RecordedAt.IsZero() {
 		rec.RecordedAt = now()
@@ -173,7 +199,11 @@ func (l *UsageLedger) Record(rec UsageRecord, pricing ModelPricing) UsageRecord 
 
 	l.mu.Lock()
 	l.records = append(l.records, rec)
+	cb := l.onRecord
 	l.mu.Unlock()
+	if cb != nil {
+		cb(rec)
+	}
 	return rec
 }
 
@@ -246,6 +276,24 @@ func (l *UsageLedger) TaskSummary(taskID string) TaskUsageSummary {
 	copy(snap, l.records)
 	l.mu.RUnlock()
 	return SummarizeUsageRecords(snap, taskID, time.Time{})
+}
+
+// SessionSummary 汇总指定 sessionID 的全部模型调用消耗（将任务预算与对话账单分离）。
+func (l *UsageLedger) SessionSummary(sessionID string) TaskUsageSummary {
+	if l == nil {
+		return TaskUsageSummary{
+			ByStage: map[ModelRole]StageUsageSummary{},
+		}
+	}
+	l.mu.RLock()
+	var filtered []UsageRecord
+	for _, r := range l.records {
+		if sessionID == "" || r.SessionID == sessionID || (r.SessionID == "" && r.TaskID == sessionID) {
+			filtered = append(filtered, r)
+		}
+	}
+	l.mu.RUnlock()
+	return SummarizeUsageRecords(filtered, "", time.Time{})
 }
 
 // SummarizeUsageRecords 对任意一组 UsageRecord 按 taskID 与起始时间过滤并汇总。

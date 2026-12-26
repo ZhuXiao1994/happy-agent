@@ -378,6 +378,9 @@ func (s *Session) RunLoopRefine(ctx context.Context, userText string, lcfg LoopR
 					Summary: "程序化验证未通过，回退修复",
 					Issues:  []string{issue},
 				}))
+				if s.cost != nil && s.cost.Exceeded() {
+					return finishBest("budget-exceeded", VerifyFail, nil), refinedRounds
+				}
 				refineStartIdx := len(s.history.Snapshot())
 				refRes := s.Run(loopCtx, buildRefinePrompt(LoopReview{
 					Verdict: "FAIL",
@@ -417,12 +420,18 @@ func (s *Session) RunLoopRefine(ctx context.Context, userText string, lcfg LoopR
 		if cmp := buildComparisonSection(prevDraft, bestDraft); cmp != "" {
 			toolSummary = cmp + toolSummary
 		}
+		if s.cost != nil && s.cost.Exceeded() {
+			return finishBest("budget-exceeded", VerifyUnknown, nil), refinedRounds
+		}
 		criticReq := s.buildCriticRequest(userText, bestDraft, toolSummary, lcfg.Focus, round, maxRounds)
 		cRes, cErr := s.callCriticWithOptionalTools(loopCtx, criticReq, lcfg.CriticTools)
 		totalIn += cRes.Usage.InputTokens
 		totalOut += cRes.Usage.OutputTokens
 
 		if cErr != nil {
+			if errors.Is(cErr, errBudgetExceeded) {
+				return finishBest("budget-exceeded", VerifyUnknown, nil), refinedRounds
+			}
 			if errors.Is(cErr, errToolAborted) {
 				s.emit(loopProgressEvent(s.turn, &LoopProgressInfo{
 					Phase: "aborted", Round: round, MaxRounds: maxRounds, Verdict: "ABORTED",
@@ -720,13 +729,26 @@ func (s *Session) buildCriticRequest(userText, draft, toolSummary, focus string,
 	return req
 }
 
-// callCritic 以干净单轮流式调用审稿模型（Judge），不发 EvTextDelta，统一计入 UsageLedger。
+// callCritic 以干净单轮流式调用审稿模型（Judge），不发 EvTextDelta，统一计入 UsageLedger 与 CostTracker。
 func (s *Session) callCritic(ctx context.Context, req ModelRequest) (res ChatResult, retErr error) {
+	if s.cost != nil && s.cost.Exceeded() {
+		return ChatResult{}, errBudgetExceeded
+	}
 	cm := s.criticModel()
 	start := now()
 	hasUsage := false
+	pricing := s.resolvePricing(providerNameOf(cm), cm.Name())
+	estIn, estUSD, _ := EstimateRequestCostUSD(req, pricing)
+	overrunRisk := false
+	if s.cost != nil && estUSD > 0 {
+		overrunRisk = s.cost.NoteOverrunRisk(estUSD)
+	}
 	defer func() {
-		s.recordModelCall(RoleJudge, cm, res.Usage, hasUsage, now().Sub(start), retErr)
+		estOut := 0
+		if !hasUsage && res.Text != "" {
+			estOut = estimateText(res.Text)
+		}
+		s.recordModelCallWithEstimate(RoleJudge, cm, res.Usage, hasUsage, estIn, estOut, overrunRisk, now().Sub(start), retErr)
 	}()
 
 	callCtx, cancelCall := context.WithCancel(ctx)
@@ -771,9 +793,6 @@ func (s *Session) callCritic(ctx context.Context, req ModelRequest) (res ChatRes
 				OutputTokens:     d.UsageOut,
 				CacheReadTokens:  d.CacheRead,
 				CacheWriteTokens: d.CacheWrite,
-			}
-			if s.cost != nil {
-				s.cost.Add(d.UsageIn, d.UsageOut)
 			}
 			s.emit(usageEvent(s.turn, d.UsageIn, d.UsageOut))
 		}

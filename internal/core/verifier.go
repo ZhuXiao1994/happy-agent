@@ -44,6 +44,9 @@ const (
 // errToolAborted 表示用户在 Critic 只读工具审批中选择"拒绝并停止"。
 var errToolAborted = errors.New("用户拒绝并停止")
 
+// errBudgetExceeded 表示在发起下一次 Judge/Critic 模型调用前已触发任务成本预算上限。
+var errBudgetExceeded = errors.New("已达成本预算上限")
+
 // CheckSpec 是用户批准的程序化验证命令规格。
 type CheckSpec struct {
 	Command string        `json:"command"`
@@ -502,6 +505,9 @@ func (s *Session) callCriticWithOptionalTools(ctx context.Context, req ModelRequ
 		if err := ctx.Err(); err != nil {
 			return ChatResult{Usage: totalUsage}, err
 		}
+		if s.cost != nil && s.cost.Exceeded() {
+			return ChatResult{Usage: totalUsage}, errBudgetExceeded
+		}
 		stepReq := req
 		stepReq.Messages = msgs
 		stepReq.Tools = roSpecs
@@ -557,6 +563,9 @@ func (s *Session) callCriticWithOptionalTools(ctx context.Context, req ModelRequ
 		}
 	}
 	// 最后一轮不带工具，强制 Judge 收敛输出 <loop_review>
+	if s.cost != nil && s.cost.Exceeded() {
+		return ChatResult{Usage: totalUsage}, errBudgetExceeded
+	}
 	finalReq := req
 	finalReq.Messages = msgs
 	finalReq.Tools = nil

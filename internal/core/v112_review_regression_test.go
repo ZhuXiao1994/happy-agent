@@ -29,3 +29,25 @@ func TestV112BashMutationInvalidatesPriorValidation(t *testing.T) {
 		t.Fatalf("candidate version unchanged after Bash mutation: %s; old test remains current", old)
 	}
 }
+func TestV112RolePricingBudgetMatchesLedger(t *testing.T) {
+	main := &roleMockModel{provider: "cheap", model: "fast", handler: func(call int, req ModelRequest) []ModelDelta {
+		return []ModelDelta{{Text: "draft"}, {UsageIn: 1, HasUsage: true}, {Stop: "stop"}}
+	}}
+	judge := &roleMockModel{provider: "premium", model: "review", handler: func(call int, req ModelRequest) []ModelDelta {
+		return []ModelDelta{{Text: "<loop_review>\nverdict: REVISE\nissues:\n- correct issue\n</loop_review>"}, {UsageIn: 1000, HasUsage: true}, {Stop: "stop"}}
+	}}
+	ct := &CostTracker{Budget: 0.005, InputPerMillion: 1}
+	ul := NewUsageLedger()
+	s := NewSession(LoopConfig{Model: main, JudgeModel: judge, Tools: noopTools{}, Cost: ct, UsageLedger: ul, PricingFor: func(provider, model string) ModelPricing {
+		rate := 1.0
+		if provider == "premium" {
+			rate = 10
+		}
+		return ModelPricing{Known: true, InputPerMillion: rate}
+	}})
+	r, _ := s.RunLoopRefine(context.Background(), "fixture", LoopRefineConfig{MaxRounds: 1})
+	sum := ul.TaskSummary("")
+	if sum.ActualCostUSD > ct.Budget && (!ct.Exceeded() || len(main.reqs) > 1) {
+		t.Fatalf("ledger cost %.6f exceeds budget %.6f, tracker cost %.6f, model calls %d, reason %s", sum.ActualCostUSD, ct.Budget, ct.Cost(), len(main.reqs), r.Reason)
+	}
+}

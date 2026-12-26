@@ -66,7 +66,21 @@ func (s *Store) trashAttachmentsDir(sessionID string) string {
 	return filepath.Join(s.trashDir(), "attachments", sessionID)
 }
 
-// moveToTrash 把单条会话的 .jsonl 文件和附件目录移入回收站。
+// sessionSidecarFiles 返回与一条会话绑定的旁侧文件（证据账本、会话用量展示、任务检查点），
+// 随会话一同进入回收站、恢复或彻底清理，避免产生孤儿文件（V113-I04）。
+// 注意：独立的历史账单日志保存在 <home>/billing/ 下，不随单条会话删除而撤销。
+func sessionSidecarFiles(sessionID string) []string {
+	if sessionID == "" {
+		return nil
+	}
+	return []string{
+		sessionID + ".evidence.json",
+		sessionID + ".usage.json",
+		sessionID + ".checkpoint.json",
+	}
+}
+
+// moveToTrash 把单条会话的 .jsonl 文件、旁侧状态文件与附件目录移入回收站。
 // 会话文件若不存在（早已被外部删掉），仍允许进入索引清理流程，返回 nil。
 func (s *Store) moveToTrash(e IndexEntry, now time.Time) (TrashEntry, error) {
 	if err := os.MkdirAll(s.trashDir(), 0o755); err != nil {
@@ -76,6 +90,9 @@ func (s *Store) moveToTrash(e IndexEntry, now time.Time) (TrashEntry, error) {
 	dstFile := filepath.Join(s.trashDir(), e.File)
 	if err := movePath(srcFile, dstFile); err != nil && !os.IsNotExist(err) {
 		return TrashEntry{}, err
+	}
+	for _, sc := range sessionSidecarFiles(e.ID) {
+		_ = movePath(filepath.Join(s.sessionsDir(), sc), filepath.Join(s.trashDir(), sc))
 	}
 
 	// 附件目录一并移入回收站，恢复时可完整还原；不存在则忽略。
@@ -184,6 +201,9 @@ func (s *Store) RestoreTrash(prefixes []string) ([]string, error) {
 			}
 			continue
 		}
+		for _, sc := range sessionSidecarFiles(e.ID) {
+			_ = movePath(filepath.Join(s.trashDir(), sc), filepath.Join(s.sessionsDir(), sc))
+		}
 		// 附件目录若存在则一并恢复。
 		srcAttach := s.trashAttachmentsDir(e.ID)
 		if _, statErr := os.Stat(srcAttach); statErr == nil {
@@ -264,6 +284,9 @@ func (s *Store) PurgeTrash(prefixes []string) ([]string, error) {
 			}
 			continue
 		}
+		for _, sc := range sessionSidecarFiles(e.ID) {
+			_ = os.Remove(filepath.Join(s.trashDir(), sc))
+		}
 		if err := os.RemoveAll(s.trashAttachmentsDir(e.ID)); err != nil {
 			if firstErr == nil {
 				firstErr = err
@@ -309,6 +332,9 @@ func (s *Store) EmptyTrash() (int, error) {
 			remaining = append(remaining, e)
 			continue
 		}
+		for _, sc := range sessionSidecarFiles(e.ID) {
+			_ = os.Remove(filepath.Join(s.trashDir(), sc))
+		}
 		if err := os.RemoveAll(s.trashAttachmentsDir(e.ID)); err != nil && firstErr == nil {
 			firstErr = err
 		}
@@ -352,6 +378,9 @@ func (s *Store) PurgeExpiredTrash(now time.Time) (int, int64, error) {
 			}
 			remaining = append(remaining, e)
 			continue
+		}
+		for _, sc := range sessionSidecarFiles(e.ID) {
+			_ = os.Remove(filepath.Join(s.trashDir(), sc))
 		}
 		_ = os.RemoveAll(s.trashAttachmentsDir(e.ID))
 		removed++

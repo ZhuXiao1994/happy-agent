@@ -53,7 +53,9 @@ type workspaceToolsConfig struct {
 	Model                 core.Model
 	SubagentThinking      string
 	UsageLedger           *core.UsageLedger
+	Cost                  *core.CostTracker
 	PricingFor            func(provider, model string) core.ModelPricing
+	SessionID             string
 	TaskID                string
 	MaxOutputTokens       int
 	SubagentContextBudget int
@@ -105,7 +107,9 @@ func assembleWorkspaceTools(cfg workspaceToolsConfig) (*workspaceToolsBundle, er
 				ContextBudget:   cfg.SubagentContextBudget,
 				ReasoningEffort: cfg.SubagentThinking,
 				UsageLedger:     cfg.UsageLedger,
+				Cost:            cfg.Cost,
 				PricingFor:      cfg.PricingFor,
+				SessionID:       cfg.SessionID,
 				TaskID:          cfg.TaskID,
 			},
 		})
