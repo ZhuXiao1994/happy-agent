@@ -1,6 +1,6 @@
 # 24 · 运行模式（Mode）全景参考手册（以当前代码为准）
 
-> **用途**：本文件是 `happy-agent` 当前 **5 个运行模式（`plan` / `default` / `yolo` / `goal` / `loop`）**及内部正交模式 v2 建模的单一权威参考文档，**严格以代码实际实现为准**（同步至 `v1.12`）。
+> **用途**：本文件是 `happy-agent` 当前 **5 个运行模式（`plan` / `default` / `yolo` / `goal` / `loop`）**及内部正交模式 v2 建模的单一权威参考文档，**严格以代码实际实现为准**（同步至 `v1.13`）。
 >
 > **目标读者**：供项目作者与其他 AI 模型快速审阅当前模式体系的设计意图、代码落地细节、模块交互边界及已知差异，便于评估后续重构或优化方向。
 >
@@ -19,8 +19,8 @@
 | **`plan`** | 只读规划与调研，先聊方案不动盘 | **只读过滤**：`Read`/`Glob`/`Grep` + 只读 `Bash`（隐藏 `Write`/`Edit` 等非只读工具） | `perm.Gate` 硬拒写操作与非只读命令；`perm.Guard` 强制 `readOnly=true` | 无（单次 `Session.Run`） | 模型自然完成或触发通用终止条件 |
 | **`default`** | 日常谨慎交互模式 | 全部工具（含读写、Bash、MCP） | 工作区内常规读写放行；危险命令硬 Deny；高危确认命令/环境变量路径/MCP 外部工具走审批 | 无（单次 `Session.Run`） | 模型自然完成（可多步调工具，**并非一轮一停**） |
 | **`yolo`** | 高频、快速、低打扰执行 | 全部工具 | 三类决策一致（R-01）：工作区内常规写入自动放行；硬 Deny 与越界不变；`confirmPatterns` / `EnvVarPaths` / MCP 外部工具均为 `TierMustApprove` 必须人工确认 | 无（单次 `Session.Run`） | 模型自然完成（最快最干脆，不催不审） |
-| **`goal`** | **完成度驱动（Pass/Fail）**：面向明确验收标准的自主长跑 | 全部工具 | 同 `yolo`（硬 Deny / 越界 / `TierMustApprove` 不变） | 外层 `Session.RunGoal`：将判据注入 System Prompt，统一 deadline，每轮解析 `<goal_check>` | `status: met` / `blocked` / 非 `completed`（含 `aborted`、`budget-exceeded`）/ 轮次上限（200）/ 时长上限（20m）/ 连续无进展 / 取消 |
-| **`loop`** | **质量上限驱动（Draft → [Check] → Critique → Refine）**：迭代打磨答案 | 主会话全部工具；**Judge 可选只读工具（`Read`/`Glob`/`Grep`）** | 同 `yolo`（支持 CLI `--approval read-only` 独立只读审稿） | 外层 `Session.RunLoopRefine`：初稿 →（可选 `--check` 客观命令验证）→ 独立 Judge（含 `EvidenceLedger` diff/日志与第 2+ 轮前后对照）→ 解析 `<loop_review>` | 校验+审稿 `PASS` / 达最大优化轮数（默认 3，终稿未复审诚实标 `UNKNOWN`）/ `BLOCKED` / 时长上限 / 预算耗尽 / 取消 |
+| **`goal`** | **完成度驱动（Pass/Fail）**：面向明确验收标准的自主长跑 | 全部工具 | 同 `yolo`（硬 Deny / 越界 / `TierMustApprove` 不变） | 正式入口经 `runIterativeTask` → `Session.RunResumableTask`（兼容 `Session.RunGoal`）：支持 `GoalConfig.Check`（`--check`）客观验证与四阶段检查点持久化 | `status: met`（且若有 `check` 必须通过） / `blocked` / 非 `completed`（含 `aborted`、`check-timeout`、`budget-exceeded`）/ 轮次上限（200）/ 时长上限（20m）/ 取消 |
+| **`loop`** | **质量上限驱动（Draft → [Check] → Critique → Refine）**：迭代打磨答案 | 主会话全部工具；**Judge 默认注入继承权限的只读 `CriticTools`（`Read`/`Glob`/`Grep`）** | 同 `yolo`（支持 CLI `--approval read-only` 独立只读审稿） | 正式入口经 `runIterativeTask` → `Session.RunResumableTask`（兼容 `Session.RunLoopRefine`）：初稿 →（可选 `--check`）→ 独立 Judge（含 `EvidenceLedger` diff/日志与第 2+ 轮对照）→ `<loop_review>` + 四阶段检查点 | 校验+审稿 `PASS`（且真实磁盘指纹匹配） / 达最大优化轮数（默认 3，终稿未复审诚实标 `UNKNOWN`）/ `BLOCKED` / `aborted` / `check-timeout` / 时长上限 / 预算耗尽 / 取消 |
 
 > **一句话区分最易混淆的三个模式**：
 > - **`yolo`**：别问我，也别反复催模型，做完就干脆停（适合学习问答、小改动、快速试错）。
@@ -147,9 +147,9 @@ flowchart TD
 |---|---|---|---|
 | **配置文件**（`~/.happy/config.toml` 或 `<ws>/.happy/settings.toml`） | `mode = "default"` 或 `[modes]\nmode = "loop"` | `[limits]\ngoal_max_minutes = 20` | `[modes.loop]\nmax_rounds = 3\nmax_minutes = 20` |
 | **环境变量** | `HAPPY_MODE=plan\|default\|yolo\|goal\|loop` | — | — |
-| **CLI 参数** | `happy --mode <m>`（快捷：`--plan`、`--yolo`；高级覆盖：`--approval read-only\|ask\|auto`） | 单次任务文本即判据 | `--check "<cmd>"` 启用 `check+judge` 联动校验 |
-| **TUI 命令** | `/mode`（交互菜单）或 `/mode <m>`（支持唯一首字母 `p/d/y/g/l`） | `/mode goal <判据>` 或无参追问 | `/mode loop [N] [审稿焦点]`，如 `/mode loop 5 重点查并发` |
-| **Web 前端** | 输入框底部 5 枚英文模式按钮（带中/英 hover tooltip） | 选中 `Goal` 后自动以当前提问为判据（R-05：首条消息即携带 `<goal_mode>`） | 选中 `Loop` 后点击 `×3` 弹出配置浮层，可切换 `×2/×3/×5` 轮数并设置/清除客观校验命令（`check+judge`）；「设置 → 角色与费用」可配 `[roles.judge]` |
+| **CLI 参数** | `happy --mode <m>`（快捷：`--plan`、`--yolo`；高级覆盖：`--approval read-only\|ask\|auto`；任务续跑：`--resume-task [id\|path] [--allow-drift] [--force-resume]`） | 支持 `--check "<cmd>"`（非迭代模式传 `--check` 显式报错 `exit 2`） | `--check "<cmd>"` 启用 `check+judge` 联动校验 |
+| **TUI 命令** | `/mode`（交互菜单）或 `/mode <m>`（支持唯一首字母 `p/d/y/g/l`）；检查点续跑 `/resume-task [prefix] [--status] [--allow-drift] [--force]` | `/mode goal <判据>` 或无参追问 | `/mode loop [N] [审稿焦点]`，如 `/mode loop 5 重点查并发` |
+| **Web 前端** | 输入框底部 5 枚英文模式按钮（带中/英 hover tooltip）；检查点 API `GET /api/checkpoint`、`POST /api/checkpoint/resume` | 选中 `Goal` 后自动以当前提问为判据（R-05：首条消息即携带 `<goal_mode>`） | 选中 `Loop` 后点击 `×3` 弹出配置浮层，可切换 `×2/×3/×5` 轮数并设置/清除客观校验命令（`check+judge`）；「设置 → 角色与费用」可配 `[roles.judge]` |
 
 ---
 
@@ -188,12 +188,13 @@ flowchart TD
 
 ## 7. 演进记录与剩余待评审点
 
-> **已在 `v1.8`–`v1.12` 解决的早期评审问题**（自动化门禁 9/9 通过，手工使用待逐步验收，见 `docs/acceptance/26-v1.8-v1.11-pending-acceptance.md`）：
+> **已在 `v1.8`–`v1.13` 解决的评审与集成问题**（自动化门禁 9/9 通过，手工使用与真实付费 API 待逐步验收，见 `docs/acceptance/26-v1.8-v1.11-pending-acceptance.md` 与 `docs/acceptance/27-v1.13-integration-acceptance-report.md`）：
 > - ~~问题 1（`default` vs `yolo` 审批漂移）~~ → **已收口（R-01）**：统一三类决策 `ApprovalTier`，移除按模式偷换 `AutoApprover`，三端一致。
-> - ~~问题 4.1 / 4.3（同模型审稿、Critic 缺 diff/测试证据、无前后对照）~~ → **已落地（`v1.9`–`v1.12`）**：支持 `[roles.judge]` 独立模型+思考档、Web 设置页配置、`EvidenceLedger` 完整 diff/测试日志与 `STALE` 标记、可选只读核查与 `check+judge` 联动、第 2+ 轮对比审稿。
-> - ~~问题 5（五模式与权限/工作流耦合）~~ → **已落地（`v1.11`）**：内部正交建模 `ExecutionProfile`（`PermissionLevel × WorkflowKind × VerifierKind`），兼容原有 5 档预设并支持 `--approval` / `--check` 独立覆盖。
+> - ~~问题 4.1 / 4.3（同模型审稿、Critic 缺 diff/测试证据、无前后对照）~~ → **已落地（`v1.9`–`v1.13`）**：支持 `[roles.judge]` 独立模型+思考档、继承权限的只读 `CriticTools`、`EvidenceLedger` 真实磁盘指纹/diff/测试日志与 `STALE` 标记、`check+judge` 联动、第 2+ 轮对比审稿。
+> - ~~问题 5（五模式与权限/工作流耦合）~~ → **已落地（`v1.11`–`v1.13`）**：内部正交建模 `ExecutionProfile`，兼容原有 5 档预设；`goal`/`loop` 均支持 `--check`（非迭代模式显式拒接 `exit 2`）。
+> - ~~检查点与证据正式入口未接线（`v1.13`）~~ → **已落地**：`cmd/happy/task_runner.go` 统一接入 `RunResumableTask`，提供 CLI `--resume-task`、TUI `/resume-task`、Web `/api/checkpoint*` 恢复入口，并在恢复会话时同步加载 `.evidence.json`（含漂移/损坏提示）。
 
 当前仍保留的开放优化点：
 1. **`plan` 模式缺少显式 System Prompt 规划引导**：目前靠只读工具集 + 权限硬拒保证不动盘，尚未注入轻量的结构化规划提示（`BuildPlanSystem`）。
 2. **`goal` 判据与 `loop` 审稿步骤的跨刷新持久化**：`goalObjective` 与前端 `loopSteps` 折叠卡当前仅驻留当次会话运行期（证据账本已落盘 `.evidence.json`，但刷新页面后审稿卡片明细不会重放）。
-3. **Web 端 `loopFocus` 与检查点续跑 UI 入口**：`DurableCheckpoint` 与 `RunResumableTask` 已在内核落地，面向用户的 CLI/Web 一键恢复入口视实际长任务需求后续接入。
+3. **Web 端 `loopFocus` 与检查点续跑可视化按钮**：后端 `/api/checkpoint` 与 `/api/checkpoint/resume` 已落地，前端弹窗/按钮级可视化入口可按实际长任务需求后续迭代。

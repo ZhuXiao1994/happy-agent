@@ -539,8 +539,15 @@ func (s *Session) RunResumableTask(ctx context.Context, cfg ResumableTaskConfig)
 				pErr := persist(StageInterrupted, reason, VerifyUnknown)
 				r := newTurnResult(reason, totalTurns, cp.TokensIn, cp.TokensOut)
 				r.VerifyStatus = VerifyUnknown
-				r.Final = cp.BestCandidate
-				if r.Final == "" {
+				if cp.BestCandidate != "" {
+					r.Final = cp.BestCandidate
+					if len(muts) > 0 {
+						r.Final = strings.TrimSpace(cp.BestCandidate) + fmt.Sprintf(
+							"\n\n[注意] 本轮打磨已调用写入/命令工具（%s），当前无自动代码检查点可回滚工作区文件；"+
+								"以上仅保留上一轮文字答案，请通过 git diff 或 /undo 核对实际代码状态。",
+							strings.Join(muts, ", "))
+					}
+				} else {
 					r.Final = runRes.Final
 				}
 				r.Err = runRes.Err

@@ -72,7 +72,7 @@ flowchart TB
 | `GET /` | 回环 Host | — | 直接返回 `webui/index.html`（无需授权参数） |
 | `GET /assets/*` & `GET /vendor/*` | 回环 Host | — | 嵌入式静态文件（`css/`、`js/`、`js/markdown/`、`vendor/`，附严格 CSP 与 `.mjs`/`.woff2` MIME） |
 | `GET /api/events` | `auth` | — | SSE 流：首帧 `hello{running, approvals}` → 重放本轮 `turnBuf` → 实时推送事件 + 20s 心跳 |
-| `GET /api/state` | `auth` | — | 返回 `webState`（工作区、分支、模型、模式、边界、思考深度、破甲、`loopRounds`/`loopCheck`、`usage` 账本汇总、token、`tokPerSec`、统计等） |
+| `GET /api/state` | `auth` | — | 返回 `webState`（工作区、分支、模型、模式、边界、思考深度、破甲、`loopRounds`/`loopCheck`、`usage` 账本汇总、`evidenceErr`/`checkpointErr`/`usageErr` 异常提示、token、`tokPerSec`、统计等） |
 | `GET /api/history` | `auth` | — | 返回 `rounds: [{id, user, assistant, userInContext, assistantInContext}]` + 兼容 `lines` |
 | `POST /api/send` | `auth` | `{"text": "..."}` | 启动一轮 `liveSession.Run`（默认提问与回复均参与上下文） |
 | `POST /api/context` | `auth` + `idle` | `{"id":"r1","target":"user\|assistant\|both","inContext":false}` | 独立开关某条提问或回复的上下文参与状态，立即重建 `core.History` 并返回最新 `contextTokens` |
@@ -100,7 +100,9 @@ flowchart TB
 | `GET /api/models` | `auth` | `?provider=<name>&refresh=0\|1` | 默认只读 `~/.happy/models-cache.json`（零网络延迟）；传 `refresh=1` 才向网关刷新并更新缓存 |
 | `POST /api/model` | `auth` + `idle` | `{"provider?":"...","model":"..."}` | `SwitchModel`（若跨供应商）+ `SetModel`（支持在模型弹窗内点供应商预览缓存、点模型一步切换） |
 | `GET /api/roles` / `POST /api/roles` | `auth` (+ `idle`) | `{"role":"explore\|summarizer\|judge","provider","model","thinking"}` | 读取 / 保存 `[roles.*]` 按角色模型路由（留空恢复跟随主模型），立即生效 |
-| `GET /api/usage` | `auth` | `?scope=session\|today\|month` | 返回 `UsageLedger` 汇总（`session` 为当前对话且按 `<id>.usage.json` 持久化隔离；`today`/`month` 跨项目汇总当日/当月已落盘与活跃对话） |
+| `GET /api/usage` | `auth` | `?scope=session\|today\|month` | 返回 `UsageLedger` 汇总（`session` 为当前对话且按 `<id>.usage.json` 持久化隔离；`today`/`month` 读取独立月度账单 `<home>/billing/usage-YYYY-MM.jsonl` 与未落盘活跃调用，按 `CallID` 去重，清空/删会话不撤销历史消费；持久化异常经 `persist_error` 暴露） |
+| `GET /api/checkpoint` | `auth` | — | 预检当前项目最近可恢复任务检查点（`exists`、`can_auto_resume`、工作区漂移/未知/半完成写入告警） |
+| `POST /api/checkpoint/resume` | `auth` + `idle` | `{"path?","allowDrift?","confirmPartial?"}` | 从检查点显式恢复未完成任务（漂移或半完成写入未确认时返回 `409 Conflict`） |
 
 ### 3.3 项目树、会话与工具
 
@@ -136,7 +138,7 @@ flowchart TB
 | `tool_end` | `EvToolEnd` | `turn`, `id`, `summary`, `isError`, `exitCode`, `content` | `content` 经 `clipWebContent` UTF-8 安全截断至 64 KiB |
 | `usage` | `EvUsage` | `in`, `out`, `cacheHit`, `tokPerSec` | 单步用量与吞吐 |
 | `turn_finished` | `EvTurnFinished` | `reason`, `turns`, `in`, `out` | `core` 主循环结束 |
-| `done` | `startTurn` 收尾 | `roundId`, `assistantInContext`, `turns`, `in`, `out`, `ms`, `tokPerSec`, `bashChanges`, `reasonText` | 完整回合结束 |
+| `done` | `startTurn` 收尾 | `roundId`, `assistantInContext`, `turns`, `in`, `out`, `ms`, `tokPerSec`, `bashChanges`, `reason`, `verifyStatus`, `reasonText` | 完整回合结束（含结构化终止原因与验证四态） |
 | `pojia` | `EvPojiaInjected` | `turn` | **只报事件，绝不向前端传破甲注入文本** |
 | `compacted` | `EvCompacted` | `summary` | 压缩通知 |
 | `goal` | `EvGoalProgress` | `turn`, `text` | goal 进度 |
