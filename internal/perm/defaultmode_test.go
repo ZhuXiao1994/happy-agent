@@ -23,19 +23,24 @@ func TestDefaultModeAllowsReadOnlyCommand(t *testing.T) {
 	}
 }
 
-// 新规格：default 模式下当前目录内普通增删改查直接放行（不再逐次询问）。
+// v1.14 规格：Ask（default）模式下工作区内普通非只读命令需询问（MustApprove=false）。
 func TestDefaultModeAllowsOrdinaryWritesInside(t *testing.T) {
 	root := t.TempDir()
 	g, _ := NewGuard(Policy{Root: root, Boundary: BoundaryWorkspace})
-	gate := NewGate(g, nil, ModeDefault) // nil approver：若触发询问会失败
 
 	for _, c := range []string{
 		`echo hi > a.txt`,
 		`Remove-Item a.txt`,
 		`go build ./...`,
 	} {
-		if err := gate.CheckCommand(context.Background(), c); err != nil {
-			t.Errorf("default 模式当前目录内写命令 %q 应放行，实得: %v", c, err)
+		nilGate := NewGate(g, nil, ModeDefault)
+		if err := nilGate.CheckCommand(context.Background(), c); err == nil {
+			t.Errorf("default（Ask）模式无审批器时普通写命令 %q 应要求确认", c)
+		}
+		ap := &recordingApprover{choice: ChoiceYes}
+		askGate := NewGate(g, ap, ModeDefault)
+		if err := askGate.CheckCommand(context.Background(), c); err != nil || !ap.called {
+			t.Errorf("default（Ask）模式普通写命令 %q 应询问并在允许后放行，called=%v err=%v", c, ap.called, err)
 		}
 	}
 }

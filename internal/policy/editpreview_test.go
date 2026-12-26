@@ -44,7 +44,7 @@ func TestBuildEditPreview(t *testing.T) {
 	t.Logf("preview: %s", asked)
 }
 
-// Edit 在 workspace 内现在直接放行（不询问、不需要 approver）。
+// v1.14 规格：Edit 在 workspace 内：Ask（default）触发普通确认（MustApprove=false），Auto（yolo）直接放行。
 func TestHookEditAllowsInsideNoAsk(t *testing.T) {
 	root := t.TempDir()
 	snap := session.NewSnapshot(filepath.Join(root, ".snaps"), "s1")
@@ -53,19 +53,30 @@ func TestHookEditAllowsInsideNoAsk(t *testing.T) {
 		t.Fatal(err)
 	}
 	rec := &recordingApprover{}
-	gate := perm.NewGate(g, rec, perm.ModeDefault)
-	h := NewHook(gate, snap, root)
+	askGate := perm.NewGate(g, rec, perm.ModeDefault)
+	hAsk := NewHook(askGate, snap, root)
 
 	target := filepath.Join(root, "a.go")
 	os.WriteFile(target, []byte("package a\n"), 0o644)
 	args, _ := json.Marshal(map[string]string{
 		"path": "a.go", "old_string": "package a", "new_string": "package b",
 	})
-	if err := h.Before(context.Background(), "Edit", args); err != nil {
-		t.Fatalf("Edit 在工作区内应放行，实得 %v", err)
+	if err := hAsk.Before(context.Background(), "Edit", args); err != nil {
+		t.Fatalf("Ask 档经确认后工作区内 Edit 应放行，实得 %v", err)
 	}
-	if rec.called {
-		t.Error("工作区内 Edit 不应触发确认")
+	if !rec.called {
+		t.Error("Ask（default）档工作区内 Edit 应触发确认")
+	}
+
+	// Auto（yolo）档：0 次弹窗直接放行
+	rec2 := &recordingApprover{}
+	autoGate := perm.NewGate(g, rec2, perm.ModeYolo)
+	hAuto := NewHook(autoGate, snap, root)
+	if err := hAuto.Before(context.Background(), "Edit", args); err != nil {
+		t.Fatalf("Auto 档工作区内 Edit 应放行，实得 %v", err)
+	}
+	if rec2.called {
+		t.Error("Auto（yolo）档工作区内 Edit 不应触发确认")
 	}
 }
 

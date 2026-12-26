@@ -21,10 +21,13 @@ type Config struct {
 	// Roles 是按角色配置的模型路由（阶段三：main / explore / summarizer / judge，可选）。
 	Roles map[string]RoleConfig
 
-	Mode      string // plan | default | yolo | goal | loop
-	MaxTurns  int
-	MaxOutput int
-	Profile   string
+	Mode             string // plan | default | yolo | goal | loop
+	ModeExplicit     bool   // 是否由配置文件或环境变量显式指定（区分系统默认值）
+	Approval         string // read-only | ask | auto（可选正交覆盖）
+	ApprovalExplicit bool   // 是否由配置文件或环境变量显式指定
+	MaxTurns         int
+	MaxOutput        int
+	Profile          string
 
 	// 上下文
 	RepoMap       bool // 是否附加 repo map
@@ -308,6 +311,15 @@ func setKey(cfg *Config, section, key, val, path string, ln int) error {
 			return nil
 		case "mode":
 			cfg.Mode = val
+			if strings.TrimSpace(val) != "" {
+				cfg.ModeExplicit = true
+			}
+			return nil
+		case "approval":
+			cfg.Approval = val
+			if strings.TrimSpace(val) != "" {
+				cfg.ApprovalExplicit = true
+			}
 			return nil
 		case "profile":
 			cfg.Profile = val
@@ -446,6 +458,14 @@ func setKey(cfg *Config, section, key, val, path string, ln int) error {
 		cfg.Provider.ContextSize = atoiOr(cfg.Provider.ContextSize, val)
 	case "modes.mode":
 		cfg.Mode = val
+		if strings.TrimSpace(val) != "" {
+			cfg.ModeExplicit = true
+		}
+	case "modes.approval":
+		cfg.Approval = val
+		if strings.TrimSpace(val) != "" {
+			cfg.ApprovalExplicit = true
+		}
 	case "modes.loop.max_rounds", "limits.loop_max_rounds":
 		cfg.LoopMaxRounds = atoiOr(cfg.LoopMaxRounds, val)
 	case "modes.loop.max_minutes", "limits.loop_max_minutes":
@@ -510,6 +530,11 @@ func applyEnv(cfg *Config, get Env) {
 	}
 	if v := get("HAPPY_MODE"); v != "" {
 		cfg.Mode = v
+		cfg.ModeExplicit = true
+	}
+	if v := get("HAPPY_APPROVAL"); v != "" {
+		cfg.Approval = v
+		cfg.ApprovalExplicit = true
 	}
 	if v := get("HAPPY_NOTIFY_ENABLED"); v != "" {
 		low := strings.ToLower(strings.TrimSpace(v))

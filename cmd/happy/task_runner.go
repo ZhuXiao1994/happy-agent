@@ -183,6 +183,20 @@ func permissionRank(p core.PermissionLevel) int {
 	}
 }
 
+// resolveResumePermission 计算 CLI --resume-task 的有效批准档位：
+// - 若用户/环境变量显式指定了权限策略（或配置强制 plan），与检查点原授权取更严交集，绝不提权；
+// - 若未显式指定，则沿用检查点原授权（缺失时按保守的 Ask 处理）。
+func resolveResumePermission(cpPerm core.PermissionLevel, explicitSpec bool, curMode string, approvalOverride core.PermissionLevel) core.PermissionLevel {
+	effPerm := cpPerm
+	if effPerm == "" {
+		effPerm = core.PermAsk
+	}
+	if explicitSpec {
+		effPerm = intersectPermission(effPerm, currentPermLevel(curMode, approvalOverride))
+	}
+	return effPerm
+}
+
 // intersectPermission 取检查点原授权与当前运行策略中更严格的一项，确保恢复绝不提权。
 func intersectPermission(orig, cur core.PermissionLevel) core.PermissionLevel {
 	if orig == "" {

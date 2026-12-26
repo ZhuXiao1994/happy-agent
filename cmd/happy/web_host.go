@@ -129,6 +129,7 @@ type webState struct {
 	Providers     []string              `json:"providers"`
 	Mode          string                `json:"mode"`
 	Boundary      string                `json:"boundary"`
+	GrantedDirs   []string              `json:"grantedDirs"`
 	Thinking      string                `json:"thinking"`
 	Lang          string                `json:"lang"`
 	Pojia         bool                  `json:"pojia"`
@@ -173,6 +174,7 @@ func (h *webHost) state() webState {
 		Providers:     ms.Choices,
 		Mode:          l.Mode(),
 		Boundary:      l.Boundary(),
+		GrantedDirs:   nonNil(l.GrantedDirs()),
 		Thinking:      l.Thinking(),
 		Lang:          l.Lang(),
 		Pojia:         l.Pojia(),

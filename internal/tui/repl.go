@@ -1391,6 +1391,14 @@ func (r *REPL) handleCommand(cmd string) bool {
 				suffix = style.FG(style.Muted, i18n.T("msg.plan_readonly"))
 			}
 			fmt.Fprintf(r.out, "%s%s\n", i18n.Tf("msg.boundary_now", r.Sess.Boundary()), suffix)
+			if gp, ok := r.Sess.(interface{ GrantedDirs() []string }); ok {
+				dirs := gp.GrantedDirs()
+				if len(dirs) > 0 {
+					fmt.Fprintf(r.out, "已授权「本目录允许」: %s\n", strings.Join(dirs, ", "))
+				} else {
+					fmt.Fprintln(r.out, "已授权「本目录允许」: 无")
+				}
+			}
 		case "global", "ws", "workspace":
 			if arg == "ws" {
 				arg = "workspace"

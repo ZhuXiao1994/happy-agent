@@ -43,6 +43,9 @@ type liveSession struct {
 	// plan 模式下写命令会走 default 的询问路径（用户实测弹权限框），
 	// 反向切换则会一直按 plan 拒绝写。
 	permMode func(mode string)
+	// permApproval 把显式批准档位覆盖（read-only/ask/auto）同步给权限层。
+	// 切换 Plan ↔ Build ↔ Loop 时不会清除已保存的批准档位。
+	permApproval func(level core.PermissionLevel)
 
 	// permBoundary 把新的边界档位同步给权限守卫（里程碑 220）。
 	//
@@ -50,6 +53,9 @@ type liveSession struct {
 	// （底栏显示"所有目录"），perm.Guard 仍拿着启动时的 workspace，
 	// 于是 Read / Bash 继续按 workspace 拒绝。这里必须立刻改判定侧。
 	permBoundary func(boundary string)
+
+	// grantedDirs 返回当前工作区内已通过“本目录允许”授权的目录列表。
+	grantedDirs func() []string
 
 	// rebuildSystem 在破甲开关变化时重建会话（用重新拼好的含/不含破甲 persona 的
 	// system prompt）。里程碑 204：原来 /pojia on 只装 guard（事后补救），从不把
@@ -1318,6 +1324,10 @@ func (l *liveSession) ResumeTaskWithOptions(ctx context.Context, prefix string, 
 		permModeFn(modeForPerm(effPerm))
 		defer permModeFn(prevMode)
 	}
+	if l.permApproval != nil {
+		l.permApproval(effPerm)
+		defer l.permApproval(appOverride)
+	}
 	if permBoundaryFn != nil {
 		permBoundaryFn(effBoundary)
 		defer permBoundaryFn(prevBoundary)
@@ -1507,6 +1517,44 @@ func (l *liveSession) SetMode(mode string) {
 		l.sess = l.rebuild(mode)
 	}
 	l.mu.Unlock()
+}
+
+// SetApprovalLevel 设置显式批准档位（read-only/ask/auto），不改变工作流与边界。
+// 若当前处于 plan 模式，底层 Gate 仍强制生效为 read-only，退出 plan 后恢复保存值。
+func (l *liveSession) SetApprovalLevel(level core.PermissionLevel) {
+	l.mu.Lock()
+	l.approvalOverride = level
+	fn := l.permApproval
+	mode := l.mode
+	s := l.sess
+	l.mu.Unlock()
+	if fn != nil {
+		fn(level)
+	}
+	if s != nil {
+		_ = s.SetPlanMode(mode == "plan" || level == core.PermReadOnly)
+	}
+}
+
+// ApprovalLevel 返回当前生效的批准档位（plan 强制 read-only）。
+func (l *liveSession) ApprovalLevel() core.PermissionLevel {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.mode == "plan" {
+		return core.PermReadOnly
+	}
+	return currentPermLevel(l.mode, l.approvalOverride)
+}
+
+// GrantedDirs 返回当前已通过“本目录允许”授权的工作区内目录。
+func (l *liveSession) GrantedDirs() []string {
+	l.mu.Lock()
+	fn := l.grantedDirs
+	l.mu.Unlock()
+	if fn == nil {
+		return nil
+	}
+	return fn()
 }
 
 // Mode 返回当前模式。

@@ -34,7 +34,7 @@ func TestApplyPermModeSwitchesGateAndGuard(t *testing.T) {
 		t.Fatal("plan 模式下写命令必须被拒")
 	}
 
-	// 切回 default：两者都要恢复。
+	// 切回 default（Ask）：两者都要恢复，且工作区内普通写命令须触发询问。
 	applyPermMode(gate, g, "default")
 	if got := gate.Mode(); got != perm.ModeDefault {
 		t.Fatalf("gate.Mode() = %v，期望 default", got)
@@ -42,8 +42,13 @@ func TestApplyPermModeSwitchesGateAndGuard(t *testing.T) {
 	if g.ReadOnly() {
 		t.Fatal("出 plan 后 Guard 应恢复可写")
 	}
-	if err := gate.CheckCommand(t.Context(), `Set-Content a.txt x`); err != nil {
-		t.Fatalf("default 模式下工作区内写命令应放行，实得: %v", err)
+	if err := gate.CheckCommand(t.Context(), `Set-Content a.txt x`); err == nil {
+		t.Fatal("default（Ask）模式下无审批器时写命令应要求确认")
+	}
+	ap := &recordingApprover{choice: perm.ChoiceYes}
+	gate.SetApprover(ap)
+	if err := gate.CheckCommand(t.Context(), `Set-Content a.txt x`); err != nil || len(ap.reqs) != 1 {
+		t.Fatalf("default（Ask）模式下经确认后工作区内写命令应放行，err=%v reqs=%d", err, len(ap.reqs))
 	}
 }
 
