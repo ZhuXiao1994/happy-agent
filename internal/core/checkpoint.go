@@ -71,7 +71,7 @@ type DurableCheckpoint struct {
 	CompletedOps         []string            `json:"completed_ops,omitempty"`
 	PartialMutations     []string            `json:"partial_mutations,omitempty"`
 	InFlightOp           *InFlightToolOp     `json:"in_flight_op,omitempty"`
-	NextPrompt           string             `json:"next_prompt,omitempty"`
+	NextPrompt           string              `json:"next_prompt,omitempty"`
 	BudgetUSD            float64             `json:"budget_usd,omitempty"`
 	SpentUSD             float64             `json:"spent_usd,omitempty"`
 	EstimatedSpentUSD    float64             `json:"estimated_spent_usd,omitempty"`
@@ -82,10 +82,10 @@ type DurableCheckpoint struct {
 	MaxDurationMs        int64               `json:"max_duration_ms,omitempty"`
 	ElapsedMs            int64               `json:"elapsed_ms,omitempty"`
 	TokensIn             int                 `json:"tokens_in"`
-	TokensOut            int                `json:"tokens_out"`
-	Evidence             EvidenceSnapshot   `json:"evidence"`
-	Reviews              []LoopReviewRecord `json:"reviews,omitempty"`
-	UpdatedAt            time.Time          `json:"updated_at"`
+	TokensOut            int                 `json:"tokens_out"`
+	Evidence             EvidenceSnapshot    `json:"evidence"`
+	Reviews              []LoopReviewRecord  `json:"reviews,omitempty"`
+	UpdatedAt            time.Time           `json:"updated_at"`
 }
 
 // WorkspaceDriftError 在恢复检查点发现工作区文件字节与检查点不一致时返回。
@@ -335,22 +335,22 @@ func sameWorkspacePath(a, b string) bool {
 
 // ResumableTaskConfig 是 Goal/Loop 共用的可恢复迭代任务配置（阶段四 & V113-I01）。
 type ResumableTaskConfig struct {
-	TaskID              string
-	SessionID           string
-	Profile             ExecutionProfile
-	UserPrompt          string
-	Objective           string
-	Focus               string
-	Acceptance          []string
-	Check               *CheckSpec
-	CheckRunner         CheckRunner
-	CriticTools         ToolRunner
-	MaxRounds           int
-	MaxDuration         time.Duration
-	WorkspaceRoot       string
-	TrackedFiles        []string           // 需要做磁盘字节指纹校验的文件列表（自动合并账本中改过的文件）
-	CheckpointPath      string             // 非空时每个阶段边界自动原子落盘
-	ResumeFrom          *DurableCheckpoint // 非空时从检查点恢复续跑
+	TaskID                string
+	SessionID             string
+	Profile               ExecutionProfile
+	UserPrompt            string
+	Objective             string
+	Focus                 string
+	Acceptance            []string
+	Check                 *CheckSpec
+	CheckRunner           CheckRunner
+	CriticTools           ToolRunner
+	MaxRounds             int
+	MaxDuration           time.Duration
+	WorkspaceRoot         string
+	TrackedFiles          []string           // 需要做磁盘字节指纹校验的文件列表（自动合并账本中改过的文件）
+	CheckpointPath        string             // 非空时每个阶段边界自动原子落盘
+	ResumeFrom            *DurableCheckpoint // 非空时从检查点恢复续跑
 	AllowWorkspaceDrift   bool               // false 时发现工作区被外部修改立即拒绝静默继续
 	ConfirmPartialRetry   bool               // false 时发现上次中断前有半完成写入操作立即拒绝静默重跑
 	ConfirmBudgetOverride bool               // false 时恢复预算与当前策略取安全交集，禁止静默上调或取消上限

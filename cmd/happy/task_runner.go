@@ -239,21 +239,21 @@ func buildTaskProfile(mode, boundary string, approvalOverride core.PermissionLev
 }
 
 type iterativeTaskOptions struct {
-	TaskID              string
-	SessionID           string
-	Mode                string
-	Boundary            string
-	ApprovalOverride    core.PermissionLevel
-	UserPrompt          string
-	Objective           string
-	Focus               string
-	Check               *core.CheckSpec
-	CriticTools         core.ToolRunner
-	MaxRounds           int
-	MaxDuration         time.Duration
-	WorkspaceRoot       string
-	CheckpointPath      string
-	ResumeFrom          *core.DurableCheckpoint
+	TaskID                string
+	SessionID             string
+	Mode                  string
+	Boundary              string
+	ApprovalOverride      core.PermissionLevel
+	UserPrompt            string
+	Objective             string
+	Focus                 string
+	Check                 *core.CheckSpec
+	CriticTools           core.ToolRunner
+	MaxRounds             int
+	MaxDuration           time.Duration
+	WorkspaceRoot         string
+	CheckpointPath        string
+	ResumeFrom            *core.DurableCheckpoint
 	AllowWorkspaceDrift   bool
 	ConfirmPartialRetry   bool
 	ConfirmBudgetOverride bool
@@ -281,19 +281,19 @@ func runIterativeTask(ctx context.Context, sess *core.Session, opts iterativeTas
 		taskID = fmt.Sprintf("task-%d", time.Now().UnixNano())
 	}
 	cfg := core.ResumableTaskConfig{
-		TaskID:              taskID,
-		SessionID:           opts.SessionID,
-		Profile:             prof,
-		UserPrompt:          opts.UserPrompt,
-		Objective:           opts.Objective,
-		Focus:               opts.Focus,
-		Check:               opts.Check,
-		CriticTools:         opts.CriticTools,
-		MaxRounds:           opts.MaxRounds,
-		MaxDuration:         opts.MaxDuration,
-		WorkspaceRoot:       opts.WorkspaceRoot,
-		CheckpointPath:      opts.CheckpointPath,
-		ResumeFrom:          opts.ResumeFrom,
+		TaskID:                taskID,
+		SessionID:             opts.SessionID,
+		Profile:               prof,
+		UserPrompt:            opts.UserPrompt,
+		Objective:             opts.Objective,
+		Focus:                 opts.Focus,
+		Check:                 opts.Check,
+		CriticTools:           opts.CriticTools,
+		MaxRounds:             opts.MaxRounds,
+		MaxDuration:           opts.MaxDuration,
+		WorkspaceRoot:         opts.WorkspaceRoot,
+		CheckpointPath:        opts.CheckpointPath,
+		ResumeFrom:            opts.ResumeFrom,
 		AllowWorkspaceDrift:   opts.AllowWorkspaceDrift,
 		ConfirmPartialRetry:   opts.ConfirmPartialRetry,
 		ConfirmBudgetOverride: opts.ConfirmBudgetOverride,

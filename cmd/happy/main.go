@@ -183,30 +183,30 @@ func applyPermMode(gate *perm.Gate, guard *perm.Guard, mode string) {
 func run(args []string) int {
 	// 【阶段 0】参数解析：把所有开关解析进局部变量。未知的 -开头参数直接报错退出（退出码 2）。
 	var (
-		single         string
-		modeArg        string
-		approvalArg    string // --approval read-only|ask|auto（阶段四：显式批准档位覆盖）
-		checkCmdArg    string // --check "<cmd>"（阶段四：程序化验证命令）
-		resumeTaskArg  string // --resume-task [id|path]（V113-I01：恢复未完成任务检查点，区分于 --last）
-		hasResumeTask  bool
-		allowDriftArg    bool // --allow-drift：显式确认忽略工作区漂移继续恢复
-		forceResumeArg   bool // --force-resume：显式确认重跑半完成写入阶段
-		confirmBudgetArg bool // --confirm-budget：显式确认覆盖/上调检查点预算上限
-		rootArg        string // --workspace 指定的初始工作区（T5：--root 已删除）
-		provArg        string
-		boundaryArg    string = "workspace"
-		yoloArg        bool
-		verbose        bool
-		lastArg        bool
-		pojiaArg       *bool
-		doctorArg      bool
-		showVer        bool
-		showHelp       bool
-		dumpCfg        bool
-		pojiaDetect    bool
-		webArg         bool   // --web：启动浏览器前端（docs/design/20 阶段1）
-		webPortArg     string // --web=PORT
-		noBrowser      bool   // --no-browser：--web 时不自动打开浏览器
+		single           string
+		modeArg          string
+		approvalArg      string // --approval read-only|ask|auto（阶段四：显式批准档位覆盖）
+		checkCmdArg      string // --check "<cmd>"（阶段四：程序化验证命令）
+		resumeTaskArg    string // --resume-task [id|path]（V113-I01：恢复未完成任务检查点，区分于 --last）
+		hasResumeTask    bool
+		allowDriftArg    bool   // --allow-drift：显式确认忽略工作区漂移继续恢复
+		forceResumeArg   bool   // --force-resume：显式确认重跑半完成写入阶段
+		confirmBudgetArg bool   // --confirm-budget：显式确认覆盖/上调检查点预算上限
+		rootArg          string // --workspace 指定的初始工作区（T5：--root 已删除）
+		provArg          string
+		boundaryArg      string = "workspace"
+		yoloArg          bool
+		verbose          bool
+		lastArg          bool
+		pojiaArg         *bool
+		doctorArg        bool
+		showVer          bool
+		showHelp         bool
+		dumpCfg          bool
+		pojiaDetect      bool
+		webArg           bool   // --web：启动浏览器前端（docs/design/20 阶段1）
+		webPortArg       string // --web=PORT
+		noBrowser        bool   // --no-browser：--web 时不自动打开浏览器
 	)
 	for i := 0; i < len(args); i++ {
 		a := args[i]
@@ -994,15 +994,15 @@ func run(args []string) int {
 			maxDur = time.Duration(cfg.GoalMaxMinutes) * time.Minute
 		}
 		res, _, rerr := runIterativeTask(ctx, sess, iterativeTaskOptions{
-			TaskID:              cp.TaskID,
-			SessionID:           cp.SessionID,
-			Check:               cp.Check,
-			CriticTools:         criticTools,
-			MaxRounds:           cp.MaxRounds,
-			MaxDuration:         maxDur,
-			WorkspaceRoot:       wsPath,
-			CheckpointPath:      cpPath,
-			ResumeFrom:          &cp,
+			TaskID:                cp.TaskID,
+			SessionID:             cp.SessionID,
+			Check:                 cp.Check,
+			CriticTools:           criticTools,
+			MaxRounds:             cp.MaxRounds,
+			MaxDuration:           maxDur,
+			WorkspaceRoot:         wsPath,
+			CheckpointPath:        cpPath,
+			ResumeFrom:            &cp,
 			AllowWorkspaceDrift:   allowDriftArg,
 			ConfirmPartialRetry:   forceResumeArg,
 			ConfirmBudgetOverride: confirmBudgetArg,

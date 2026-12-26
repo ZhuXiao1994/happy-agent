@@ -78,7 +78,7 @@ func TestV1131_ThreeSurfaceDriftPermissionAndCrossSessionIsolation(t *testing.T)
 
 		// 1) 会话 B 无前缀 InspectCheckpoint / ResumeTask 不得串入会话 A 的检查点
 		liveB := &liveSession{
-			sess: core.NewSession(core.LoopConfig{Model: &scriptedCoreModel{name: "m"}, Tools: testNoopTools{}, WorkspaceRoot: ws, SessionID: wB.ID()}),
+			sess:  core.NewSession(core.LoopConfig{Model: &scriptedCoreModel{name: "m"}, Tools: testNoopTools{}, WorkspaceRoot: ws, SessionID: wB.ID()}),
 			store: st, writer: wB, wsRoot: ws, mode: "default", boundary: "workspace",
 			usageLedger: core.NewUsageLedger(),
 		}
@@ -100,8 +100,8 @@ func TestV1131_ThreeSurfaceDriftPermissionAndCrossSessionIsolation(t *testing.T)
 		defer wAReopen.Close()
 		var observedModes []string
 		liveA := &liveSession{
-			sess:        core.NewSession(core.LoopConfig{Model: &scriptedCoreModel{name: "m"}, Tools: testNoopTools{}, WorkspaceRoot: ws, SessionID: wA.ID()}),
-			store:       st, writer: wAReopen, wsRoot: ws, mode: "plan", boundary: "workspace",
+			sess:  core.NewSession(core.LoopConfig{Model: &scriptedCoreModel{name: "m"}, Tools: testNoopTools{}, WorkspaceRoot: ws, SessionID: wA.ID()}),
+			store: st, writer: wAReopen, wsRoot: ws, mode: "plan", boundary: "workspace",
 			usageLedger: core.NewUsageLedger(),
 			permMode:    func(m string) { observedModes = append(observedModes, m) },
 		}

@@ -43,7 +43,7 @@ type CostTracker struct {
 	// UnknownPolicy 控制预算启用期间遇到未知费率/未知用量时的处理策略（空默认 UnknownBudgetWarn）。
 	UnknownPolicy UnknownBudgetPolicy
 
-	taskID            string  // 绑定的任务 ID，防止连续任务误共享累计花费
+	taskID            string // 绑定的任务 ID，防止连续任务误共享累计花费
 	totalIn           int
 	totalOut          int
 	legacyIn          int     // 仅由旧接口 Add() 累加，避免与 RecordUsage 重复计费
