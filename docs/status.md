@@ -43,7 +43,8 @@
 
 ## 文档分工
 
-- `README.md`：快速上手与入口导航
+- `README.md`：5 分钟快速上手与入口导航
+- `docs/usage.md`：用户使用手册（配置优先级、真实场景、CLI/TUI/Web 命令对照与排错）
 - `docs/build-artifacts.md`：构建、打包、本地双产物安装、门禁与发版速查（唯一构建命令源）
 - `docs/README.md`：文档总导航（使用 / 开发 / 历史三入口）
 - `docs/status.md`：唯一当前状态、版本基准与冻结规则

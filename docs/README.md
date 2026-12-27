@@ -7,7 +7,8 @@
 ## 三个阅读入口（按需跳，不必通读）
 
 ### 1. 我想使用 happy-agent
-- **[../README.md](../README.md)** — 快速安装、最小配置与上手命令
+- **[../README.md](../README.md)** — 5 分钟快速上手、模式定位与最小安全默认
+- **[usage.md](usage.md)** — 完整使用手册：配置优先级、真实场景、CLI/TUI/Web 命令对照、恢复与排错
 - **[build-artifacts.md](build-artifacts.md)** — 构建、打包、本地双产物安装、门禁与发版速查（唯一构建命令源）
 - **[design/24-modes-reference.md](design/24-modes-reference.md)** — `plan` / `build` / `loop` 三模式、审批策略与验收边界权威参考
 - **[status.md](status.md)** — 当前版本基准、冻结规则与已知限制
@@ -34,6 +35,7 @@
 docs/
 ├── README.md            ← 本页（文档总导航）
 ├── status.md            ← 唯一当前版本、冻结规则与已知限制
+├── usage.md             ← 用户使用手册（配置、场景、命令对照、恢复与排错）
 ├── build-artifacts.md   ← 唯一构建、打包、安装与发版速查
 ├── TODO-NEW.md          ← [历史归档] 历史讨论与事项记录
 ├── design/              现行专题机制 + 历史设计归档
@@ -50,6 +52,7 @@ docs/
 | 文档 | 职责 |
 |---|---|
 | [status.md](status.md) | **唯一当前状态源**：基准 tag/SHA、冻结规则、验证边界与待办 |
+| [usage.md](usage.md) | **用户操作手册**：配置优先级、真实场景、CLI/TUI/Web 能力对照、不支持项与排错 |
 | [build-artifacts.md](build-artifacts.md) | **唯一构建与发版命令源**：本地双产物安装、门禁、发版速查 |
 | [design/24-modes-reference.md](design/24-modes-reference.md) | **模式与权限唯一权威**：`plan`/`build`/`loop`、旧别名、6 行权限矩阵、Loop 契约与 PassGate |
 | [acceptance/16-impl-architecture.md](acceptance/16-impl-architecture.md) | **代码实现结构权威**：真实包结构、三条启动链路、并发模型与修改定位 |
