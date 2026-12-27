@@ -20,11 +20,11 @@ func init() {
 		"status.ttft":           {ZH: "TTFT", EN: "TTFT"},
 
 		// ---- 命令说明（/help 与联想列表共用）----
-		"cmd.mode":      {ZH: "切换运行模式（plan/default/yolo/goal）", EN: "switch run mode (plan/default/yolo/goal)"},
+		"cmd.mode":      {ZH: "切换运行模式（plan/build/loop）", EN: "switch run mode (plan/build/loop)"},
 		"cmd.model":     {ZH: "查看 / 切换 provider 与模型", EN: "view / switch provider and model"},
 		"cmd.provider":  {ZH: "查看 / 新增 / 删除供应商配置", EN: "view / add / remove providers"},
 		"cmd.mcp":       {ZH: "查看 / 开关 MCP server 与工具（/mcp [list|tools|on|off]）", EN: "view / toggle MCP servers and tools (/mcp [list|tools|on|off])"},
-		"cmd.perm":      {ZH: "切换文件边界（global/workspace）", EN: "switch file boundary (global/workspace)"},
+		"cmd.perm":      {ZH: "切换文件边界与批准策略（workspace/global/ask/auto）", EN: "switch boundary & approval (workspace/global/ask/auto)"},
 		"cmd.lang":      {ZH: "切换界面语言（zh/en）", EN: "switch UI language (zh/en)"},
 		"cmd.notify":    {ZH: "查看或设置任务完成 / 审批通知（/notify [on|off|min|channel|sound|test]）", EN: "view or configure task/approval notifications (/notify [on|off|min|channel|sound|test])"},
 		"cmd.think":     {ZH: "设置思考深度（off/low/medium/high/max）", EN: "set thinking depth (off/low/medium/high/max)"},

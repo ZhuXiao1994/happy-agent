@@ -468,3 +468,66 @@ func TestPassGateLegacyRequirementBackfill(t *testing.T) {
 		})
 	}
 }
+
+func TestPassGateGenericAllScopeEnforcement(t *testing.T) {
+	rev := LoopReview{Verdict: "PASS", Criteria: []string{"R1: PASS", "R2: PASS"}, Parsed: true}
+	makeEV := func(cmd, logRef, logText string) EvidenceSnapshot {
+		ev := testGateEvidence()
+		ev.Validations = []ValidationEvidence{{
+			Command: cmd, ExitCode: 0, Passed: true, ExplicitCheck: true,
+			CodeVersion: "v1", ContractVersion: 1, WorkspaceFingerprint: "fp-1",
+			LogRef: logRef,
+		}}
+		ev.Logs = map[string]string{logRef: logText}
+		return ev
+	}
+
+	// 正向：泛化全量测试要求 + 真实 go test ./... -> PASS
+	allSpec := testGateSpec("Implement module", []string{"必须运行全部单元测试并通过"}, nil, currentEvidenceProtocol)
+	got := EvaluatePassGate(allSpec, rev, makeEV("go test ./...", "log-all", "$ go test ./...\nok example.com/a\n"), nil)
+	if got.Verdict != "PASS" || got.Statuses["R2"] != "met" || got.Evidence["R2"] != "log-all" {
+		t.Fatalf("generic all-tests requirement should PASS with go test ./..., got %+v", got)
+	}
+
+	// 负向：子包 / 根包 / 无参数 go test 不得满足全量要求
+	for _, cmd := range []string{"go test ./good", "go test .", "go test"} {
+		t.Run("reject_subset_"+cmd, func(t *testing.T) {
+			got := EvaluatePassGate(allSpec, rev, makeEV(cmd, "log-sub", "$ "+cmd+"\nok example.com/good\n"), nil)
+			if got.Verdict != "UNKNOWN" || got.Statuses["R2"] == "met" {
+				t.Fatalf("command %q must not satisfy generic all-tests requirement, got %+v", cmd, got)
+			}
+		})
+	}
+
+	// 负向：英文全量要求 + 非 Go 命令无法证明全量覆盖 -> UNKNOWN
+	enAllSpec := testGateSpec("Implement module", []string{"must run all unit tests and pass"}, nil, currentEvidenceProtocol)
+	got = EvaluatePassGate(enAllSpec, rev, makeEV("pytest", "log-py", "1 passed"), nil)
+	if got.Verdict != "UNKNOWN" || got.Statuses["R2"] == "met" {
+		t.Fatalf("non-Go command must fail closed for generic all-tests requirement, got %+v", got)
+	}
+
+	// 正向：未要求全量的普通测试要求仍允许局部测试通过
+	localSpec := testGateSpec("Implement module", []string{"必须运行单元测试并通过"}, nil, currentEvidenceProtocol)
+	got = EvaluatePassGate(localSpec, rev, makeEV("go test ./good", "log-good", "$ go test ./good\nok example.com/good\n"), nil)
+	if got.Verdict != "PASS" || got.Statuses["R2"] != "met" {
+		t.Fatalf("non-all generic test requirement should allow local go test ./good, got %+v", got)
+	}
+
+	// 旧数据兼容：无 Scope 字段的泛化全量要求仍拦截子包
+	legacySpec := TaskSpec{
+		OriginalPrompt:   "Implement module",
+		Objective:        "Implement module",
+		EvidenceProtocol: currentEvidenceProtocol,
+		AcceptanceItems: []AcceptanceItem{
+			{ID: "R1", Text: "Implement module", Required: true, Verification: AcceptanceVerifyReview},
+			{
+				ID: "R2", Text: "必须运行全部单元测试并通过", Required: true, Verification: AcceptanceVerifyProgrammatic,
+				Requirement: &VerificationRequirement{RawText: "必须运行全部单元测试并通过", Kind: VerifyKindTest, RequireExit0: true, RequireLogRef: true},
+			},
+		},
+	}
+	got = EvaluatePassGate(legacySpec, rev, makeEV("go test ./good", "log-good", "$ go test ./good\nok example.com/good\n"), nil)
+	if got.Verdict != "UNKNOWN" || got.Statuses["R2"] == "met" {
+		t.Fatalf("legacy generic all-tests requirement without Scope must reject subset, got %+v", got)
+	}
+}

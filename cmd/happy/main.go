@@ -2721,7 +2721,8 @@ func printHelp() {
   happy --mode <m>      指定模式: plan | build | loop（兼容别名: default | yolo | goal）
   happy --approval <a>  批准策略: ask | auto | full | read-only（独立于工作流与边界）
   happy --plan          等价于 --mode plan（只读）
-  happy --yolo          等价于 Build + Auto（越界写、敏感命令与硬禁止仍拦截）
+  happy --check "<cmd>" 配置 loop 的程序化验证命令（绑定 CWD、退出码与日志证据）
+  happy --resume-task [id|path]  恢复未完成任务检查点（含漂移与半完成写入告警）
   happy --workspace <path>  指定启动工作区（默认当前目录；运行中可用 /cd、/workspace 切换）
   happy --boundary <b>  路径边界: workspace（默认）| global
   happy --provider <n>  指定使用哪个已配置的 provider
@@ -2740,7 +2741,7 @@ func printHelp() {
 配置:
   全局   ~/.happy/config.toml
   项目   <工作区>/.happy/settings.toml
-  环境   HAPPY_MODEL / HAPPY_BASE_URL / HAPPY_MODE
+  环境   HAPPY_MODEL / HAPPY_BASE_URL / HAPPY_MODE / HAPPY_APPROVAL
 `)
 }
 

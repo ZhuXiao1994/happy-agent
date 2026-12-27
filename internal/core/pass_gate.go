@@ -105,7 +105,10 @@ var (
 	genericBuildRequirementRe = regexp.MustCompile(`(?i)((运行|执行|\brun\b|\bexecute\b)\s*(编译构建|构建|编译|\bbuild\b)|(编译构建|构建|编译|\bbuild\b|\bcompile\b)\s*(必须|需要|要|需|must|should|need to|has to)?\s*(通过|成功|\bpass\b|\bsucceed\b|\bsucceeds\b)|(ensure|make sure|确保|保证|验证)[^\n。；;]{0,16}(编译构建|构建|编译|\bbuild\b|\bcompile\b)[^\n。；;]{0,12}(通过|成功|\bpass\b|\bsucceed\b))`)
 	genericCheckRequirementRe = regexp.MustCompile(`(?i)((运行|执行|通过|\brun\b|\bexecute\b|\bpass\b)\s*[^\n。；;]{0,12}(静态检查|代码检查|类型检查|\bvet\b|\blint\b|\btypecheck\b)|(静态检查|代码检查|类型检查|\bvet\b|\blint\b|\btypecheck\b)[^\n。；;]{0,12}(必须|需要|要|需|must|should|need to|has to)?\s*(通过|成功|\bpass\b|\bsucceed\b|\bclean\b))`)
 	ambiguousOrRe             = regexp.MustCompile(`(?i)(或者|或|任选|二选一|\bor\b|\beither\b)`)
+	genericAllScopeRe         = regexp.MustCompile(`(?i)(全部|全量|全套|所有|完整|整个项目|\ball\b|\bfull\s+(?:test\s+)?suite\b|\bentire\b)`)
 )
+
+const genericScopeAll = "@all"
 
 type commandPrefixDef struct {
 	tokens []string
@@ -304,16 +307,30 @@ func parseVerificationRequirements(text string) []VerificationRequirement {
 			RequireLogRef: true,
 		}}
 	}
+	var genericScope []string
+	if genericAllScopeRe.MatchString(raw) {
+		genericScope = []string{genericScopeAll}
+	}
 	out := make([]VerificationRequirement, 0, len(kinds))
 	for _, k := range kinds {
 		out = append(out, VerificationRequirement{
 			RawText:       raw,
 			Kind:          k,
+			Scope:         append([]string(nil), genericScope...),
 			RequireExit0:  true,
 			RequireLogRef: true,
 		})
 	}
 	return out
+}
+
+func requiresFullSuiteScope(req VerificationRequirement) bool {
+	for _, s := range req.Scope {
+		if strings.TrimSpace(s) == genericScopeAll || normalizeGoPackage(s) == "./..." {
+			return true
+		}
+	}
+	return strings.TrimSpace(req.Command) == "" && len(req.Scope) == 0 && genericAllScopeRe.MatchString(req.RawText)
 }
 
 // parseVerificationRequirement 保留旧单一要求解析接口，返回第一条结构化要求。
@@ -904,6 +921,15 @@ func commandMatchesRequirement(req VerificationRequirement, actualCmd, actualCWD
 						return false, fmt.Sprintf("命令包含 -%s 缩小了测试范围", narrow)
 					}
 				}
+			}
+		}
+		if requiresFullSuiteScope(req) {
+			actGo, isGo := parseGoCommand(actualCmd)
+			if !isGo {
+				return false, fmt.Sprintf("要求全量范围验证，但非 Go 命令 `%s` 无法证明覆盖全项目；请显式配置验证命令（如 --check）", actualCmd)
+			}
+			if !goPackagesCover([]string{"./..."}, actGo.packages) {
+				return false, fmt.Sprintf("要求全量范围验证，但实际范围 %v 未覆盖全模块 ./...", actGo.packages)
 			}
 		}
 		return true, ""
