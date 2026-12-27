@@ -285,3 +285,186 @@ func TestPassGateLegacyProtocolDoesNotUpgradeToEvidenceGradePASS(t *testing.T) {
 		t.Fatalf("legacy protocol must still reject PASS with MUST issues: %+v", got)
 	}
 }
+
+func TestPassGateGenericTestKindRejectsBuildVetAndNarrowFlags(t *testing.T) {
+	spec := testGateSpec("Implement module", []string{"必须运行全部单元测试并通过"}, nil, currentEvidenceProtocol)
+	rev := LoopReview{Verdict: "PASS", Criteria: []string{"R1: PASS", "R2: PASS"}, Parsed: true}
+
+	makeEV := func(cmd, logRef, logText string) EvidenceSnapshot {
+		ev := testGateEvidence()
+		ev.Validations = []ValidationEvidence{{
+			Command: cmd, ExitCode: 0, Passed: true, ExplicitCheck: true,
+			CodeVersion: "v1", ContractVersion: 1, WorkspaceFingerprint: "fp-1",
+			LogRef: logRef,
+		}}
+		ev.Logs = map[string]string{logRef: logText}
+		return ev
+	}
+
+	// 正向：真实全量测试通过 -> PASS 且 R2=met, Evidence["R2"]="log-test"
+	got := EvaluatePassGate(spec, rev, makeEV("go test ./...", "log-test", "$ go test ./...\nok example.com/a\n"), nil)
+	if got.Verdict != "PASS" || got.Statuses["R2"] != "met" || got.Evidence["R2"] != "log-test" {
+		t.Fatalf("generic test requirement should PASS with real go test ./..., got %+v", got)
+	}
+
+	// 负向：build / vet / 普通命令 / 缩小范围测试均不得满足通用测试要求
+	for _, tc := range []struct {
+		name string
+		cmd  string
+		log  string
+	}{
+		{"build_only", "go build ./...", "$ go build ./...\n"},
+		{"vet_only", "go vet ./...", "$ go vet ./...\n"},
+		{"echo_ok", "echo ok", "ok\n"},
+		{"narrowed_run_flag", "go test -run TestA ./...", "$ go test -run TestA ./...\nok example.com/a\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := EvaluatePassGate(spec, rev, makeEV(tc.cmd, "log-001", tc.log), nil)
+			if got.Verdict != "UNKNOWN" || got.Statuses["R2"] == "met" || got.Evidence["R2"] != "" {
+				t.Fatalf("command %q must not satisfy generic test requirement, got %+v", tc.cmd, got)
+			}
+		})
+	}
+}
+
+func TestPassGateMultiCommandANDRequirements(t *testing.T) {
+	rev := LoopReview{Verdict: "PASS", Criteria: []string{"R1: PASS", "R2: PASS"}, Parsed: true}
+	for _, tc := range []struct {
+		name string
+		req  string
+	}{
+		{"backticked", "必须执行 `go build ./...` 和 `go test ./...` 且均通过"},
+		{"bare", "必须执行 go build ./... 和 go test ./... 且均通过"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			spec := testGateSpec("Implement module", []string{tc.req}, nil, currentEvidenceProtocol)
+
+			// 仅构建通过 -> UNKNOWN，R2 不得标 met，也不得写入构建日志冒充完成
+			evBuildOnly := testGateEvidence()
+			evBuildOnly.Validations = []ValidationEvidence{{
+				Command: "go build ./...", ExitCode: 0, Passed: true, ExplicitCheck: true,
+				CodeVersion: "v1", ContractVersion: 1, WorkspaceFingerprint: "fp-1",
+				LogRef: "log-build",
+			}}
+			evBuildOnly.Logs = map[string]string{"log-build": "$ go build ./...\n"}
+			got := EvaluatePassGate(spec, rev, evBuildOnly, nil)
+			if got.Verdict != "UNKNOWN" || got.Statuses["R2"] == "met" || got.Evidence["R2"] != "" {
+				t.Fatalf("build-only must not satisfy build+test AND requirement, got %+v", got)
+			}
+
+			// 构建通过 + 测试失败 -> FAIL 且 R2=unmet
+			evTestFail := testGateEvidence()
+			evTestFail.Validations = []ValidationEvidence{
+				{Command: "go build ./...", ExitCode: 0, Passed: true, CodeVersion: "v1", ContractVersion: 1, WorkspaceFingerprint: "fp-1", LogRef: "log-build"},
+				{Command: "go test ./...", ExitCode: 1, Passed: false, CodeVersion: "v1", ContractVersion: 1, WorkspaceFingerprint: "fp-1", LogRef: "log-test"},
+			}
+			evTestFail.Logs = map[string]string{"log-build": "$ go build ./...\n", "log-test": "FAIL"}
+			got = EvaluatePassGate(spec, rev, evTestFail, nil)
+			if got.Verdict != "FAIL" || got.Statuses["R2"] != "unmet" {
+				t.Fatalf("build pass + test fail must yield FAIL/unmet, got %+v", got)
+			}
+
+			// 构建和测试均真实通过 -> PASS 且 R2=met，保留全部日志引用
+			evBothPass := testGateEvidence()
+			evBothPass.Validations = []ValidationEvidence{
+				{Command: "go build ./...", ExitCode: 0, Passed: true, CodeVersion: "v1", ContractVersion: 1, WorkspaceFingerprint: "fp-1", LogRef: "log-build"},
+				{Command: "go test ./...", ExitCode: 0, Passed: true, CodeVersion: "v1", ContractVersion: 1, WorkspaceFingerprint: "fp-1", LogRef: "log-test"},
+			}
+			evBothPass.Logs = map[string]string{"log-build": "$ go build ./...\n", "log-test": "$ go test ./...\nok example.com/a\n"}
+			got = EvaluatePassGate(spec, rev, evBothPass, nil)
+			if got.Verdict != "PASS" || got.Statuses["R2"] != "met" || got.Evidence["R2"] != "log-build/log-test" {
+				t.Fatalf("both build and test passing must yield PASS with both logs, got %+v", got)
+			}
+		})
+	}
+}
+
+func TestPassGateAmbiguousRequirementsFailClosed(t *testing.T) {
+	rev := LoopReview{Verdict: "PASS", Criteria: []string{"R1: PASS", "R2: PASS"}, Parsed: true}
+	evBuild := testGateEvidence()
+	evBuild.Validations = []ValidationEvidence{{
+		Command: "go build ./...", ExitCode: 0, Passed: true, ExplicitCheck: true,
+		CodeVersion: "v1", ContractVersion: 1, WorkspaceFingerprint: "fp-1",
+		LogRef: "log-build",
+	}}
+	evBuild.Logs = map[string]string{"log-build": "$ go build ./...\n"}
+
+	for _, tc := range []struct {
+		name string
+		req  string
+	}{
+		{"explicit_or", "必须执行 `go build ./...` 或 `go test ./...`"},
+		{"shell_and_chain", "必须运行 `go build ./... && go test ./...`"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			spec := testGateSpec("Implement module", []string{tc.req}, nil, currentEvidenceProtocol)
+			got := EvaluatePassGate(spec, rev, evBuild, nil)
+			if got.Verdict != "UNKNOWN" || got.Statuses["R2"] == "met" {
+				t.Fatalf("ambiguous requirement %q must fail closed to UNKNOWN, got %+v", tc.req, got)
+			}
+		})
+	}
+
+	// 显式 programmatic 但 Kind=unknown 的要求也必须 fail closed。
+	unknownSpec := TaskSpec{
+		OriginalPrompt:   "Implement module",
+		Objective:        "Implement module",
+		EvidenceProtocol: currentEvidenceProtocol,
+		AcceptanceItems: []AcceptanceItem{
+			{ID: "R1", Text: "Implement module", Required: true, Verification: AcceptanceVerifyReview},
+			{
+				ID: "R2", Text: "自定义程序验证", Required: true, Verification: AcceptanceVerifyProgrammatic,
+				Requirements: []VerificationRequirement{{RawText: "自定义程序验证", Kind: VerifyKindUnknown, RequireExit0: true, RequireLogRef: true}},
+			},
+		},
+	}
+	got := EvaluatePassGate(unknownSpec, rev, evBuild, nil)
+	if got.Verdict != "UNKNOWN" || got.Statuses["R2"] == "met" {
+		t.Fatalf("unknown verification kind must fail closed to UNKNOWN, got %+v", got)
+	}
+}
+
+func TestPassGateLegacyRequirementBackfill(t *testing.T) {
+	rev := LoopReview{Verdict: "PASS", Criteria: []string{"R1: PASS", "R2: PASS"}, Parsed: true}
+	evBuild := testGateEvidence()
+	evBuild.Validations = []ValidationEvidence{{
+		Command: "go build ./...", ExitCode: 0, Passed: true, ExplicitCheck: true,
+		CodeVersion: "v1", ContractVersion: 1, WorkspaceFingerprint: "fp-1",
+		LogRef: "log-build",
+	}}
+	evBuild.Logs = map[string]string{"log-build": "$ go build ./...\n"}
+
+	cases := []struct {
+		name string
+		text string
+		req  *VerificationRequirement
+	}{
+		{
+			name: "legacy_generic_test_without_kind",
+			text: "必须运行全部单元测试并通过",
+			req:  &VerificationRequirement{RawText: "必须运行全部单元测试并通过", RequireExit0: true, RequireLogRef: true},
+		},
+		{
+			name: "legacy_single_requirement_dropped_second_cmd",
+			text: "必须执行 `go build ./...` 和 `go test ./...` 且均通过",
+			req:  &VerificationRequirement{RawText: "必须执行 `go build ./...` 和 `go test ./...` 且均通过", Command: "go build ./...", CommandFamily: "go build", ExactCommand: true, RequireExit0: true, RequireLogRef: true},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			spec := TaskSpec{
+				OriginalPrompt:   "Implement module",
+				Objective:        "Implement module",
+				EvidenceProtocol: currentEvidenceProtocol,
+				AcceptanceItems: []AcceptanceItem{
+					{ID: "R1", Text: "Implement module", Required: true, Verification: AcceptanceVerifyReview},
+					{ID: "R2", Text: tc.text, Required: true, Verification: AcceptanceVerifyProgrammatic, Requirement: tc.req},
+				},
+			}
+			got := EvaluatePassGate(spec, rev, evBuild, nil)
+			if got.Verdict != "UNKNOWN" || got.Statuses["R2"] == "met" {
+				t.Fatalf("legacy requirement must not pass with build-only evidence, got %+v", got)
+			}
+		})
+	}
+}

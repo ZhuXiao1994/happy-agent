@@ -19,6 +19,7 @@ import (
 	"strconv"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 )
 
 // currentEvidenceProtocol 是当前版本的任务契约证据协议版本。
@@ -99,33 +100,48 @@ var programmaticRequirementPatterns = []*regexp.Regexp{
 	regexp.MustCompile(`(?i)(must|should|need to)\s+(run|execute|pass|succeed)\s*[^\n。；;]{0,40}(tests?|go test|pytest|build|测试)`),
 }
 
+var (
+	genericTestRequirementRe  = regexp.MustCompile(`(?i)((运行|执行|跑通|跑|run|running|execute)\s*[^\n。；;]{0,16}(单元测试|单测|回归测试|集成测试|测试套件|测试|\bunit\s+tests?\b|\btest\s+suite\b|\btests?\b)|(单元测试|单测|回归测试|集成测试|测试套件|测试|\bunit\s+tests?\b|\btest\s+suite\b|\btests?\b)\s*[^\n。；;]{0,12}(必须|需要|要|需|must|should|need to|has to)?\s*[^\n。；;]{0,8}(运行|执行|通过|成功|全绿|pass|run|succeed)|(ensure|make sure|确保|保证|验证)[^\n。；;]{0,24}(单元测试|单测|回归测试|集成测试|测试套件|测试|\bunit\s+tests?\b|\btest\s+suite\b|\btests?\b)[^\n。；;]{0,16}(通过|成功|全绿|pass|succeed)|(must|should|need to)\s+(run|execute|pass|succeed)\s*[^\n。；;]{0,40}(\bunit\s+tests?\b|\btest\s+suite\b|\btests?\b|测试|单测|单元测试))`)
+	genericBuildRequirementRe = regexp.MustCompile(`(?i)((运行|执行|\brun\b|\bexecute\b)\s*(编译构建|构建|编译|\bbuild\b)|(编译构建|构建|编译|\bbuild\b|\bcompile\b)\s*(必须|需要|要|需|must|should|need to|has to)?\s*(通过|成功|\bpass\b|\bsucceed\b|\bsucceeds\b)|(ensure|make sure|确保|保证|验证)[^\n。；;]{0,16}(编译构建|构建|编译|\bbuild\b|\bcompile\b)[^\n。；;]{0,12}(通过|成功|\bpass\b|\bsucceed\b))`)
+	genericCheckRequirementRe = regexp.MustCompile(`(?i)((运行|执行|通过|\brun\b|\bexecute\b|\bpass\b)\s*[^\n。；;]{0,12}(静态检查|代码检查|类型检查|\bvet\b|\blint\b|\btypecheck\b)|(静态检查|代码检查|类型检查|\bvet\b|\blint\b|\btypecheck\b)[^\n。；;]{0,12}(必须|需要|要|需|must|should|need to|has to)?\s*(通过|成功|\bpass\b|\bsucceed\b|\bclean\b))`)
+	ambiguousOrRe             = regexp.MustCompile(`(?i)(或者|或|任选|二选一|\bor\b|\beither\b)`)
+)
+
 type commandPrefixDef struct {
 	tokens []string
 	family string
+	kind   string
 }
 
 // knownCommandPrefixes 按长度降序排列，避免短前缀抢先匹配。
 var knownCommandPrefixes = []commandPrefixDef{
-	{tokens: []string{"python3", "-m", "pytest"}, family: "pytest"},
-	{tokens: []string{"python", "-m", "pytest"}, family: "pytest"},
-	{tokens: []string{"py", "-m", "pytest"}, family: "pytest"},
-	{tokens: []string{"npm", "run", "test"}, family: "npm test"},
-	{tokens: []string{"pnpm", "run", "test"}, family: "pnpm test"},
-	{tokens: []string{"yarn", "run", "test"}, family: "yarn test"},
-	{tokens: []string{"go", "test"}, family: "go test"},
-	{tokens: []string{"go", "build"}, family: "go build"},
-	{tokens: []string{"go", "vet"}, family: "go vet"},
-	{tokens: []string{"npm", "test"}, family: "npm test"},
-	{tokens: []string{"pnpm", "test"}, family: "pnpm test"},
-	{tokens: []string{"yarn", "test"}, family: "yarn test"},
-	{tokens: []string{"cargo", "test"}, family: "cargo test"},
-	{tokens: []string{"cargo", "build"}, family: "cargo build"},
-	{tokens: []string{"make", "test"}, family: "make test"},
-	{tokens: []string{"dotnet", "test"}, family: "dotnet test"},
-	{tokens: []string{"mvn", "test"}, family: "mvn test"},
-	{tokens: []string{"gradle", "test"}, family: "gradle test"},
-	{tokens: []string{"py.test"}, family: "pytest"},
-	{tokens: []string{"pytest"}, family: "pytest"},
+	{tokens: []string{"python3", "-m", "pytest"}, family: "pytest", kind: VerifyKindTest},
+	{tokens: []string{"python", "-m", "pytest"}, family: "pytest", kind: VerifyKindTest},
+	{tokens: []string{"py", "-m", "pytest"}, family: "pytest", kind: VerifyKindTest},
+	{tokens: []string{"npm", "run", "test"}, family: "npm test", kind: VerifyKindTest},
+	{tokens: []string{"pnpm", "run", "test"}, family: "pnpm test", kind: VerifyKindTest},
+	{tokens: []string{"yarn", "run", "test"}, family: "yarn test", kind: VerifyKindTest},
+	{tokens: []string{"npm", "run", "build"}, family: "npm build", kind: VerifyKindBuild},
+	{tokens: []string{"pnpm", "run", "build"}, family: "pnpm build", kind: VerifyKindBuild},
+	{tokens: []string{"go", "test"}, family: "go test", kind: VerifyKindTest},
+	{tokens: []string{"go", "build"}, family: "go build", kind: VerifyKindBuild},
+	{tokens: []string{"go", "vet"}, family: "go vet", kind: VerifyKindCheck},
+	{tokens: []string{"npm", "test"}, family: "npm test", kind: VerifyKindTest},
+	{tokens: []string{"pnpm", "test"}, family: "pnpm test", kind: VerifyKindTest},
+	{tokens: []string{"yarn", "test"}, family: "yarn test", kind: VerifyKindTest},
+	{tokens: []string{"yarn", "build"}, family: "yarn build", kind: VerifyKindBuild},
+	{tokens: []string{"cargo", "test"}, family: "cargo test", kind: VerifyKindTest},
+	{tokens: []string{"cargo", "build"}, family: "cargo build", kind: VerifyKindBuild},
+	{tokens: []string{"cargo", "check"}, family: "cargo check", kind: VerifyKindCheck},
+	{tokens: []string{"cargo", "clippy"}, family: "cargo clippy", kind: VerifyKindCheck},
+	{tokens: []string{"make", "test"}, family: "make test", kind: VerifyKindTest},
+	{tokens: []string{"make", "build"}, family: "make build", kind: VerifyKindBuild},
+	{tokens: []string{"dotnet", "test"}, family: "dotnet test", kind: VerifyKindTest},
+	{tokens: []string{"dotnet", "build"}, family: "dotnet build", kind: VerifyKindBuild},
+	{tokens: []string{"mvn", "test"}, family: "mvn test", kind: VerifyKindTest},
+	{tokens: []string{"gradle", "test"}, family: "gradle test", kind: VerifyKindTest},
+	{tokens: []string{"py.test"}, family: "pytest", kind: VerifyKindTest},
+	{tokens: []string{"pytest"}, family: "pytest", kind: VerifyKindTest},
 }
 
 var proseStopWords = map[string]bool{
@@ -167,7 +183,8 @@ var goAllowedExtraValueFlags = map[string]bool{
 
 // itemRequiresProgrammatic 判断一条验收项文本是否显式要求程序化验证（测试/构建/检查必须真实运行并通过）。
 func itemRequiresProgrammatic(text string) bool {
-	if requiredCommandHint(text) != "" {
+	reqs, ambiguous := extractExplicitCommands(text)
+	if ambiguous || len(reqs) > 0 {
 		return true
 	}
 	if strings.TrimSpace(text) == "" {
@@ -178,13 +195,16 @@ func itemRequiresProgrammatic(text string) bool {
 			return true
 		}
 	}
-	return false
+	return len(inferGenericVerifyKinds(text)) > 0
 }
 
 // requiredCommandHint 从验收项文本中提取明确提到的命令族；未提及则返回空。
 func requiredCommandHint(text string) string {
-	req := extractExplicitCommand(text)
-	return req.CommandFamily
+	reqs, _ := extractExplicitCommands(text)
+	if len(reqs) > 0 {
+		return reqs[0].CommandFamily
+	}
+	return ""
 }
 
 // classifyAcceptanceVerification 为验收项标注验证类型（显式字段，不依赖告警字符串前缀）。
@@ -195,29 +215,156 @@ func classifyAcceptanceVerification(text string) string {
 	return AcceptanceVerifyReview
 }
 
-// parseVerificationRequirement 把验收项文本解析为结构化验证要求。
-func parseVerificationRequirement(text string) *VerificationRequirement {
+// classifyActualCommandKind 判断实际执行命令的验证种类（test / build / check / unknown）。
+func classifyActualCommandKind(cmd string) string {
+	c := strings.TrimSpace(cmd)
+	if c == "" || hasShellControlOperators(c) {
+		return VerifyKindUnknown
+	}
+	if parsed, ok := parseGoCommand(c); ok {
+		switch parsed.subcmd {
+		case "test":
+			return VerifyKindTest
+		case "build":
+			return VerifyKindBuild
+		case "vet":
+			return VerifyKindCheck
+		}
+	}
+	if toks := tokenizeCommand(c); len(toks) > 0 {
+		if _, kind, _ := matchKnownPrefix(toks); kind != "" {
+			return kind
+		}
+	}
+	return VerifyKindUnknown
+}
+
+// inferGenericVerifyKinds 从无显式命令的程序化要求文本中推断明确的验证种类。
+func inferGenericVerifyKinds(text string) []string {
 	raw := strings.TrimSpace(text)
 	if raw == "" {
 		return nil
 	}
-	req := extractExplicitCommand(raw)
-	req.RawText = raw
-	req.RequireExit0 = true
-	req.RequireLogRef = true
-	if req.Command != "" {
-		req.ExactCommand = true
-		if parsed, ok := parseGoCommand(req.Command); ok {
-			req.Scope = parsed.packages
-		}
+	var kinds []string
+	if genericTestRequirementRe.MatchString(raw) {
+		kinds = append(kinds, VerifyKindTest)
 	}
-	return &req
+	if genericBuildRequirementRe.MatchString(raw) {
+		kinds = append(kinds, VerifyKindBuild)
+	}
+	if genericCheckRequirementRe.MatchString(raw) {
+		kinds = append(kinds, VerifyKindCheck)
+	}
+	if len(kinds) > 1 && ambiguousOrRe.MatchString(raw) {
+		return []string{VerifyKindUnknown}
+	}
+	return kinds
+}
+
+// inferRequirementKind 补齐单条 VerificationRequirement 的验证种类。
+func inferRequirementKind(req VerificationRequirement) string {
+	if strings.TrimSpace(req.Command) != "" {
+		return classifyActualCommandKind(req.Command)
+	}
+	kinds := inferGenericVerifyKinds(req.RawText)
+	if len(kinds) == 1 {
+		return kinds[0]
+	}
+	return VerifyKindUnknown
+}
+
+// parseVerificationRequirements 把验收项文本解析为一条或多条并列（AND）结构化验证要求。
+// 遇到歧义（如 OR / shell 命令链）或无法证明的种类时返回 Kind=unknown，宁可 UNKNOWN 不误放 PASS。
+func parseVerificationRequirements(text string) []VerificationRequirement {
+	raw := strings.TrimSpace(text)
+	if raw == "" {
+		return nil
+	}
+	reqs, ambiguous := extractExplicitCommands(raw)
+	if ambiguous {
+		return []VerificationRequirement{{
+			RawText:       raw,
+			Kind:          VerifyKindUnknown,
+			RequireExit0:  true,
+			RequireLogRef: true,
+		}}
+	}
+	if len(reqs) > 0 {
+		for i := range reqs {
+			reqs[i].RawText = raw
+		}
+		return reqs
+	}
+	kinds := inferGenericVerifyKinds(raw)
+	if len(kinds) == 0 {
+		return []VerificationRequirement{{
+			RawText:       raw,
+			Kind:          VerifyKindUnknown,
+			RequireExit0:  true,
+			RequireLogRef: true,
+		}}
+	}
+	out := make([]VerificationRequirement, 0, len(kinds))
+	for _, k := range kinds {
+		out = append(out, VerificationRequirement{
+			RawText:       raw,
+			Kind:          k,
+			RequireExit0:  true,
+			RequireLogRef: true,
+		})
+	}
+	return out
+}
+
+// parseVerificationRequirement 保留旧单一要求解析接口，返回第一条结构化要求。
+func parseVerificationRequirement(text string) *VerificationRequirement {
+	reqs := parseVerificationRequirements(text)
+	if len(reqs) == 0 {
+		return nil
+	}
+	r := reqs[0]
+	return &r
+}
+
+func effectiveItemRequirements(it AcceptanceItem) []VerificationRequirement {
+	if len(it.Requirements) > 0 {
+		out := make([]VerificationRequirement, len(it.Requirements))
+		copy(out, it.Requirements)
+		for i := range out {
+			if strings.TrimSpace(out[i].Kind) == "" {
+				out[i].Kind = inferRequirementKind(out[i])
+			}
+		}
+		return out
+	}
+	if it.Requirement != nil {
+		if strings.TrimSpace(it.Requirement.Kind) == "" && strings.TrimSpace(it.Requirement.Root) == "" && strings.TrimSpace(it.Text) != "" {
+			return parseVerificationRequirements(it.Text)
+		}
+		r := *it.Requirement
+		if strings.TrimSpace(r.Kind) == "" {
+			r.Kind = inferRequirementKind(r)
+		}
+		return []VerificationRequirement{r}
+	}
+	return parseVerificationRequirements(it.Text)
+}
+
+func requirementLabel(vr VerificationRequirement) string {
+	if cmd := strings.TrimSpace(vr.Command); cmd != "" {
+		return "`" + cmd + "`"
+	}
+	if k := strings.TrimSpace(vr.Kind); k != "" {
+		return k
+	}
+	return VerifyKindUnknown
 }
 
 func verificationRequirementFromCheck(c CheckResult) VerificationRequirement {
 	cmd := strings.TrimSpace(c.Command)
 	req := VerificationRequirement{
 		RawText:       cmd,
+		Kind:          classifyActualCommandKind(cmd),
 		Command:       cmd,
 		Root:          strings.TrimSpace(c.CWD),
 		ExactCommand:  cmd != "",
@@ -228,7 +375,7 @@ func verificationRequirementFromCheck(c CheckResult) VerificationRequirement {
 		req.CommandFamily = "go " + parsed.subcmd
 		req.Scope = parsed.packages
 	} else if toks := tokenizeCommand(cmd); len(toks) > 0 {
-		if fam, _ := matchKnownPrefix(toks); fam != "" {
+		if fam, _, _ := matchKnownPrefix(toks); fam != "" {
 			req.CommandFamily = fam
 		}
 	}
@@ -290,9 +437,9 @@ func normBinToken(tok string) string {
 	return strings.TrimSuffix(b, ".exe")
 }
 
-func matchKnownPrefix(tokens []string) (family string, consumed int) {
+func matchKnownPrefix(tokens []string) (family, kind string, consumed int) {
 	if len(tokens) == 0 {
-		return "", 0
+		return "", "", 0
 	}
 	for _, def := range knownCommandPrefixes {
 		if len(tokens) < len(def.tokens) {
@@ -310,10 +457,10 @@ func matchKnownPrefix(tokens []string) (family string, consumed int) {
 			}
 		}
 		if ok {
-			return def.family, len(def.tokens)
+			return def.family, def.kind, len(def.tokens)
 		}
 	}
-	return "", 0
+	return "", "", 0
 }
 
 func isASCIIOnly(s string) bool {
@@ -329,94 +476,210 @@ func isWordBoundaryChar(r rune) bool {
 	return !unicode.IsLetter(r) && !unicode.IsDigit(r) && r != '_' && r != '-' && r != '.'
 }
 
-func extractExplicitCommand(text string) VerificationRequirement {
+type extractedCmdSpan struct {
+	req   VerificationRequirement
+	start int
+	end   int
+}
+
+func shellSplitContainsKnownCommand(cmd string) bool {
+	replacer := strings.NewReplacer(
+		"&&", "\n", "||", "\n", "$(", "\n",
+		";", "\n", "|", "\n", "&", "\n",
+		"`", "\n", ">", "\n", "<", "\n", "\r", "\n",
+	)
+	for _, seg := range strings.Split(replacer.Replace(cmd), "\n") {
+		toks := tokenizeCommand(strings.TrimSpace(seg))
+		for i := 0; i < len(toks); i++ {
+			if fam, _, _ := matchKnownPrefix(toks[i:]); fam != "" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isCoveredByte(pos int, covered [][2]int) (int, bool) {
+	for _, r := range covered {
+		if pos >= r[0] && pos < r[1] {
+			return r[1], true
+		}
+	}
+	return 0, false
+}
+
+func extractExplicitCommands(text string) ([]VerificationRequirement, bool) {
 	raw := strings.TrimSpace(text)
 	if raw == "" {
-		return VerificationRequirement{}
+		return nil, false
 	}
-	// 1) 优先匹配反引号包裹的显式命令（不含 shell 元字符）。
-	for _, m := range backtickCodeRe.FindAllStringSubmatch(raw, -1) {
-		inner := strings.TrimSpace(m[1])
-		if inner == "" || hasShellControlOperators(inner) {
+	var spans []extractedCmdSpan
+	var covered [][2]int
+	ambiguous := false
+
+	// 1) 优先提取反引号包裹的显式命令；若含 shell 控制符且包含已知命令，则标为歧义（fail closed）。
+	for _, m := range backtickCodeRe.FindAllStringSubmatchIndex(raw, -1) {
+		covered = append(covered, [2]int{m[0], m[1]})
+		inner := strings.TrimSpace(raw[m[2]:m[3]])
+		if inner == "" {
+			continue
+		}
+		if hasShellControlOperators(inner) {
+			if shellSplitContainsKnownCommand(inner) {
+				ambiguous = true
+			}
 			continue
 		}
 		toks := tokenizeCommand(inner)
-		if fam, _ := matchKnownPrefix(toks); fam != "" {
-			return VerificationRequirement{
-				Command:       strings.Join(toks, " "),
+		if fam, kind, _ := matchKnownPrefix(toks); fam != "" {
+			canon := strings.Join(toks, " ")
+			req := VerificationRequirement{
+				Command:       canon,
 				CommandFamily: fam,
+				Kind:          kind,
+				ExactCommand:  true,
+				RequireExit0:  true,
+				RequireLogRef: true,
 			}
+			if parsed, ok := parseGoCommand(canon); ok {
+				req.Scope = parsed.packages
+			}
+			spans = append(spans, extractedCmdSpan{req: req, start: m[0], end: m[1]})
 		}
 	}
-	// 2) 回退：在原文中寻找最早的已知命令族前缀，并在自然语言边界/标点/非 ASCII 字符处停止。
-	runes := []rune(raw)
-	for i := 0; i < len(runes); i++ {
-		if i > 0 && !isWordBoundaryChar(runes[i-1]) {
+
+	// 2) 在反引号覆盖区间之外扫描裸露的已知命令前缀，收集全部并列显式命令。
+	for i := 0; i < len(raw); {
+		if next, inCov := isCoveredByte(i, covered); inCov {
+			i = next
 			continue
 		}
-		sub := string(runes[i:])
-		toks := scanCommandTokens(sub)
+		r, size := utf8.DecodeRuneInString(raw[i:])
+		if i > 0 {
+			prev, _ := utf8.DecodeLastRuneInString(raw[:i])
+			if !isWordBoundaryChar(prev) {
+				i += size
+				continue
+			}
+		}
+		if r > unicode.MaxASCII {
+			i += size
+			continue
+		}
+		toks, ends := scanCommandTokensWithSpan(raw[i:])
 		if len(toks) == 0 {
+			i += size
 			continue
 		}
-		if fam, prefixLen := matchKnownPrefix(toks); fam != "" {
-			kept := make([]string, 0, len(toks))
-			kept = append(kept, toks[:prefixLen]...)
-			expectVal := false
-			for _, tok := range toks[prefixLen:] {
-				if expectVal {
-					kept = append(kept, tok)
-					expectVal = false
-					continue
-				}
-				low := strings.ToLower(tok)
-				if proseStopWords[low] {
-					break
-				}
+		fam, kind, prefixLen := matchKnownPrefix(toks)
+		if fam == "" {
+			i += size
+			continue
+		}
+		kept := make([]string, 0, len(toks))
+		kept = append(kept, toks[:prefixLen]...)
+		endByte := ends[prefixLen-1]
+		expectVal := false
+		for j := prefixLen; j < len(toks); j++ {
+			tok := toks[j]
+			if expectVal {
 				kept = append(kept, tok)
-				if genericValueFlags[tok] || (strings.HasPrefix(tok, "-") && !strings.Contains(tok, "=") && goValueFlags[strings.TrimLeft(tok, "-")]) {
-					expectVal = true
-				}
+				endByte = ends[j]
+				expectVal = false
+				continue
 			}
-			return VerificationRequirement{
-				Command:       strings.Join(kept, " "),
-				CommandFamily: fam,
+			low := strings.ToLower(tok)
+			if proseStopWords[low] {
+				break
+			}
+			kept = append(kept, tok)
+			endByte = ends[j]
+			if genericValueFlags[tok] || (strings.HasPrefix(tok, "-") && !strings.Contains(tok, "=") && goValueFlags[strings.TrimLeft(tok, "-")]) {
+				expectVal = true
+			}
+		}
+		look := strings.TrimLeft(raw[i+endByte:], " \t")
+		for _, op := range []string{"&&", "||", "|", "$(", ">", "<"} {
+			if strings.HasPrefix(look, op) {
+				ambiguous = true
+				break
+			}
+		}
+		canon := strings.Join(kept, " ")
+		req := VerificationRequirement{
+			Command:       canon,
+			CommandFamily: fam,
+			Kind:          kind,
+			ExactCommand:  true,
+			RequireExit0:  true,
+			RequireLogRef: true,
+		}
+		if parsed, ok := parseGoCommand(canon); ok {
+			req.Scope = parsed.packages
+		}
+		spans = append(spans, extractedCmdSpan{req: req, start: i, end: i + endByte})
+		i += endByte
+	}
+
+	sort.Slice(spans, func(i, j int) bool {
+		return spans[i].start < spans[j].start
+	})
+	if ambiguous {
+		return nil, true
+	}
+	// 相邻显式命令之间若出现 OR 连接词，则不自动猜测 OR/AND，直接 fail closed。
+	for k := 0; k+1 < len(spans); k++ {
+		if spans[k].end <= spans[k+1].start {
+			between := raw[spans[k].end:spans[k+1].start]
+			if ambiguousOrRe.MatchString(between) {
+				return nil, true
 			}
 		}
 	}
-	return VerificationRequirement{}
+	out := make([]VerificationRequirement, 0, len(spans))
+	seen := make(map[string]bool, len(spans))
+	for _, sp := range spans {
+		if seen[sp.req.Command] {
+			continue
+		}
+		seen[sp.req.Command] = true
+		out = append(out, sp.req)
+	}
+	return out, false
 }
 
-// scanCommandTokens 从文本开头扫描连续的 ASCII 命令 token，遇到标点或非 ASCII 字符立即停止。
-func scanCommandTokens(s string) []string {
+// scanCommandTokensWithSpan 从文本开头扫描连续的 ASCII 命令 token 及其结束字节偏移，遇到标点/shell 元字符或非 ASCII 字符停止。
+func scanCommandTokensWithSpan(s string) ([]string, []int) {
 	var out []string
+	var ends []int
 	var cur strings.Builder
 	inToken := false
-	flush := func() {
+	flush := func(end int) {
 		if inToken {
 			out = append(out, cur.String())
+			ends = append(ends, end)
 			cur.Reset()
 			inToken = false
 		}
 	}
-	for _, r := range s {
+	for idx, r := range s {
 		if r > unicode.MaxASCII {
-			flush()
+			flush(idx)
 			break
 		}
-		if strings.ContainsRune(";。，,`\")]}\n\r", r) {
-			flush()
+		if strings.ContainsRune(";。，,`\")]}\n\r|&><", r) {
+			flush(idx)
 			break
 		}
 		if unicode.IsSpace(r) {
-			flush()
+			flush(idx)
 			continue
 		}
 		cur.WriteRune(r)
 		inToken = true
 	}
-	flush()
-	return out
+	flush(len(s))
+	return out, ends
 }
 
 type parsedGoCmd struct {
@@ -554,7 +817,7 @@ func canonicalizeNonGoTokens(cmd string) ([]string, bool) {
 	if len(toks) == 0 {
 		return nil, false
 	}
-	fam, consumed := matchKnownPrefix(toks)
+	fam, _, consumed := matchKnownPrefix(toks)
 	if fam != "" {
 		canon := strings.Fields(fam)
 		rest := toks[consumed:]
@@ -607,8 +870,16 @@ func commandMatchesRequirement(req VerificationRequirement, actualCmd, actualCWD
 		}
 	}
 
-	// 通用程序化要求（未指定精确命令）
+	// 通用程序化要求（未指定精确命令）：必须显式匹配验证种类，严禁构建/检查冒充测试。
 	if strings.TrimSpace(req.Command) == "" {
+		reqKind := strings.TrimSpace(req.Kind)
+		if reqKind == "" || reqKind == VerifyKindUnknown {
+			return false, "验证要求类型不明确（unknown），无法证明实际命令满足要求"
+		}
+		actKind := classifyActualCommandKind(actualCmd)
+		if actKind != reqKind {
+			return false, fmt.Sprintf("实际命令 `%s` 类型为 %s，不能满足 %s 验证要求", actualCmd, actKind, reqKind)
+		}
 		if actGo, ok := parseGoCommand(actualCmd); ok {
 			if _, has := actGo.flags["C"]; has {
 				return false, "命令包含 -C 切换目录，无法确认作用域"
@@ -625,6 +896,13 @@ func commandMatchesRequirement(req VerificationRequirement, actualCmd, actualCWD
 			if cnt, has := actGo.flags["count"]; has {
 				if n, err := strconv.Atoi(strings.TrimSpace(cnt)); err == nil && n == 0 {
 					return false, "命令包含 -count=0，未实际执行"
+				}
+			}
+			if reqKind == VerifyKindTest {
+				for _, narrow := range []string{"run", "skip", "short"} {
+					if _, has := actGo.flags[narrow]; has {
+						return false, fmt.Sprintf("命令包含 -%s 缩小了测试范围", narrow)
+					}
 				}
 			}
 		}
@@ -779,7 +1057,7 @@ func selectProgrammaticEvidence(ev EvidenceSnapshot, check *CheckResult, req Ver
 				Reason: fmt.Sprintf("最新匹配验证 `%s` 指向的日志 %s 不存在", v.Command, logRef),
 			}
 		}
-		if logIndicatesNoTestsRun(logText) {
+		if (req.Kind == "" || req.Kind == VerifyKindTest) && logIndicatesNoTestsRun(logText) {
 			return evidenceMatchResult{
 				State:  evidenceUncertain,
 				LogRef: logRef,
@@ -1072,34 +1350,45 @@ func EvaluatePassGate(spec TaskSpec, rev LoopReview, ev EvidenceSnapshot, check 
 		issues = append(issues, fmt.Sprintf("任务含%s，但 Judge 未给出逐项 criteria 覆盖", strings.Join(reasons, "/")))
 	}
 
-	// 4) 程序化验证要求：统一匹配命令/目录/作用域并取最新有效结果（P0-01 / P0-02）。
+	// 4) 程序化验证要求：逐条匹配（AND）验证种类/命令/目录/作用域并取最新有效结果（P0-01 / P0-02）。
 	for _, it := range progItems {
 		id := strings.ToUpper(strings.TrimSpace(it.ID))
-		req := it.Requirement
-		if req == nil {
-			req = parseVerificationRequirement(it.Text)
-		}
-		var vr VerificationRequirement
-		if req != nil {
-			vr = *req
-		}
-		match := selectProgrammaticEvidence(ev, check, vr)
-		if match.LogRef != "" {
-			if _, exists := ev.Logs[match.LogRef]; exists {
-				verifiedEvidence[id] = match.LogRef
-			}
-		}
-		switch match.State {
-		case evidencePassed:
-			// 仅保留程序级验证通过的真实日志引用。
-		case evidenceFailed:
-			mergeVerdict("FAIL")
-			forceStatus(id, "unmet")
-			issues = append(issues, fmt.Sprintf("验收项 %s 程序化验证未通过：%s", it.ID, match.Reason))
-		default:
+		reqs := effectiveItemRequirements(it)
+		if len(reqs) == 0 {
 			mergeVerdict("UNKNOWN")
 			forceStatus(id, "unknown")
-			issues = append(issues, fmt.Sprintf("验收项 %s 明确要求程序化验证，但缺少有效且匹配当前要求的执行证据：%s", it.ID, match.Reason))
+			issues = append(issues, fmt.Sprintf("验收项 %s 明确要求程序化验证，但缺少可判定的结构化要求", it.ID))
+			continue
+		}
+		allPassed := true
+		var itemRefs []string
+		seenRef := map[string]bool{}
+		for _, vr := range reqs {
+			match := selectProgrammaticEvidence(ev, check, vr)
+			if match.LogRef != "" {
+				if _, exists := ev.Logs[match.LogRef]; exists && !seenRef[match.LogRef] {
+					seenRef[match.LogRef] = true
+					itemRefs = append(itemRefs, match.LogRef)
+				}
+			}
+			label := requirementLabel(vr)
+			switch match.State {
+			case evidencePassed:
+				// 仅保留程序级验证通过的真实日志引用。
+			case evidenceFailed:
+				allPassed = false
+				mergeVerdict("FAIL")
+				forceStatus(id, "unmet")
+				issues = append(issues, fmt.Sprintf("验收项 %s 程序化验证（%s）未通过：%s", it.ID, label, match.Reason))
+			default:
+				allPassed = false
+				mergeVerdict("UNKNOWN")
+				forceStatus(id, "unknown")
+				issues = append(issues, fmt.Sprintf("验收项 %s 明确要求程序化验证（%s），但缺少有效且匹配当前要求的执行证据：%s", it.ID, label, match.Reason))
+			}
+		}
+		if len(itemRefs) > 0 && (allPassed || len(reqs) == 1) {
+			verifiedEvidence[id] = strings.Join(itemRefs, "/")
 		}
 	}
 

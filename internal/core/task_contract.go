@@ -9,9 +9,18 @@ import (
 	"time"
 )
 
+// VerificationRequirement.Kind 取值：显式区分程序化验证种类，避免构建/检查冒充测试。
+const (
+	VerifyKindUnknown = "unknown"
+	VerifyKindTest    = "test"
+	VerifyKindBuild   = "build"
+	VerifyKindCheck   = "check"
+)
+
 // VerificationRequirement 描述一条验收项的结构化程序化验证要求。
 type VerificationRequirement struct {
 	RawText       string   `json:"raw_text"`
+	Kind          string   `json:"kind,omitempty"`
 	Command       string   `json:"command,omitempty"`
 	CommandFamily string   `json:"command_family,omitempty"`
 	Root          string   `json:"root,omitempty"`
@@ -27,10 +36,44 @@ type AcceptanceItem struct {
 	Text     string `json:"text"`
 	Required bool   `json:"required"`
 	// Verification 显式区分验证类型："programmatic"（必须真实运行测试/构建/检查）| "review"（人工/文档审查）。
-	Verification string                   `json:"verification,omitempty"`
-	Requirement  *VerificationRequirement `json:"requirement,omitempty"`
-	Status       string                   `json:"status,omitempty"`       // "" | "met" | "unmet" | "unknown" | "blocked"
-	EvidenceRef  string                   `json:"evidence_ref,omitempty"` // log_ref / diff_ref / review ref
+	Verification string                    `json:"verification,omitempty"`
+	Requirement  *VerificationRequirement  `json:"requirement,omitempty"`
+	Requirements []VerificationRequirement `json:"requirements,omitempty"`
+	Status       string                    `json:"status,omitempty"`       // "" | "met" | "unmet" | "unknown" | "blocked"
+	EvidenceRef  string                    `json:"evidence_ref,omitempty"` // log_ref / diff_ref / review ref
+}
+
+// populateAcceptanceRequirements 为程序化验收项补齐结构化 Requirements 列表，并保持旧 Requirement 字段兼容。
+func populateAcceptanceRequirements(it *AcceptanceItem) {
+	if it == nil || it.Verification != AcceptanceVerifyProgrammatic {
+		return
+	}
+	if len(it.Requirements) == 0 {
+		if it.Requirement != nil {
+			// 旧数据缺 Kind/Root 时从原始文本重新解析，恢复验证种类及被遗漏的并列命令。
+			if strings.TrimSpace(it.Requirement.Kind) == "" && strings.TrimSpace(it.Requirement.Root) == "" && strings.TrimSpace(it.Text) != "" {
+				it.Requirements = parseVerificationRequirements(it.Text)
+			} else {
+				req := *it.Requirement
+				if strings.TrimSpace(req.Kind) == "" {
+					req.Kind = inferRequirementKind(req)
+				}
+				it.Requirements = []VerificationRequirement{req}
+			}
+		} else {
+			it.Requirements = parseVerificationRequirements(it.Text)
+		}
+	} else {
+		for i := range it.Requirements {
+			if strings.TrimSpace(it.Requirements[i].Kind) == "" {
+				it.Requirements[i].Kind = inferRequirementKind(it.Requirements[i])
+			}
+		}
+	}
+	if len(it.Requirements) > 0 {
+		r := it.Requirements[0]
+		it.Requirement = &r
+	}
 }
 
 // GoalRevision 记录一次来自用户的显式目标修订，用于版本化追踪并使旧 PASS 失效。
@@ -92,9 +135,7 @@ func NormalizeTaskSpec(spec TaskSpec) TaskSpec {
 		if strings.TrimSpace(it.Verification) == "" {
 			it.Verification = classifyAcceptanceVerification(txt)
 		}
-		if it.Verification == AcceptanceVerifyProgrammatic && it.Requirement == nil {
-			it.Requirement = parseVerificationRequirement(txt)
-		}
+		populateAcceptanceRequirements(&it)
 		existingByText[txt] = it
 		if !seen[txt] {
 			seen[txt] = true
@@ -104,18 +145,13 @@ func NormalizeTaskSpec(spec TaskSpec) TaskSpec {
 
 	// 确保 Objective 默认作为 R1 存在（若尚未收录任何条目）
 	if spec.Objective != "" && !seen[spec.Objective] {
-		verif := classifyAcceptanceVerification(spec.Objective)
-		var req *VerificationRequirement
-		if verif == AcceptanceVerifyProgrammatic {
-			req = parseVerificationRequirement(spec.Objective)
-		}
 		r1 := AcceptanceItem{
 			ID:           fmt.Sprintf("R%d", nextIdx),
 			Text:         spec.Objective,
 			Required:     true,
-			Verification: verif,
-			Requirement:  req,
+			Verification: classifyAcceptanceVerification(spec.Objective),
 		}
+		populateAcceptanceRequirements(&r1)
 		if len(items) == 0 {
 			r1.ID = "R1"
 			if nextIdx <= 1 {
@@ -141,18 +177,14 @@ func NormalizeTaskSpec(spec TaskSpec) TaskSpec {
 			continue
 		}
 		seen[txt] = true
-		verif := classifyAcceptanceVerification(txt)
-		var req *VerificationRequirement
-		if verif == AcceptanceVerifyProgrammatic {
-			req = parseVerificationRequirement(txt)
-		}
-		items = append(items, AcceptanceItem{
+		it := AcceptanceItem{
 			ID:           fmt.Sprintf("R%d", nextIdx),
 			Text:         txt,
 			Required:     true,
-			Verification: verif,
-			Requirement:  req,
-		})
+			Verification: classifyAcceptanceVerification(txt),
+		}
+		populateAcceptanceRequirements(&it)
+		items = append(items, it)
 		nextIdx++
 	}
 
@@ -214,18 +246,14 @@ func ApplyGoalRevision(spec TaskSpec, reason, amendObjective string, addAcceptan
 
 	var recAddedAcc []string
 	if amendObjective != "" && !hasAcc(amendObjective) {
-		verif := classifyAcceptanceVerification(amendObjective)
-		var req *VerificationRequirement
-		if verif == AcceptanceVerifyProgrammatic {
-			req = parseVerificationRequirement(amendObjective)
-		}
-		spec.AcceptanceItems = append(spec.AcceptanceItems, AcceptanceItem{
+		it := AcceptanceItem{
 			ID:           fmt.Sprintf("R%d", nextIdx),
 			Text:         amendObjective,
 			Required:     true,
-			Verification: verif,
-			Requirement:  req,
-		})
+			Verification: classifyAcceptanceVerification(amendObjective),
+		}
+		populateAcceptanceRequirements(&it)
+		spec.AcceptanceItems = append(spec.AcceptanceItems, it)
 		spec.Acceptance = append(spec.Acceptance, amendObjective)
 		nextIdx++
 	}
@@ -233,18 +261,14 @@ func ApplyGoalRevision(spec TaskSpec, reason, amendObjective string, addAcceptan
 		if hasAcc(a) {
 			continue
 		}
-		verif := classifyAcceptanceVerification(a)
-		var req *VerificationRequirement
-		if verif == AcceptanceVerifyProgrammatic {
-			req = parseVerificationRequirement(a)
-		}
-		spec.AcceptanceItems = append(spec.AcceptanceItems, AcceptanceItem{
+		it := AcceptanceItem{
 			ID:           fmt.Sprintf("R%d", nextIdx),
 			Text:         a,
 			Required:     true,
-			Verification: verif,
-			Requirement:  req,
-		})
+			Verification: classifyAcceptanceVerification(a),
+		}
+		populateAcceptanceRequirements(&it)
+		spec.AcceptanceItems = append(spec.AcceptanceItems, it)
 		spec.Acceptance = append(spec.Acceptance, a)
 		recAddedAcc = append(recAddedAcc, a)
 		nextIdx++
