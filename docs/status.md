@@ -1,7 +1,7 @@
 # 当前项目状态
 
 > 本文件是项目当前状态的唯一入口。历史设计、验收记录和开发讨论不代表当前计划。
-> 更新时间：2026-12-24
+> 更新时间：2026-12-27（`v1.14.3`）
 
 ## 当前阶段
 
@@ -30,6 +30,7 @@
 ## 当前已知状态
 
 - 核心 agent、工具、权限、会话、MCP、TUI 与 **Web 前端（`happy --web` / `happy web`，零外部依赖）** 均可运行
+- 已完成 **`v1.14.3`**：三模式（`plan`/`build`/`loop`）与正交权限（`ask`/`auto`/`read-only`/`full`）收敛，以及 PassGate 验收语义收口（显式验证种类区分 `test`/`build`/`check`/`unknown`、多命令 AND 校验、最新匹配证据优先与引用分离）
 - Web 前端用于解决 Windows conhost 中文输入法硬伤，支持项目树切换、权限与模式控制、`tok/s` 速度显示、三套配色及每条提问/回复独立勾选参与上下文（详见 `docs/design/20-gui-options.md`）
 - 现有 25 题基准已通过，但题库饱和，暂不作为继续扩张的依据
 - 是否继续维护，取决于真实使用占比和切换原因
@@ -38,10 +39,12 @@
 ## 文档分工
 
 - `README.md`：安装、运行和用户命令
+- `docs/build-artifacts.md`：构建、打包、本地双产物安装、门禁与发版速查
 - `docs/README.md`：文档索引
 - `docs/status.md`：当前状态和冻结规则
+- `docs/design/24-modes-reference.md`：三模式与正交权限全景参考（以当前代码为准）
 - `docs/acceptance/15-acceptance.md`：历史验收记录
-- `docs/design/16-impl-architecture.md`：代码实现结构
+- `docs/acceptance/16-impl-architecture.md`：代码实现结构
 - `docs/design/10-roadmap.md`：历史排期
 - `docs/TODO-NEW.md`：历史讨论和事项记录
 - `docs/design/21-continuation-plan.md`：冻结期之后的候选路线

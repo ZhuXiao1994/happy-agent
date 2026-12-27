@@ -15,7 +15,7 @@
 | 监听与安全 | 强制 `127.0.0.1`、**免授权直连** `http://127.0.0.1:<port>/`；保留回环 `Host`、非 GET `Origin` 校验与严格 `Content-Security-Policy`（`script-src 'self'`）；Windows 下经 `explorer.exe` 脱离进程组打开新标签页，绝不关闭或影响用户现有浏览器 |
 | 内核边界 | `internal/core` **零改动**；Web 只是 `core.Event` 的第三条渲染路径（`webHost.eventSink`）+ `liveSession` 的 HTTP 调用者 |
 | 外部依赖 | **Go 零外部依赖**（`net/http` + SSE + `encoding/json` + `go:embed`）；前端零构建链（原生 ES Modules），仅在 `webui/vendor/` 离线内置 3 个锁定版本单文件（`marked` / `DOMPurify` / `KaTeX`，附 `VERSIONS.md` SHA-256 单测校验） |
-| 构建产物 | `go build -o build/happy.exe ./cmd/happy`（前端静态资源自动打进单二进制） |
+| 构建产物 | `pwsh -File tools/install-local.ps1`（双产物 + `Medium` 完整性）或 `go build -o build/happy.exe ./cmd/happy`（前端自动打进单二进制，详查 [`docs/build-artifacts.md`](../build-artifacts.md)） |
 | 定向测试 | `$env:GOCACHE="$PWD\.gocache"; $env:GOTMPDIR="$PWD\.gotmp"; go test -v ./cmd/happy -run "TestWeb\|TestClipWeb\|TestParseWeb\|TestLazySession"` |
 
 ### 文件地图
@@ -83,7 +83,8 @@ flowchart TB
 
 | 方法与路径 | 约束 | 请求体 | 对应 `liveSession` 能力 |
 |---|---|---|---|
-| `POST /api/mode` | `auth` + `idle` | `{"mode":"plan\|default\|yolo\|goal\|loop","loopRounds?":3,"loopFocus?":"...","loopCheck?":"go test ./..."}` | `SetMode`（同步 Gate/Guard 并重建会话）+ Loop 轮数/焦点/客观校验命令 |
+| `POST /api/mode` | `auth` + `idle` | `{"mode":"plan\|build\|loop","loopRounds?":5,"loopFocus?":"...","loopCheck?":"go test ./..."}`（兼容旧别名 `default/yolo/goal`） | `SetMode`（同步 Gate/Guard 并重建会话）+ Loop 轮数/焦点/客观校验命令 |
+| `POST /api/approval` | `auth` + `idle` | `{"approval":"ask\|auto\|read-only\|full"}` | 更新正交批准策略（与工作流和边界解耦） |
 | `POST /api/boundary` | `auth` + `idle` | `{"boundary":"workspace\|global"}` | `SetBoundary`（权限范围：当前目录 / 所有目录） |
 | `POST /api/think` | `auth` | `{"level":"off\|low\|medium\|high\|max"}` | `SetThinking`（下轮生效，持久化） |
 | `POST /api/lang` | `auth` | `{"lang":"zh\|en"}` | `SetLang`（与 TUI 共用 `~/.happy/lang` 持久化，实时切换中/英文） |
@@ -183,7 +184,7 @@ flowchart TB
    - 「设置」弹窗（左下角 `设置` / `Ctrl+,`）放 **4 个标签页**：`供应商与模型`（含独立费率）、`角色与费用`（`[roles.*]` 路由 + `UsageLedger` 费用账本）、`MCP 服务`、`外观与通知`。
    - **文件权限范围、推理思考深度、破甲护栏**只在对话界面操作，**不要**再放进设置弹窗。
 4. **运行模式按钮（Mode）**：
-   - 底部 5 个模式按钮文案**固定使用英文**：`Plan` / `Default` / `YOLO` / `Goal` / `Loop`，鼠标悬浮提示（`title`）随当前语言切换（`data-i18n-title="mode.*.tip"`）；选中 `Loop` 时旁侧显示 `×3` 配置浮层入口（最大轮数 + 可选 `--check` 命令），不增加底栏行高或折行。
+   - 底部 3 个模式按钮文案**固定使用英文**：`Plan` / `Build` / `Loop`，鼠标悬浮提示（`title`）随当前语言切换（`data-i18n-title="mode.*.tip"`）；选中 `Loop` 时旁侧显示 `#loop-menu` 配置浮层入口（最大轮数与可选 `--check` 命令），不增加底栏行高或折行。
 5. **模型选择弹窗（`openModelModal`）**：
    - 点击供应商只切换下方展示的**缓存模型列表**，**不关闭弹窗、不发实时网络请求**；点击模型后经 `POST /api/model`（带 `{provider, model}`）一步切换并关闭弹窗。
    - 底部保持干净，**不要**加"去设置管理供应商"之类的大按钮。
@@ -209,7 +210,7 @@ flowchart TB
    - `#cmd-pop` 使用 `bottom: calc(100% + 8px)`，避免遮挡输入框上边框。
    - `autoGrowInput()` 在输入框为空时必须直接重置 `height = ''`，避免宽度未就绪时被锁成超高多行。
 3. **构建与门禁坑（Windows）**：
-   - 前端静态资源通过 `go:embed` 打进二进制，**改完 `cmd/happy/webui/` 必须重新 `go build -o build/happy.exe ./cmd/happy`** 才会生效。
+   - 前端静态资源通过 `go:embed` 打进二进制，**改完 `cmd/happy/webui/` 必须重新构建**（推荐 `pwsh -File tools/install-local.ps1` 或 `go build -o build/happy.exe ./cmd/happy`，详见 [`docs/build-artifacts.md`](../build-artifacts.md)）才会生效。
    - Windows 下若旧的 `build/happy.exe` 正在运行，会锁定可执行文件导致 `go build` 失败；重编前先停掉旧进程。
    - 修改 Go 代码后须跑完：`go vet`、`go test ./internal/config ./internal/tui ./cmd/happy` 与 `pwsh -File tools/check-discarded.ps1`（注意丢弃返回值检查，显式 `_ =`）。
 

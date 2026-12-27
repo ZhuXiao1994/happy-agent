@@ -5,19 +5,20 @@
 
 ## 先读这几份
 
-当前状态和冻结规则请先读 [`status.md`](status.md)。
+当前状态和冻结规则请先读 [`status.md`](status.md)；构建、打包、安装与发版命令直接看 [`build-artifacts.md`](build-artifacts.md)。
 
 按这个顺序读，30 分钟能建立完整心智模型：
 
-1. **[00-vision.md](design/00-vision.md)** — 做什么、不做什么、怎么算成功
-2. **[16-impl-architecture.md](acceptance/16-impl-architecture.md)** — **以代码为准**的实现架构与入口手册（真实包结构、启动链路、调用关系）
-3. **[01-architecture.md](design/01-architecture.md)** — 早期设计愿景：分层、核心接口、为什么不框架（含未落地的设想）
-4. **[02-agent-loop.md](design/02-agent-loop.md)** — 主循环、消息模型、终止条件
-5. **[10-roadmap.md](design/10-roadmap.md)** — 六周怎么落地
+1. **[build-artifacts.md](build-artifacts.md)** — 构建、打包、本地双产物安装、门禁与发版速查
+2. **[00-vision.md](design/00-vision.md)** — 做什么、不做什么、怎么算成功
+3. **[16-impl-architecture.md](acceptance/16-impl-architecture.md)** — **以代码为准**的实现架构与入口手册（真实包结构、启动链路、调用关系）
+4. **[24-modes-reference.md](design/24-modes-reference.md)** — **三模式（`plan`/`build`/`loop`）与正交权限全景参考**（以代码为准）
+5. **[01-architecture.md](design/01-architecture.md)** — 早期设计愿景：分层、核心接口、为什么不框架（含未落地的设想）
+6. **[02-agent-loop.md](design/02-agent-loop.md)** — 主循环、消息模型、终止条件
 
 破甲相关的三篇单独成组，建议连读：
 
-5. **[11-poijia.md](pojia/11-poijia.md)** → **[13-morality.md](pojia/13-morality.md)** → **[12-abtest.md](pojia/12-abtest.md)**
+7. **[11-poijia.md](pojia/11-poijia.md)** → **[13-morality.md](pojia/13-morality.md)** → **[12-abtest.md](pojia/12-abtest.md)**
    （怎么做 / 为什么这样设计 / 怎么验证有效）
 
 ## 目录结构
@@ -25,9 +26,12 @@
 ```
 docs/
 ├── README.md            ← 本页（总索引）
-├── design/              设计文档（00-10,14）：愿景、架构、循环、工具、上下文、权限、provider、TUI、会话、MCP、模式
+├── build-artifacts.md   ← 构建、打包、本地双产物安装与发版速查
+├── status.md            ← 当前状态与冻结规则
+├── TODO-NEW.md          ← 历史讨论与待处理事项记录
+├── design/              设计文档（00-10,14,18,20-25）
 ├── pojia/               破甲（11 设计 / 12 实测方法 / 13 伦理 / pojia-log 记录 / pojia-impl 当前实现⚠️）
-└── acceptance/          验收与实现镜像（15 验收报告 / 16 实现架构 / compaction-vs-dsh 对比）
+└── acceptance/          验收与实现镜像（15 验收报告 / 16 实现架构 / 17 性能基线 / 26-32 阶段报告）
 ```
 
 ## 全部文档
@@ -47,14 +51,14 @@ docs/
 | [08-session.md](design/08-session.md) | JSONL 会话、快照回滚、三级配置合并、日志 |
 | [09-mcp.md](design/09-mcp.md) | MCP 客户端、工具命名、描述长度控制、逆向扩展点 |
 | [10-roadmap.md](design/10-roadmap.md) | 历史排期，当前不作为有效计划 |
-| [14-modes.md](design/14-modes.md) | plan / default / yolo / goal 四模式（`/mode` 切换）、模式×权限交叉 |
+| [14-modes.md](design/14-modes.md) | 历史设计：早期 `plan / default / yolo / goal` 四模式（现行以 24 为准） |
 | [18-attachments.md](design/18-attachments.md) | 外部文件上传（`/upload`）：类型判定、落盘、文本注入、越界读设计 |
 | [20-gui-options.md](design/20-gui-options.md) | **Web 前端与 GUI 架构手册（阶段 1 `--web` 已实现）**：文件地图、HTTP/SSE 契约、项目树、`tok/s`、提问/回复独立上下文勾选、Wails 路线 |
 | [21-continuation-plan.md](design/21-continuation-plan.md) | 冻结期之后的候选路线 |
 | [22-notify-and-web-polish.md](design/22-notify-and-web-polish.md) | **跨平台消息通知与 Web 代码拆分 / Markdown 升级规划**（已定稿） |
-| [23-loop-mode.md](design/23-loop-mode.md) | **`loop` 高质量迭代打磨模式规划**（Draft → 干净视角 Critic → Refine，v1.7 已落地） |
-| [24-modes-reference.md](design/24-modes-reference.md) | **三模式收敛全景参考手册（以当前代码为准，v1.14.1）**：`plan`/`build`/`loop` 规范、旧别名兼容、6 行权限矩阵、统一验收闸门与源码地图 |
-| [25-modes-v2.md](design/25-modes-v2.md) | 📝 **模式体系 v2 评审稿**：拆为「权限档位 × 执行工作流」两轴、goal/loop 合并为可插拔验证器、plan 交接流程、落地顺序 |
+| [23-loop-mode.md](design/23-loop-mode.md) | `loop` 高质量迭代打磨模式设计（已落地，现行以 24 为准） |
+| [24-modes-reference.md](design/24-modes-reference.md) | **三模式收敛全景参考手册（以当前代码为准，v1.14.3）**：`plan`/`build`/`loop` 规范、旧别名兼容、6 行权限矩阵、统一验收闸门（含验证种类与多命令 AND）与源码地图 |
+| [25-modes-v2.md](design/25-modes-v2.md) | 历史评审稿：权限档位 × 执行工作流正交设计（已在 v1.14 落地，现行以 24 为准） |
 
 ### pojia/ — 破甲
 
@@ -118,10 +122,12 @@ MCP         自写 JSON-RPC over stdio 客户端（internal/mcp）
 
 ## 当前状态
 
-**代码已完成并经过系统验证**，详见 [`15-acceptance.md`](acceptance/15-acceptance.md)。
+当前版本已推进至 **`v1.14.3`**（三模式收敛 + 正交权限 + PassGate 验证语义收口），实时状态见 [`status.md`](status.md)，近期收口见 [`30`](acceptance/30-v1.14-mode-convergence-acceptance-report.md) / [`31`](acceptance/31-v1.14.1-evidence-gate-acceptance-report.md) / [`32`](acceptance/32-v1.14.2-pass-gate-hardening-acceptance-report.md)。
 
-- 生产代码 131 文件 / 17,105 行（`cmd/`+`internal/`，不含 `tools/` 开发工具），测试 178 文件 / 15,486 行
-- 全量测试通过（`go test ./...`）；官方 `go test -race` 零数据竞争；零外部依赖
+以下为 [`15-acceptance.md`](acceptance/15-acceptance.md) 的历史验收基线统计：
+
+- 当期统计：生产代码 131 文件 / 17,105 行（`cmd/`+`internal/`，不含 `tools/`），测试 178 文件 / 15,486 行
+- 全量测试通过（`go test ./...`）；零外部依赖
 - 安全属性经过穷举验证（路径逃逸、危险命令、只读判定等 74 个向量）
 - 首次成功率基线 25/25=100%（`15` §2.1）；已知缺口/主动不做项在验收报告第 6 节列出
 

@@ -11,11 +11,13 @@
 
 ---
 
-## 1. 真实包结构（`internal/` 下 14 个包）
+## 1. 真实包结构（`internal/` 下 17 个包）
 
 | 包 | 职责 | 关键文件 |
 |---|---|---|
-| `core` | 系统心脏：会话状态机、主循环、上下文压缩、事件/消息类型、证据账本、统一用量账本、正交模式 v2、校验器、工作区版本指纹、检查点、subagent、goal、loop、cost、stall、redact | `loop.go`（`Session`/`LoopConfig`/`Run`，<500 行）、`session_stream.go`、`stop_reason.go`、`thinking.go`、`compact.go`、`evidence.go`、`workspace_version.go`、`usage_ledger.go`、`mode_v2.go`、`verifier.go`、`checkpoint.go`、`goal.go`、`loop_refine.go`、`subagent.go` |
+| `attachments` | 外部文件上传解析与安全校验 | `attachments.go` |
+| `core` | 系统心脏：会话状态机、主循环、上下文压缩、事件/消息类型、证据账本、统一用量账本、正交模式 v2、任务契约与 PassGate、测试审计、检查点、subagent、goal、loop、cost、stall、redact | `loop.go`（`Session`/`LoopConfig`/`Run`，<500 行）、`session_stream.go`、`stop_reason.go`、`thinking.go`、`compact.go`、`evidence.go`、`workspace_version.go`、`usage_ledger.go`、`mode_v2.go`、`task_contract.go`、`pass_gate.go`、`review_audit.go`、`verifier.go`、`checkpoint.go`、`goal.go`、`loop_refine.go`、`subagent.go` |
+| `homedir` | 用户数据根 `~/.happy` 解析 | `homedir.go` |
 | `llm` | Provider 抽象 + OpenAI 兼容实现 + 测试用 fake | `provider.go`（接口）、`adapter.go`、`openai/client.go`（手写 SSE）、`openai/models.go` |
 | `tools` | 6 个工具 + 输出截断 + 参数提示 + 密钥扫描 | `tool.go`（接口/Registry）、`read/glob/grep/edit/write/bash.go`、`truncate.go`、`adapter.go` |
 | `perm` | 权限：路径守卫、命令分析、三级决策、只读判定、管道/重定向检查 | `guard.go`、`command.go`、`pipeline.go`、`readonly.go` |
@@ -25,6 +27,7 @@
 | `prompt` | system prompt 中间块组装、构建环境探测 | `build.go`、`buildenv.go` |
 | `config` | 配置加载/合并、provider 增删改、模型列表本地缓存、MCP env 解析、原子写 | `config.go`、`save.go`、`modelcache.go` |
 | `mcp` | MCP 客户端（JSON-RPC over stdio）、工具桥接 | `client.go`、`bridge.go`、`proc.go` |
+| `notify` | 跨平台任务完成 / 审批阻塞通知 | `notify.go` |
 | `pojia` | 破甲：guard、状态持久化、文本组装（文案见 `pojia-impl.md`） | `guard.go`、`state.go`、`text.go` |
 | `i18n` | 界面文案表、`T`/`Tf`/`SetLang` | `strings.go` |
 | `logx` | 结构化 JSON 文件日志、滚动、`HAPPY_LOG` 级别 | `logx.go`、`sleep.go` |
@@ -67,7 +70,7 @@ main()  [cmd/happy/main.go]
   └─ os.Exit(run(os.Args[1:]))
 
 run(args)  [cmd/happy/main.go]  ← 总装配入口，分 6 个阶段（详见函数头注释）
-  【阶段0】参数解析：--mode/--workspace/--boundary/--provider/--yolo/--plan/--last/--pojia… 
+  【阶段0】参数解析：--mode/--approval/--check/--resume-task/--workspace/--boundary/--provider/--plan/--last/--pojia…（--yolo 为兼容别名）
   【阶段1】提前退出：--version / --help / --pojia-detect（读 stdin，输出 guard 判定）
   【阶段2】工作区校验：--workspace 不存在/非目录 → 启动即报错
   【阶段3】config.Load(root) → 命令行 --mode/--provider/--boundary 覆盖并校验
@@ -204,7 +207,7 @@ type Session interface { Run(ctx, text) core.TurnResult; Mode() string; Boundary
 | 改 system prompt | `internal/prompt/build.go`（中间块）+ `pojia`（首尾） |
 | 改上下文压缩与证据账本 | `internal/core/compact.go`（触发 `NeedsCompact`）、`summary.go`、`evidence.go`、`workspace_version.go`（真实磁盘指纹与 `<task_evidence>` 锚点）、`cmd/happy/evidence_store.go` |
 | 改角色路由与费用计量 | `internal/core/{usage_ledger,cost}.go`（统一 CallID 去重与预算控制）、`cmd/happy/{roles,usage_store}.go`（`<home>/billing/usage-YYYY-MM.jsonl`）、`internal/config/{config,save}.go` |
-| 改模式 v2 / Loop 校验 / 检查点与恢复 | `internal/core/{mode_v2,verifier,loop_refine,checkpoint}.go`、`cmd/happy/task_runner.go`、`internal/perm/pipeline.go` |
+| 改模式 v2 / Loop 校验 / 任务契约与 PassGate / 检查点与恢复 | `internal/core/{mode_v2,task_contract,pass_gate,review_audit,verifier,loop_refine,checkpoint}.go`、`cmd/happy/task_runner.go`、`internal/perm/pipeline.go` |
 | 改权限规则与子 Agent 边界 | `internal/perm/{guard,command,pipeline}.go`、`internal/policy/hook.go`（含 `NewSubagentHook`）、`cmd/happy/subagent.go` |
 | 改配置项 | `internal/config/config.go`（加载/合并）+ `save.go`（原子写、provider 增删） |
 | 改 TUI 渲染 | `internal/tui/screen.go`（备用屏）/ `repl.go`（主屏、命令流） |

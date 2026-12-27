@@ -10,12 +10,14 @@
 # 注意：字段名必须完全正确，拼错会启动失败并报出行号：
 #       config.toml:7 未知配置项 "limits.max_turn"（检查拼写）
 #
-# 本文件的每一行都经过实测验证，可直接取消注释使用。
+# 本文件的每一行都与 internal/config/config.go 对齐，可直接取消注释使用。
 
 # ──────────────────────────────────────────────────────────
-# 模式（顶层键，必须写在任何 [段] 之前）
+# 模式与批准策略（顶层键，必须写在任何 [段] 之前）
 # ──────────────────────────────────────────────────────────
-# mode = "default"      # plan（只读）| default（默认）| yolo（跳过确认）| goal（跑到达标）
+# mode = "build"        # plan（只读）| build（日常开发）| loop（交付验证迭代）
+#                       # 兼容旧别名：default / yolo / goal
+# approval = "ask"      # ask（询问）| auto（工作区内自动）| read-only（强制只读）
 #
 # 路径边界不在配置文件里，用命令行指定：
 #   happy --boundary workspace   # 默认，只能改工作区
@@ -36,21 +38,40 @@
 # model       = "deepseek-chat"
 # api_key     = "sk-..."                   # 或改用下面的 api_key_env
 # api_key_env = "DEEPSEEK_API_KEY"
+# price_in_per_m = 0                       # 可选：独立费率（美元/百万 token）
+# price_out_per_m = 0
+# price_cache_read_per_m = 0
 
 # [providers.myendpoint]
 # base_url    = "https://your-endpoint.example/v1"
 # model       = "your-model-name"
 # api_key_env = "MY_API_KEY"
 
+# ──────────────────────────────────────────────────────────
+# 按角色模型路由（可选：main / explore / summarizer / judge）
+# ──────────────────────────────────────────────────────────
+# [roles.explore]
+# provider = "deepseek"
+# model    = "deepseek-chat"
+# thinking = "low"
+#
+# [roles.judge]
+# provider = "deepseek"
+# model    = "deepseek-chat"
+# thinking = "medium"
 
 # ──────────────────────────────────────────────────────────
-# 限制
+# 模式与限制
 # ──────────────────────────────────────────────────────────
+# [modes.loop]
+# max_rounds  = 5       # loop 模式默认最大迭代轮数（上限 20）
+# max_minutes = 20      # loop 模式最长运行时间（分钟）
+#
 # [limits]
 # max_turns        = 200    # 单次任务最多跑多少轮
 # max_output       = 8192   # 单次回复最大 token
 # max_budget_usd   = 0      # 成本上限（美元），0 = 不限制
-# goal_max_minutes = 20     # goal 模式最长运行时间（分钟）
+# goal_max_minutes = 20     # 兼容旧 goal 模式最长运行时间（分钟）
 # price_in_per_m   = 0      # 每百万输入 token 单价，用于成本估算
 # price_out_per_m  = 0      # 每百万输出 token 单价
 
@@ -59,8 +80,20 @@
 # ──────────────────────────────────────────────────────────
 # [context]
 # budget   = 0        # token 上限，0 = 按模型上限的 70% 自动推算
-# repo_map = true     # 是否把仓库结构摘要放进系统提示词
+# repo_map = false    # 默认关闭；按需显式开启仓库结构摘要注入
 # subagent = true     # 是否启用 Task 子代理工具
+
+# ──────────────────────────────────────────────────────────
+# 跨平台通知（可选）
+# ──────────────────────────────────────────────────────────
+# [notify]
+# enabled     = true
+# min_seconds = 10
+# on_done     = true
+# on_approval = true
+# on_error    = true
+# sound       = true
+# channel     = "auto"   # auto | os | terminal | flash | web | off
 
 # ──────────────────────────────────────────────────────────
 # 破甲
