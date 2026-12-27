@@ -1,4 +1,6 @@
-# 01 · 总体架构与包结构
+# 01 · 总体架构与包结构（历史设计愿景）
+
+> **历史设计文档（archive/historical）**：本文件记录项目启动初期的分层设想与包结构规划（其中 Bubble Tea、`planner.go`、`lenient.go`、`tui/app.go` 等未按此命名落地，且 Web 前端 `--web` 为后期演进）。**以代码为准的真实包结构、启动链路与调用关系请看 [`../acceptance/16-impl-architecture.md`](../acceptance/16-impl-architecture.md)**。以下保留原稿供设计原则与历史溯源。
 
 ## 1. 设计原则
 

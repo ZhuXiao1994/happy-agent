@@ -1,13 +1,15 @@
 # 当前项目状态
 
-> 本文件是项目当前状态的唯一入口。历史设计、验收记录和开发讨论不代表当前计划。
-> 更新时间：2026-12-27（`v1.14.3`）
+> 本文件是项目当前版本、冻结规则与已知限制的**唯一权威入口**；其他文档不再各自维护版本号或“全部通过”声明。历史设计、验收记录和开发讨论不代表当前计划。
+>
+> - **当前基准版本**：`v1.14.4`（commit `cc2e55f05cae689ac67a3fa8f6615ed774c4cd79` / `cc2e55f`，2026-12-27）
+> - **近期验收证据**：[`30` (`v1.14`)](acceptance/30-v1.14-mode-convergence-acceptance-report.md) · [`31` (`v1.14.1`)](acceptance/31-v1.14.1-evidence-gate-acceptance-report.md) · [`32` (`v1.14.2`)](acceptance/32-v1.14.2-pass-gate-hardening-acceptance-report.md)（`v1.14.3` 提交 `31e0475`、`v1.14.4` 提交 `cc2e55f`）
 
 ## 当前阶段
 
 项目进入**功能冻结和真实使用验证阶段**。
 
-冻结期间不新增产品功能，不实现 T12/T13、Skills、Hooks 或 GUI。只处理会阻塞日常使用、造成数据损失、破坏安全边界或导致崩溃的缺陷。
+冻结期间不新增产品功能，不实现 T12/T13、Skills、Hooks 或原生 GUI。只处理会阻塞日常使用、造成数据损失、破坏安全边界或导致崩溃的缺陷，以及文档收敛。
 
 ## 冻结规则
 
@@ -15,7 +17,7 @@
 - 切换到其他 agent 时记录原因
 - 新想法只登记，不立即实现
 - 每次只修一个阻塞问题，并运行完整测试
-- 不因为基准题已经通过就继续扩充功能
+- 不因为模拟基准题已经通过就继续扩充功能
 
 ## 记录重点
 
@@ -27,24 +29,25 @@
 
 切换原因使用固定分类：`模型效果`、`扩展缺失`、`交互体验`、`稳定性`、`权限摩擦`、`习惯`。
 
-## 当前已知状态
+## 当前已知状态与限制
 
-- 核心 agent、工具、权限、会话、MCP、TUI 与 **Web 前端（`happy --web` / `happy web`，零外部依赖）** 均可运行
-- 已完成 **`v1.14.3`**：三模式（`plan`/`build`/`loop`）与正交权限（`ask`/`auto`/`read-only`/`full`）收敛，以及 PassGate 验收语义收口（显式验证种类区分 `test`/`build`/`check`/`unknown`、多命令 AND 校验、最新匹配证据优先与引用分离）
-- Web 前端用于解决 Windows conhost 中文输入法硬伤，支持项目树切换、权限与模式控制、`tok/s` 速度显示、三套配色及每条提问/回复独立勾选参与上下文（详见 `docs/design/20-gui-options.md`）
-- 现有 25 题基准已通过，但题库饱和，暂不作为继续扩张的依据
-- 是否继续维护，取决于真实使用占比和切换原因
-- 当前未实现事项不进入冻结期开发，除非它们被真实使用证明是阻塞问题
+- **可用形态**：核心 agent、6 个内置工具、权限与快照、会话持久化、MCP、TUI 与 **Web 前端（`happy --web` / `happy web`，零外部依赖）** 均可运行。
+- **已交付主干（`v1.14` → `v1.14.4`）**：
+  - 三模式（`plan` / `build` / `loop`）与正交批准策略（`read-only` / `ask` / `auto` / 会话级 `full`）收敛；
+  - Loop 生产交付契约与统一 PassGate 收口（显式验证种类 `test`/`build`/`check`/`unknown`、多命令 AND、最新匹配证据优先、模型引用与程序日志分离、`v1.14.4` 通用全量测试作用域 `Scope=["@all"]` 约束，见 [`24-modes-reference.md`](design/24-modes-reference.md)）。
+- **验证边界与已知限制**：
+  - `v1.14.4`（`cc2e55f`）在作者 Windows 本机通过 `pwsh -File tools/gate.ps1`（9/9）与 5 包定向回归；外部 Linux 复验中历次 10 条独立反例、103 个顶级定向用例、CLI 模拟模型正反向测试、Build/Vet/核心 `-race` 均通过，但 Linux 全包仍存在既有平台相关失败与非确定性旧并发探针失败，且 Windows 本地完整门禁未由外部独立环境复跑。
+  - 真实付费模型仅有 [`30` §4.1](acceptance/30-v1.14-mode-convergence-acceptance-report.md#41-真实低成本模型小样本实测用户授权) 记录的 1 组用户授权 OpenKodo 小样本（不能当作多模型成功率或成本统计）；大规模真实模型评测尚未执行。
+  - 现有 25 题基准已通过但已饱和，不再作为功能扩张依据；CLI 暂未提供独立 `--loop-rounds` flag（读配置 `modes.loop.max_rounds`，TUI/Web 可按次修改）。
+- **后续方向**：是否继续维护与投入，取决于真实使用占比与切换原因。
 
 ## 文档分工
 
-- `README.md`：安装、运行和用户命令
-- `docs/build-artifacts.md`：构建、打包、本地双产物安装、门禁与发版速查
-- `docs/README.md`：文档索引
-- `docs/status.md`：当前状态和冻结规则
-- `docs/design/24-modes-reference.md`：三模式与正交权限全景参考（以当前代码为准）
-- `docs/acceptance/15-acceptance.md`：历史验收记录
-- `docs/acceptance/16-impl-architecture.md`：代码实现结构
-- `docs/design/10-roadmap.md`：历史排期
-- `docs/TODO-NEW.md`：历史讨论和事项记录
-- `docs/design/21-continuation-plan.md`：冻结期之后的候选路线
+- `README.md`：快速上手与入口导航
+- `docs/build-artifacts.md`：构建、打包、本地双产物安装、门禁与发版速查（唯一构建命令源）
+- `docs/README.md`：文档总导航（使用 / 开发 / 历史三入口）
+- `docs/status.md`：唯一当前状态、版本基准与冻结规则
+- `docs/design/24-modes-reference.md`：三模式、正交权限与 PassGate 唯一权威参考
+- `docs/acceptance/16-impl-architecture.md`：代码实现结构、入口与修改定位
+- `docs/acceptance/15,17,26–32`：历史验收报告与性能基线
+- `PROGRESS.md`、`docs/TODO-NEW.md`、`docs/design/01,10,14,21,23,25`：历史记录与决策溯源（不进 AI 默认上下文）

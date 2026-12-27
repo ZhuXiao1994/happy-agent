@@ -1,4 +1,8 @@
-# 07 · TUI 与事件流
+# 07 · TUI 与事件流（混合文档：早期选型已弃用，校正节仍有效）
+
+> **阅读提示（混合历史 / 现行机制）**：
+> - **历史设想（未采用）**：§1（Bubble Tea / lipgloss / glamour 选型）、§2（Bubble Tea 线程模型）、§4.5（lipgloss 配色伪代码）、§5.1–§5.3（Bubble Tea 模态弹窗）、§7–§9（Bubble Tea 最小可用与测试）。实际 TUI 是**零外部依赖自写 REPL + alt-screen + Windows 逐键读行**，真实包结构与源码定位见 [`../acceptance/16-impl-architecture.md`](../acceptance/16-impl-architecture.md) §2。
+> - **仍为现行机制（已按代码校正）**：§3（事件表及里程碑 140/221 校正）、§4.1 校正框（工具目标与输出预览）、§4.2–§4.2.1（快捷键与命令联想/Tab 补全）、§4.3（同步回调与反压实测）、§4.4–§4.4.1（输出折行、状态栏两行自适应、i18n）及 §5 顶部实现校正框（`ConsoleApprover` / `screen.promptBox`）。模式与权限显示规则现行以 [`24-modes-reference.md`](24-modes-reference.md) 为准。
 
 > 表现层只做两件事：**把输入变成 Command，把 Event 渲染成界面。**
 > 任何业务判断、任何 LLM 请求、任何文件操作都不允许出现在这一层。

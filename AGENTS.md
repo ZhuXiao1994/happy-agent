@@ -19,21 +19,20 @@
 （如 WebView2 的 `go-webview2`），前提是：① 依赖只进 UI 层，`internal/core` 永远不 import 任何 UI/第三方包；
 ② 新增依赖须在 `docs/` 里记录理由与取舍。参见 `docs/design/20-gui-options.md`。
 
-## 文档索引（全部在 `docs/`，入口是 `docs/README.md`）
+## 任务路由（按任务只读 1–2 份文档，禁止默认遍历全库）
 
-| 想了解 | 看 |
-|---|---|
-| **构建、打包、本地双产物安装与发版速查** | `docs/build-artifacts.md` |
-| **代码实际的架构 / 启动链路 / 改哪找哪**（以代码为准，**最常查**） | `docs/acceptance/16-impl-architecture.md` |
-| **Web 前端架构 / HTTP+SSE 契约 / UI 规范与踩坑清单**（`--web` 已实现，**改 Web 必读**） | `docs/design/20-gui-options.md` |
-| **三模式（`plan/build/loop`）与正交权限全景参考**（以代码为准） | `docs/design/24-modes-reference.md` |
-| 定位、目标、成功标准 | `docs/design/00-vision.md` |
-| 早期设计愿景（分层/接口；含未落地设想） | `docs/design/01-architecture.md` |
-| Agent 主循环 / 消息 / 终止条件 | `docs/design/02-agent-loop.md` |
-| 工具 / 上下文压缩 / 权限 / provider / TUI / 会话 / MCP / 模式 | `docs/design/03~10,14` |
-| 破甲：设计 / 实测 / 当前实现 | `docs/pojia/11,12,pojia-log,pojia-impl`（⚠️ impl 勿读，见上） |
-| 验收报告（功能/安全/性能/已知缺口） | `docs/acceptance/15-acceptance.md` |
-| 性能基线（context 热路径 benchmark 实测） | `docs/acceptance/17-performance-baseline.md` |
+> 检索预算：每个任务默认只读 2–3 份相关文档；**不要默认加载 `PROGRESS.md`、`docs/TODO-NEW.md` 或历史设计稿（`01/10/14/21/23/25`）**，仅在需要追溯历史决策时按需查阅。完整索引见 `docs/README.md`。
+
+| 任务类型 | 先读文档 | 再定向查源码 / 测试 |
+|---|---|---|
+| 当前版本、冻结规则、待办 | `docs/status.md` | — |
+| 运行模式、权限与路径边界 | `docs/design/24-modes-reference.md` | `internal/core/mode_v2.go`、`internal/perm/pipeline.go` 与权限矩阵测试 |
+| Loop 交付假 PASS / PassGate | `docs/design/24-modes-reference.md` | `internal/core/pass_gate.go`（先跑独立回归复现，再定向读实现） |
+| 会话恢复、检查点、压缩 | `docs/acceptance/16-impl-architecture.md` + `docs/design/08-session.md`（§1.5） | `internal/core/checkpoint*.go`、`cmd/happy/task_runner.go` 与 CLI 恢复测试 |
+| Web / TUI 界面问题 | `docs/design/20-gui-options.md`（Web）或 `docs/acceptance/16-impl-architecture.md`（TUI §2） | 对应入口与前端元素 ID，不读早期 Bubble Tea / GUI 愿景 |
+| 构建、双产物安装、门禁与发版 | `docs/build-artifacts.md` | `tools/gate.ps1`、`tools/install-local.ps1`（不必读 `PROGRESS.md`） |
+| 破甲机制（非文本资产） | `docs/pojia/11-poijia.md` / `12-abtest.md` / `pojia-log.md` | ⚠️ 禁读 `pojia-impl.md` 与 `internal/pojia/text/*` |
+| 追溯历史决策或阶段验收 | `docs/README.md` 历史区对应归档/验收报告 | 默认不进上下文，按需点查 |
 
 ## 硬红线（违反即方向错）
 

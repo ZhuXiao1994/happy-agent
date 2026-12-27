@@ -1,6 +1,6 @@
 # 24 · 运行模式（Mode）全景参考手册（以当前代码为准）
 
-> **用途**：本文件是 `happy-agent` 当前 **3 个规范运行模式（`plan` / `build` / `loop`）**、旧别名兼容规则及正交权限矩阵的单一权威参考文档，**严格以代码实际实现为准**（同步至 `v1.14.3`）。
+> **用途**：本文件是 `happy-agent` 当前 **3 个规范运行模式（`plan` / `build` / `loop`）**、旧别名兼容规则、正交权限矩阵及 PassGate 验收语义的单一权威参考文档，**严格以代码实际实现为准**（已核对至 `v1.14.4` / `cc2e55f`，当前项目整体状态见 [`../status.md`](../status.md)）。
 >
 > **目标读者**：供项目作者与其他 AI 模型快速审阅当前模式体系的设计意图、代码落地细节、模块交互边界及已知差异。
 >
@@ -85,10 +85,10 @@
 5. **轮数与停滞收敛**：
    - 默认最大轮数 **5**（Web 快捷档 `×3 / ×5 / ×8`，上限 **20**）；受预算、墙钟时间（默认 20 分钟）与停滞规则共同约束。
    - 同一失败签名（来源 + 候选版本 + 归一化错误）连续出现 **2 轮** → 注入一次根因重分析指令；连续 **3 轮**仍无进展 → 以 `StopReason: "no-progress"` / `VerifyFail` 提前停止。
-6. **统一验收闸门与程序化证据（`v1.14.1`–`v1.14.3`，`internal/core/pass_gate.go`）**：
+6. **统一验收闸门与程序化证据（`v1.14.1`–`v1.14.4`，`internal/core/pass_gate.go`）**：
    - Judge 自报 `verdict: PASS` 只是候选结论；进入 PASS 分支前由 `EvaluatePassGate` 做确定性校验：`issues` 非空、必达项/约束在 `criteria` 中为 FAIL/UNKNOWN/BLOCKED、重复 ID 状态冲突、非法/未解析条目、逐项覆盖缺项、或缺少当前版本真实执行证据时，一律依据实际证据降级，**不允许丢弃问题**。
    - 新版证据协议（`TaskSpec.EvidenceProtocol >= 2`）要求 `R1..Rn`、`C1..Cn` 在 criteria 中逐项覆盖；仅存在不可变约束时不得借空 criteria 跳过评价；程序事实证据（`Evidence`）与模型自报引用（`ClaimedRefs`）严格分离，模型引用绝不覆盖真实日志。
-   - **结构化验证要求（`v1.14.2` / `v1.14.3`）**：`VerificationRequirement` 显式区分验证种类（`Kind`: `test` / `build` / `check` / `unknown`），严禁构建或静态检查冒充测试；`AcceptanceItem.Requirements` 保存同一验收项中的全部并列显式命令并逐条 AND 校验（旧 `Requirement` 字段保留兼容并自动回填）；匹配命令/CWD/作用域时只取最新有效记录，不越过新失败回退旧绿灯；遇 `OR` 连接词、shell 控制链或未知种类时一律 fail closed 为 `UNKNOWN`。纯文档/方案类 review-only 任务在具备可核查内容证据时仍可 PASS。
+   - **结构化验证要求（`v1.14.2`–`v1.14.4`）**：`VerificationRequirement` 显式区分验证种类（`Kind`: `test` / `build` / `check` / `unknown`），严禁构建或静态检查冒充测试；`AcceptanceItem.Requirements` 保存同一验收项中的全部并列显式命令并逐条 AND 校验（旧 `Requirement` 字段保留兼容并自动回填）；匹配命令/CWD/作用域时只取最新有效记录，不越过新失败回退旧绿灯；遇 `OR` 连接词、shell 控制链或未知种类时一律 fail closed 为 `UNKNOWN`。通用全量测试要求（含“全部/全量/all/full suite”等语义）标记 `Scope=["@all"]`：Go 命令强制覆盖 `./...`，非 Go 命令无法证明全量覆盖时 fail closed 为 `UNKNOWN`（普通局部通用测试义务仍保留局部作用域）。纯文档/方案类 review-only 任务在具备可核查内容证据时仍可 PASS。
    - 旧检查点缺省 `EvidenceProtocol=0`，只做防矛盾校验，**不静默升级**为新版证据级 PASS。
 7. **任务契约生命周期隔离（`v1.14.1`，P1-03）**：
    - 同一 Session 中，新 `TaskID` 会初始化独立的 `TaskSpec`、`ReviewHistory` 与任务级验证状态（`EvidenceLedger` 重建并绑定新任务）；普通对话历史与权限配置保持不变。
@@ -103,7 +103,7 @@
 | **配置文件**（`~/.happy/config.toml` / `<ws>/.happy/settings.toml`） | `mode = "plan\|build\|loop"`（兼容 `default/yolo/goal`），`approval = "ask\|auto\|read-only"` | `[modes.loop]\nmax_rounds = 5\nmax_minutes = 20` |
 | **环境变量** | `HAPPY_MODE`、`HAPPY_APPROVAL` | — |
 | **CLI 参数** | `happy --mode plan\|build\|loop`（兼容 `--plan`/`--yolo`/`default`/`goal`），`--approval read-only\|ask\|auto\|full` | `--check "<cmd>"`、`--check-retry repeatable\|manual-confirm`、`--resume-task [id\|path]`（支持 `--allow-drift`/`--force-resume`/`--confirm-check-retry`/`--confirm-budget`） |
-| **TUI 命令** | `/mode` 展示 3 项（`plan`/`build`/`loop`），保留前缀兼容 `p/b/l/d/y/g`；`/perm [workspace\|global\|ask\|auto]` 显示当前审批与已授权目录；状态栏展示 `·询问`/`·自动`/`·只读` | `/mode loop [N] [焦点]`、`/resume-task` |
+| **TUI 命令** | `/mode` 展示 3 项（`plan`/`build`/`loop`），保留前缀兼容 `p/b/l/d/y/g`；`/perm [workspace\|global\|ask\|auto\|full]` 显示或切换边界与审批并列出已授权目录（只读请用 `/mode plan`，REPL 未实现 `/perm read-only`）；状态栏展示 `·询问`/`·自动`/`·完全自动`/`·只读` | `/mode loop [N] [焦点]`、`/resume-task` |
 | **Web 前端** | 底部 3 枚模式按钮 `Plan / Build / Loop`；统一 `#perm-btn` 弹出双段菜单（Boundary + Approval + Plan 只读提示 + 已授权目录） | `#loop-menu` 快捷档 `×3 / ×5 / ×8`、自定义 `1–20`、`--check` 配置；`POST /api/approval`、`POST /api/checkpoint/resume`（含目标修订字段） |
 
 ---
@@ -131,4 +131,4 @@
 1. **`plan` 模式显式 System Prompt 引导**：当前依赖工具过滤 + 权限硬拒保证只读，尚未追加轻量规划提示词。
 2. **CLI 显式 `--loop-rounds`  flag**：当前 CLI 读配置 `modes.loop.max_rounds`（默认 5），TUI `/mode loop N` 与 Web `#loop-menu` 支持按次修改。
 3. **Web 端检查点续跑与 `loopFocus` 弹窗可视化**：后端 API 已就绪，前端可按实际需求补充可视化面板。
-4. **真实付费模型基准数据**：`v1.14` 对照测试采用模拟模型 + 真实 Go 工程/命令执行；真实上游模型成本与完成率评测须在用户明确授权后单独执行。
+4. **真实付费模型统计评测尚未完成**：`v1.14` 对照基准以模拟模型 + 真实 Go 工程为主；[`30` §4.1](../acceptance/30-v1.14-mode-convergence-acceptance-report.md#41-真实低成本模型小样本实测用户授权) 已记录 1 组用户授权的真实 OpenKodo 低成本小样本实测，但尚不足以代表多供应商/多任务的成功率或成本统计，完整统计评测须在用户明确授权后单独执行。

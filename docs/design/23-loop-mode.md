@@ -1,7 +1,9 @@
-# 23 · `loop` 模式：高质量迭代打磨规划（已定案，排期 v1.7）
+# 23 · `loop` 模式：高质量迭代打磨规划（历史立项稿）
 
-> **定位**：与 `plan` / `default` / `yolo` / `goal` 并列的**第 5 个持久运行模式**。
-> 本文件记录 2026-12-25 与用户沟通拍板的设计方案，供 v1.6（跨平台通知 + 回收站 + Web 拆分与 Markdown 升级）封版后在下一版本实施。
+> **历史设计文档（archive/historical）**：本文件记录 2026-12-25 **早期五模式时期**将 `loop` 作为第 5 个持久模式（`plan / default / yolo / goal / loop`）的立项方案。
+> `v1.14` 已收敛为 **`plan / build / loop` 三模式 + 正交权限 + TaskSpec/PassGate**，现行权威文档请看 [`24-modes-reference.md`](24-modes-reference.md)。以下保留原始设计稿供决策溯源。
+
+> **原立项定位**：与 `plan` / `default` / `yolo` / `goal` 并列的第 5 个持久运行模式（排期 v1.7）。
 
 ---
 
