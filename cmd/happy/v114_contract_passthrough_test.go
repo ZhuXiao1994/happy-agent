@@ -30,7 +30,7 @@ func TestV114_ContractPassthroughAndWebRevision(t *testing.T) {
 
 	cpPath := checkpointFilePath(st.Dir, sid)
 	main1 := &scriptedCoreModel{name: "main", texts: []string{"v1 implemented"}}
-	judge1 := &scriptedCoreModel{name: "judge", texts: []string{"<loop_review>\nverdict: PASS\nsummary: v1 ok\nissues:\n</loop_review>"}}
+	judge1 := &scriptedCoreModel{name: "judge", texts: []string{"<loop_review>\nverdict: PASS\nsummary: v1 ok\ncriteria:\n- R1: PASS\n- R2: PASS\n- C1: PASS\nissues:\n</loop_review>"}}
 	sess1 := core.NewSession(core.LoopConfig{
 		Model: main1, JudgeModel: judge1, Tools: testNoopTools{}, WorkspaceRoot: ws, SessionID: sid,
 	})
@@ -61,7 +61,7 @@ func TestV114_ContractPassthroughAndWebRevision(t *testing.T) {
 	}
 	defer wReopen.Close()
 	main2 := &scriptedCoreModel{name: "main", texts: []string{"v2 implemented"}}
-	judge2 := &scriptedCoreModel{name: "judge", texts: []string{"<loop_review>\nverdict: PASS\nsummary: v2 ok\nissues:\n</loop_review>"}}
+	judge2 := &scriptedCoreModel{name: "judge", texts: []string{"<loop_review>\nverdict: PASS\nsummary: v2 ok\ncriteria:\n- R1: PASS\n- R2: PASS\n- R3: PASS\n- C1: PASS\n- C2: PASS\nissues:\n</loop_review>"}}
 	sess2 := core.NewSession(core.LoopConfig{
 		Model: main2, JudgeModel: judge2, Tools: testNoopTools{}, WorkspaceRoot: ws, SessionID: sid,
 	})

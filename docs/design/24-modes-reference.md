@@ -1,10 +1,10 @@
 # 24 · 运行模式（Mode）全景参考手册（以当前代码为准）
 
-> **用途**：本文件是 `happy-agent` 当前 **3 个规范运行模式（`plan` / `build` / `loop`）**、旧别名兼容规则及正交权限矩阵的单一权威参考文档，**严格以代码实际实现为准**（同步至 `v1.14`）。
+> **用途**：本文件是 `happy-agent` 当前 **3 个规范运行模式（`plan` / `build` / `loop`）**、旧别名兼容规则及正交权限矩阵的单一权威参考文档，**严格以代码实际实现为准**（同步至 `v1.14.1`）。
 >
 > **目标读者**：供项目作者与其他 AI 模型快速审阅当前模式体系的设计意图、代码落地细节、模块交互边界及已知差异。
 >
-> **历史设计文档**：早期的四模式设计见 [14-modes.md](14-modes.md)；`loop` 立项见 [23-loop-mode.md](23-loop-mode.md)；`v1.14` 验收记录见 [30-v1.14-mode-convergence-acceptance-report.md](../acceptance/30-v1.14-mode-convergence-acceptance-report.md)。若旧文档与本文有出入，**以本文及代码为准**。
+> **历史设计文档**：早期的四模式设计见 [14-modes.md](14-modes.md)；`loop` 立项见 [23-loop-mode.md](23-loop-mode.md)；`v1.14` 验收记录见 [30-v1.14-mode-convergence-acceptance-report.md](../acceptance/30-v1.14-mode-convergence-acceptance-report.md)；`v1.14.1` 收口见 [31-v1.14.1-evidence-gate-acceptance-report.md](../acceptance/31-v1.14.1-evidence-gate-acceptance-report.md)。若旧文档与本文有出入，**以本文及代码为准**。
 
 ---
 
@@ -46,6 +46,7 @@
 
 - **「本目录允许」（`ChoiceAlwaysDir`）硬化**：通过 `g.resolve` 解析相对路径、符号链接与 Windows Junction，拒绝工作区外与系统保护目录，去重且**绝不豁免外部写、敏感命令、硬禁止与 Bash**。当前已授权目录通过 TUI `/perm` 与 Web `/api/state`（`grantedDirs`）可见。
 - **单次非交互 CLI 安全红线**：`happy --mode build --approval ask "prompt"` 等单次非交互调用强制默认拒绝工作区写操作，绝不从管道 stdin 静默放行。
+- **`Full`（完全自动）的边界声明**：`Full` 是会话级显式授权，开启后会**绕过 `Auto` 原本必须人工审批的高风险操作**（`Global` 越界写、不可逆/敏感/副作用不确定命令、`EnvVarPaths`、MCP 外部工具）；硬禁止命令、系统保护目录、`Workspace` 越界写与 `Plan` 只读锁仍严格拒绝。不要把 `Full` 当作学习或生产默认档位；工具级 `Guard` 不是 OS 沙箱，不等价于操作系统隔离（显式 `Full` 授权也不能被混同为现有 `Ask`/`Auto` 约束）。
 
 ---
 
@@ -84,6 +85,13 @@
 5. **轮数与停滞收敛**：
    - 默认最大轮数 **5**（Web 快捷档 `×3 / ×5 / ×8`，上限 **20**）；受预算、墙钟时间（默认 20 分钟）与停滞规则共同约束。
    - 同一失败签名（来源 + 候选版本 + 归一化错误）连续出现 **2 轮** → 注入一次根因重分析指令；连续 **3 轮**仍无进展 → 以 `StopReason: "no-progress"` / `VerifyFail` 提前停止。
+6. **统一验收闸门与程序化证据（`v1.14.1`，`internal/core/pass_gate.go`）**：
+   - Judge 自报 `verdict: PASS` 只是候选结论；进入 PASS 分支前由 `EvaluatePassGate` 做确定性校验：`issues` 非空、必达项/约束在 `criteria` 中为 FAIL/UNKNOWN/BLOCKED、重复 ID 状态冲突、非法/未解析条目、逐项覆盖缺项、或缺少当前版本真实执行证据时，一律依据实际证据降级，**不允许丢弃问题**。
+   - 新版证据协议（`TaskSpec.EvidenceProtocol >= 2`）要求 `R1..Rn`、`C1..Cn` 在 criteria 中逐项覆盖；显式要求测试/构建/检查的条目必须绑定当前版本的真实 `CheckResult` 或 `ValidationEvidence`（命令、退出码、版本、工作区指纹与日志引用），模型口头 PASS 或引用不存在的 log 不算证据。纯文档/方案类 review-only 任务在具备可核查内容证据时仍可 PASS。
+   - `AcceptanceItem` 新增显式 `Verification`（`programmatic` / `review`）与既有 `Status` / `EvidenceRef` 字段；旧检查点缺省 `EvidenceProtocol=0`，只做防矛盾校验，**不静默升级**为新版证据级 PASS。
+7. **任务契约生命周期隔离（`v1.14.1`，P1-03）**：
+   - 同一 Session 中，新 `TaskID` 会初始化独立的 `TaskSpec`、`ReviewHistory` 与任务级验证状态（`EvidenceLedger` 重建并绑定新任务）；普通对话历史与权限配置保持不变。
+   - 同 `TaskID` 的续跑/修订（`ResumeFrom`）保留原始契约与 `ContractVersion`；完成任务的审稿历史仅供查看，不注入新任务的必达清单。`CaptureUserPrompt` 只在锁定原始目标时抽取约束/验收，合成修复/修订提示不会污染契约。
 
 ---
 
@@ -105,7 +113,8 @@
 |---|---|---|
 | 核心循环与 `PlanMode` 工具过滤 | `internal/core/loop.go` | `LoopConfig.PlanMode`, `Session.Run`（460/500 行） |
 | 三模式收敛与兼容映射 | `internal/core/mode_v2.go` | `CanonicalMode`, `ExpandModePreset`, `ResolveModeTransition` |
-| 目标契约与修订版本化 | `internal/core/task_contract.go` | `AcceptanceItem`, `GoalRevision`, `NormalizeTaskSpec`, `ApplyGoalRevision` |
+| 目标契约与修订版本化 | `internal/core/task_contract.go` | `AcceptanceItem`（`Verification`/`Status`/`EvidenceRef`）, `GoalRevision`, `NormalizeTaskSpec`, `ApplyGoalRevision` |
+| 统一验收闸门（一致性/覆盖/程序证据） | `internal/core/pass_gate.go` | `EvaluatePassGate`, `parseCriteriaEntry`, `programmaticEvidenceRef` |
 | 审稿协议、Prompt 与非检查点循环 | `internal/core/loop_refine.go` | `LoopReview`, `ParseLoopReview`, `RunLoopRefine`, `loopCriticSystemPrompt` |
 | 测试改动审计与停滞收敛 | `internal/core/review_audit.go` | `AuditTestFileChanges`, `FormatTestAuditSection`, `AdvanceStagnation` |
 | 可恢复任务检查点状态机 | `internal/core/checkpoint.go`, `checkpoint_persist.go` | `DurableCheckpoint`, `RunResumableTask` |

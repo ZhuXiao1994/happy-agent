@@ -95,9 +95,11 @@ Step "Discarded-return check" {
 # 8. 单元测试
 Step "Test" {
     $out = go test ./... -count=1 -timeout 300s 2>&1 | Out-String
-    if ($out -match 'FAIL') {
+    $code = $LASTEXITCODE
+    if ($code -ne 0) {
         ($out -split "`n" | Select-String -Pattern '^FAIL|--- FAIL' | Select-Object -First 10) |
             ForEach-Object { Write-Host "    $($_.Line.Trim())" }
+        Write-Host "    go test 退出码: $code（以退出码为准，输出仅用于诊断）"
         $false
     } else {
         $pass = ($out -split "`n" | Select-String -Pattern '^(ok|\?)' | Measure-Object).Count
@@ -115,10 +117,12 @@ if (-not $SkipE2E) {
             return $false
         }
         $out = go test -tags e2e ./cmd/happy -count=1 -timeout 400s 2>&1 | Out-String
+        $code = $LASTEXITCODE
         Remove-Item happy.exe -ErrorAction SilentlyContinue
-        if ($out -match 'FAIL') {
+        if ($code -ne 0) {
             ($out -split "`n" | Select-String -Pattern '^--- FAIL' | Select-Object -First 5) |
                 ForEach-Object { Write-Host "    $($_.Line.Trim())" }
+            Write-Host "    e2e go test 退出码: $code（以退出码为准，输出仅用于诊断）"
             $false
         } else { $true }
     }

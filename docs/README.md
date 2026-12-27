@@ -53,7 +53,7 @@ docs/
 | [21-continuation-plan.md](design/21-continuation-plan.md) | 冻结期之后的候选路线 |
 | [22-notify-and-web-polish.md](design/22-notify-and-web-polish.md) | **跨平台消息通知与 Web 代码拆分 / Markdown 升级规划**（已定稿） |
 | [23-loop-mode.md](design/23-loop-mode.md) | **`loop` 高质量迭代打磨模式规划**（Draft → 干净视角 Critic → Refine，v1.7 已落地） |
-| [24-modes-reference.md](design/24-modes-reference.md) | **三模式收敛全景参考手册（以当前代码为准，v1.14）**：`plan`/`build`/`loop` 规范、旧别名兼容、6 行权限矩阵与源码地图 |
+| [24-modes-reference.md](design/24-modes-reference.md) | **三模式收敛全景参考手册（以当前代码为准，v1.14.1）**：`plan`/`build`/`loop` 规范、旧别名兼容、6 行权限矩阵、统一验收闸门与源码地图 |
 | [25-modes-v2.md](design/25-modes-v2.md) | 📝 **模式体系 v2 评审稿**：拆为「权限档位 × 执行工作流」两轴、goal/loop 合并为可插拔验证器、plan 交接流程、落地顺序 |
 
 ### pojia/ — 破甲
@@ -78,6 +78,7 @@ docs/
 | [28-v1.13.1-resume-budget-acceptance-report.md](acceptance/28-v1.13.1-resume-budget-acceptance-report.md) | **v1.13.1 恢复状态与预算可信性专项修复验收报告**：独立 5 反例红→绿、强杀在途保护、三入口权限交集/隔离与大文件指纹基准 |
 | [29-v1.13.2-fault-boundary-acceptance-report.md](acceptance/29-v1.13.2-fault-boundary-acceptance-report.md) | **v1.13.2 最后的故障边界收口验收报告**：3 独立反例红→绿、pre-tool fail-closed 保旧、账单与检查点精确对账、check 重试策略契约、`-race` 与 9/9 门禁 |
 | [30-v1.14-mode-convergence-acceptance-report.md](acceptance/30-v1.14-mode-convergence-acceptance-report.md) | **v1.14 Mode 收敛与生产交付契约验收报告**：A1–D 提交、M01–M15 验收矩阵、Build vs Loop 模拟基准对照与未验证项 |
+| [31-v1.14.1-evidence-gate-acceptance-report.md](acceptance/31-v1.14.1-evidence-gate-acceptance-report.md) | **v1.14.1 验收判定可信性收口报告**：P0-01/P0-02/P1-03 修复、统一验收闸门、任务契约隔离、权限 fixture 与 gate 退出码门禁 |
 | [compaction-vs-dsh.md](acceptance/compaction-vs-dsh.md) | 上下文压缩实现与 DSH 的对比记录 |
 ## 技术栈一览
 
@@ -130,4 +131,3 @@ MCP         自写 JSON-RPC over stdio 客户端（internal/mcp）
 > 它的 `原理.md` 记录了 DSH 宿主环境下的机制细节。本文档 `11-*.md` 是移植后的重写，
 > **两者不是同一套东西**：pojia 是宿主插件，happy-agent 是宿主本身。
 > 主要差异：删除了 pojia 的第四原则（域名/机构清单）、取消内容分类、新增交付契约与无进展探测。
-

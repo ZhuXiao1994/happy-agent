@@ -96,6 +96,18 @@ func (s *Session) RunResumableTask(ctx context.Context, cfg ResumableTaskConfig)
 	var effMaxDur time.Duration
 	wsUnknown, wsDrifted, wsMissingFP, evidenceIntact, goalRevised := false, false, false, true, false
 
+	// P1-03：新 TaskID 必须拥有独立的任务契约、审稿历史与任务级验证状态；
+	// 同 TaskID 的续跑/修订沿用既有契约，普通对话历史与权限配置不受影响。
+	newTaskContract := false
+	if !resuming {
+		if cur := s.Ledger().TaskID(); cur != cp.TaskID {
+			newTaskContract = true
+			s.ledger = NewEvidenceLedger()
+			s.RestoreReviewHistory(nil)
+		}
+		s.Ledger().bindTaskID(cp.TaskID)
+	}
+
 	if resuming {
 		cp = *cfg.ResumeFrom
 		if cp.TaskID == "" {
@@ -387,6 +399,7 @@ func (s *Session) RunResumableTask(ctx context.Context, cfg ResumableTaskConfig)
 	// 显式绑定本轮任务的真实 SessionID / TaskID（绝不用 SessionID 冒充新 TaskID）
 	restoreTaskCtx := s.BindTaskContext(cp.SessionID, cp.TaskID)
 	defer restoreTaskCtx()
+	s.Ledger().bindTaskID(cp.TaskID)
 
 	// 新任务若底层共享 CostTracker 上已有其他任务消费，切出独立任务预算避免跨任务误串花费
 	if !resuming && origCost != nil {
@@ -421,12 +434,13 @@ func (s *Session) RunResumableTask(ctx context.Context, cfg ResumableTaskConfig)
 		}
 	}
 	s.Ledger().SetTaskSpec(TaskSpec{
-		OriginalPrompt:  cp.UserPrompt,
-		Objective:       cp.Objective,
-		ContractVersion: cp.ContractVersion,
-		Acceptance:      initAcc,
-		Constraints:     initCons,
-		Revisions:       cp.GoalRevisions,
+		OriginalPrompt:   cp.UserPrompt,
+		Objective:        cp.Objective,
+		ContractVersion:  cp.ContractVersion,
+		EvidenceProtocol: newTaskEvidenceProtocol(newTaskContract),
+		Acceptance:       initAcc,
+		Constraints:      initCons,
+		Revisions:        cp.GoalRevisions,
 	})
 	if specSnap := s.Ledger().Snapshot().Spec; specSnap.ContractVersion > 0 {
 		cp.Objective = specSnap.Objective
@@ -1111,32 +1125,71 @@ func (s *Session) RunResumableTask(ctx context.Context, cfg ResumableTaskConfig)
 				if needCheck && checkRes != nil && checkRes.Passed {
 					verifyKind = "programmatic+review"
 				}
-				defaultSummary := "审稿通过，无实质短板"
-				if verifyKind == "review-only" {
-					defaultSummary = "审查通过（未运行程序化检查）"
+				// P0-01 / P0-02：Judge 自报 PASS 必须通过统一验收闸门；
+				// 自相矛盾、逐项缺项或缺少真实程序验证证据时依据实际证据降级。
+				evSnap := s.Ledger().Snapshot()
+				gate := EvaluatePassGate(evSnap.Spec, rev, evSnap, checkRes)
+				s.Ledger().ApplyAcceptanceEvaluation(gate.Statuses, gate.Evidence)
+				if gate.Verdict == "PASS" {
+					defaultSummary := "审稿通过，无实质短板"
+					if verifyKind == "review-only" {
+						defaultSummary = "审查通过（未运行程序化检查）"
+					}
+					summary := firstNonEmptyText(rev.Summary, defaultSummary)
+					s.appendReviewRecord(LoopReviewRecord{
+						Round: round, CandidateVersion: curVer, Verdict: "PASS", VerifyStatus: VerifyPass,
+						Verified: true, Summary: summary, Issues: rev.Issues, Optional: rev.Optional, Criteria: rev.Criteria,
+						VerifyKind: verifyKind, CheckPassed: cpBool, CheckCodeVersion: checkVer,
+					})
+					s.emit(loopProgressEvent(s.turn, &LoopProgressInfo{
+						Phase: "pass", Round: round, MaxRounds: cp.MaxRounds,
+						Verdict: string(VerifyPass), Verified: true, Summary: summary,
+						Optional: rev.Optional, VerifyKind: verifyKind,
+					}))
+					cp.LastFailureSig = ""
+					cp.ConsecutiveSameFail = 0
+					cp.ReanalyzePrompted = false
+					cp.VerifiedVersion = curVer
+					cp.VerifiedContractVersion = cp.ContractVersion
+					pErr := persist(StageCompleted, "completed", VerifyPass)
+					r := newTurnResult("completed", totalTurns, cp.TokensIn, cp.TokensOut)
+					r.VerifyStatus = VerifyPass
+					r.Final = cp.BestCandidate
+					s.UsageLedger().SetTaskVerifyStatus(cp.TaskID, VerifyPass)
+					return r, cp, pErr
 				}
-				summary := firstNonEmptyText(rev.Summary, defaultSummary)
-				s.appendReviewRecord(LoopReviewRecord{
-					Round: round, CandidateVersion: curVer, Verdict: "PASS", VerifyStatus: VerifyPass,
-					Verified: true, Summary: summary, Optional: rev.Optional, Criteria: rev.Criteria,
-					VerifyKind: verifyKind, CheckPassed: cpBool, CheckCodeVersion: checkVer,
-				})
-				s.emit(loopProgressEvent(s.turn, &LoopProgressInfo{
-					Phase: "pass", Round: round, MaxRounds: cp.MaxRounds,
-					Verdict: string(VerifyPass), Verified: true, Summary: summary,
-					Optional: rev.Optional, VerifyKind: verifyKind,
-				}))
-				cp.LastFailureSig = ""
-				cp.ConsecutiveSameFail = 0
-				cp.ReanalyzePrompted = false
-				cp.VerifiedVersion = curVer
-				cp.VerifiedContractVersion = cp.ContractVersion
-				pErr := persist(StageCompleted, "completed", VerifyPass)
-				r := newTurnResult("completed", totalTurns, cp.TokensIn, cp.TokensOut)
-				r.VerifyStatus = VerifyPass
-				r.Final = cp.BestCandidate
-				s.UsageLedger().SetTaskVerifyStatus(cp.TaskID, VerifyPass)
-				return r, cp, pErr
+				if gate.Verdict == "FAIL" {
+					issues := append([]string(nil), gate.Issues...)
+					issues = append(issues, rev.Issues...)
+					rev = LoopReview{
+						Verdict: "FAIL", Summary: firstNonEmptyText(gate.Summary, rev.Summary),
+						Issues: issues, Optional: rev.Optional, Criteria: rev.Criteria, Parsed: true,
+					}
+					// 不在此处返回：交给下方 REVISE/FAIL 的统一修复、停滞与停止逻辑。
+				} else {
+					vs := VerifyUnknown
+					verdict, phase := "UNKNOWN", "unknown"
+					if gate.Verdict == "BLOCKED" {
+						vs, verdict, phase = VerifyBlocked, "BLOCKED", "blocked"
+					}
+					s.appendReviewRecord(LoopReviewRecord{
+						Round: round, CandidateVersion: curVer, Verdict: verdict, VerifyStatus: vs,
+						Verified: false, Summary: gate.Summary, Issues: gate.Issues,
+						Optional: rev.Optional, Criteria: rev.Criteria,
+						VerifyKind: verifyKind, CheckPassed: cpBool, CheckCodeVersion: checkVer,
+					})
+					s.emit(loopProgressEvent(s.turn, &LoopProgressInfo{
+						Phase: phase, Round: round, MaxRounds: cp.MaxRounds,
+						Verdict: verdict, Verified: false, Summary: gate.Summary,
+						Issues: gate.Issues, Optional: rev.Optional, VerifyKind: verifyKind,
+					}))
+					pErr := persist(StageCompleted, "completed", vs)
+					r := newTurnResult("completed", totalTurns, cp.TokensIn, cp.TokensOut)
+					r.VerifyStatus = vs
+					r.Final = cp.BestCandidate
+					s.UsageLedger().SetTaskVerifyStatus(cp.TaskID, vs)
+					return r, cp, pErr
+				}
 			}
 			// REVISE / FAIL
 			if len(rev.Issues) == 0 {

@@ -11,11 +11,13 @@ import (
 
 // AcceptanceItem 描述单条必达验收项及其稳定 ID 与证据引用。
 type AcceptanceItem struct {
-	ID          string `json:"id"`
-	Text        string `json:"text"`
-	Required    bool   `json:"required"`
-	Status      string `json:"status,omitempty"`       // "" | "met" | "unmet" | "unknown" | "blocked"
-	EvidenceRef string `json:"evidence_ref,omitempty"` // log_ref / diff_ref / review ref
+	ID       string `json:"id"`
+	Text     string `json:"text"`
+	Required bool   `json:"required"`
+	// Verification 显式区分验证类型："programmatic"（必须真实运行测试/构建/检查）| "review"（人工/文档审查）。
+	Verification string `json:"verification,omitempty"`
+	Status       string `json:"status,omitempty"`       // "" | "met" | "unmet" | "unknown" | "blocked"
+	EvidenceRef  string `json:"evidence_ref,omitempty"` // log_ref / diff_ref / review ref
 }
 
 // GoalRevision 记录一次来自用户的显式目标修订，用于版本化追踪并使旧 PASS 失效。
@@ -74,6 +76,9 @@ func NormalizeTaskSpec(spec TaskSpec) TaskSpec {
 		if !it.Required {
 			it.Required = true
 		}
+		if strings.TrimSpace(it.Verification) == "" {
+			it.Verification = classifyAcceptanceVerification(txt)
+		}
 		existingByText[txt] = it
 		if !seen[txt] {
 			seen[txt] = true
@@ -84,9 +89,10 @@ func NormalizeTaskSpec(spec TaskSpec) TaskSpec {
 	// 确保 Objective 默认作为 R1 存在（若尚未收录任何条目）
 	if spec.Objective != "" && !seen[spec.Objective] {
 		r1 := AcceptanceItem{
-			ID:       fmt.Sprintf("R%d", nextIdx),
-			Text:     spec.Objective,
-			Required: true,
+			ID:           fmt.Sprintf("R%d", nextIdx),
+			Text:         spec.Objective,
+			Required:     true,
+			Verification: classifyAcceptanceVerification(spec.Objective),
 		}
 		if len(items) == 0 {
 			r1.ID = "R1"
@@ -114,9 +120,10 @@ func NormalizeTaskSpec(spec TaskSpec) TaskSpec {
 		}
 		seen[txt] = true
 		items = append(items, AcceptanceItem{
-			ID:       fmt.Sprintf("R%d", nextIdx),
-			Text:     txt,
-			Required: true,
+			ID:           fmt.Sprintf("R%d", nextIdx),
+			Text:         txt,
+			Required:     true,
+			Verification: classifyAcceptanceVerification(txt),
 		})
 		nextIdx++
 	}
@@ -180,9 +187,10 @@ func ApplyGoalRevision(spec TaskSpec, reason, amendObjective string, addAcceptan
 	var recAddedAcc []string
 	if amendObjective != "" && !hasAcc(amendObjective) {
 		spec.AcceptanceItems = append(spec.AcceptanceItems, AcceptanceItem{
-			ID:       fmt.Sprintf("R%d", nextIdx),
-			Text:     amendObjective,
-			Required: true,
+			ID:           fmt.Sprintf("R%d", nextIdx),
+			Text:         amendObjective,
+			Required:     true,
+			Verification: classifyAcceptanceVerification(amendObjective),
 		})
 		spec.Acceptance = append(spec.Acceptance, amendObjective)
 		nextIdx++
@@ -192,9 +200,10 @@ func ApplyGoalRevision(spec TaskSpec, reason, amendObjective string, addAcceptan
 			continue
 		}
 		spec.AcceptanceItems = append(spec.AcceptanceItems, AcceptanceItem{
-			ID:       fmt.Sprintf("R%d", nextIdx),
-			Text:     a,
-			Required: true,
+			ID:           fmt.Sprintf("R%d", nextIdx),
+			Text:         a,
+			Required:     true,
+			Verification: classifyAcceptanceVerification(a),
 		})
 		spec.Acceptance = append(spec.Acceptance, a)
 		recAddedAcc = append(recAddedAcc, a)

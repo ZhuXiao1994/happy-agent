@@ -299,6 +299,8 @@ func (s *Session) RunLoopRefine(ctx context.Context, userText string, lcfg LoopR
 	// 构造全任务统一 deadline，透传到初稿、审稿、打磨全部阶段（R-04）。
 	loopCtx, cancelLoop := context.WithDeadline(ctx, deadline)
 	defer cancelLoop()
+	// v1.14.1：一次 LoopRefine 运行启用新版证据协议（P0-01 / P0-02 统一验收闸门）。
+	s.Ledger().SetEvidenceProtocol(currentEvidenceProtocol)
 	isLoopTimeout := func() bool {
 		return ctx.Err() == nil && loopCtx.Err() == context.DeadlineExceeded
 	}
@@ -617,26 +619,59 @@ func (s *Session) RunLoopRefine(ctx context.Context, userText string, lcfg LoopR
 			if hasCheck && checkRes != nil && checkRes.Passed {
 				verifyKind = "programmatic+review"
 			}
-			summary := review.Summary
-			if summary == "" {
-				if verifyKind == "review-only" {
-					summary = "审查通过（未运行程序化检查）"
-				} else {
-					summary = "审稿通过，无实质短板"
+			// P0-01 / P0-02：Judge 自报 PASS 必须通过统一验收闸门。
+			evSnap := s.Ledger().Snapshot()
+			gate := EvaluatePassGate(evSnap.Spec, review, evSnap, checkRes)
+			s.Ledger().ApplyAcceptanceEvaluation(gate.Statuses, gate.Evidence)
+			if gate.Verdict == "PASS" {
+				summary := review.Summary
+				if summary == "" {
+					if verifyKind == "review-only" {
+						summary = "审查通过（未运行程序化检查）"
+					} else {
+						summary = "审稿通过，无实质短板"
+					}
 				}
+				s.appendReviewRecord(LoopReviewRecord{
+					Round: round, CandidateVersion: curVer, Verdict: string(VerifyPass),
+					VerifyStatus: VerifyPass, Verified: true, Summary: summary, Issues: review.Issues,
+					Optional: review.Optional, Criteria: review.Criteria, VerifyKind: verifyKind,
+					CheckPassed: checkPassedPtr, CheckCodeVersion: checkVer,
+				})
+				s.emit(loopProgressEvent(s.turn, &LoopProgressInfo{
+					Phase: "pass", Round: round, MaxRounds: maxRounds,
+					Verdict: string(VerifyPass), Verified: true, Summary: summary,
+					Optional: review.Optional, VerifyKind: verifyKind,
+				}))
+				return finishBest("completed", VerifyPass, nil), refinedRounds
 			}
-			s.appendReviewRecord(LoopReviewRecord{
-				Round: round, CandidateVersion: curVer, Verdict: string(VerifyPass),
-				VerifyStatus: VerifyPass, Verified: true, Summary: summary,
-				Optional: review.Optional, Criteria: review.Criteria, VerifyKind: verifyKind,
-				CheckPassed: checkPassedPtr, CheckCodeVersion: checkVer,
-			})
-			s.emit(loopProgressEvent(s.turn, &LoopProgressInfo{
-				Phase: "pass", Round: round, MaxRounds: maxRounds,
-				Verdict: string(VerifyPass), Verified: true, Summary: summary,
-				Optional: review.Optional, VerifyKind: verifyKind,
-			}))
-			return finishBest("completed", VerifyPass, nil), refinedRounds
+			if gate.Verdict == "FAIL" {
+				issues := append([]string(nil), gate.Issues...)
+				issues = append(issues, review.Issues...)
+				review = LoopReview{
+					Verdict: "FAIL", Summary: firstNonEmptyText(gate.Summary, review.Summary),
+					Issues: issues, Optional: review.Optional, Criteria: review.Criteria, Parsed: true,
+				}
+				// 落入下方 REVISE/FAIL 的统一修复与停止逻辑。
+			} else {
+				vs := VerifyUnknown
+				verdict, phase := "UNKNOWN", "unknown"
+				if gate.Verdict == "BLOCKED" {
+					vs, verdict, phase = VerifyBlocked, "BLOCKED", "blocked"
+				}
+				s.appendReviewRecord(LoopReviewRecord{
+					Round: round, CandidateVersion: curVer, Verdict: verdict,
+					VerifyStatus: vs, Verified: false, Summary: gate.Summary, Issues: gate.Issues,
+					Optional: review.Optional, Criteria: review.Criteria, VerifyKind: verifyKind,
+					CheckPassed: checkPassedPtr, CheckCodeVersion: checkVer,
+				})
+				s.emit(loopProgressEvent(s.turn, &LoopProgressInfo{
+					Phase: phase, Round: round, MaxRounds: maxRounds,
+					Verdict: verdict, Verified: false, Summary: gate.Summary,
+					Issues: gate.Issues, Optional: review.Optional, VerifyKind: verifyKind,
+				}))
+				return finishBest("completed", vs, nil), refinedRounds
+			}
 		}
 		if review.Verdict == "UNKNOWN" {
 			summary := review.Summary

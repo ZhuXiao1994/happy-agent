@@ -413,7 +413,7 @@ func TestV114_StageD_BuildVsLoopEngineeringBenchmark(t *testing.T) {
 				m.JudgeInTok += 1200
 				m.JudgeOutTok += 110
 				m.JudgeCacheTok += 300
-				writeStageDSSEText(w, "<loop_review>\nverdict: PASS\nsummary: DeleteOrder 已满足存在性与权限校验，go test 全绿\ncriteria:\n- R1: PASS\n- C1: PASS\nissues:\noptional:\n- 可补充更详细的 doc 注释\n</loop_review>", 1200, 110, 300)
+				writeStageDSSEText(w, "<loop_review>\nverdict: PASS\nsummary: DeleteOrder 已满足存在性与权限校验，go test 全绿\ncriteria:\n- R1: PASS\n- C1: PASS\n- C2: PASS\nissues:\noptional:\n- 可补充更详细的 doc 注释\n</loop_review>", 1200, 110, 300)
 				return
 			}
 			m.MainCalls++

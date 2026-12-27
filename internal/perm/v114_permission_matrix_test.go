@@ -401,7 +401,12 @@ func TestV114_PermissionMatrix(t *testing.T) {
 				t.Fatalf("Global+Full 仍须硬拒绝危险命令 %q", cmd)
 			}
 		}
-		if err := fullGate.CheckWrite(ctx, "Write", `C:\Windows\System32\evil.txt`, "x"); err == nil {
+		// 平台自适配：真实系统保护目录断言不能删除，Linux 使用对应的系统保护路径。
+		protectedWrite := "/etc/happy-evil.txt"
+		if runtime.GOOS == "windows" {
+			protectedWrite = `C:\Windows\System32\evil.txt`
+		}
+		if err := fullGate.CheckWrite(ctx, "Write", protectedWrite, "x"); err == nil {
 			t.Fatalf("Global+Full 仍须硬拒绝系统保护目录写入")
 		}
 		if len(ap.reqs) != 0 {

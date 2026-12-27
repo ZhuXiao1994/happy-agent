@@ -27,13 +27,16 @@ const (
 
 // TaskSpec 保存原始任务目标、验收项与用户不可变约束（压缩时永不丢弃）。
 type TaskSpec struct {
-	OriginalPrompt  string           `json:"original_prompt"`
-	Objective       string           `json:"objective,omitempty"`
-	ContractVersion int              `json:"contract_version,omitempty"`
-	Acceptance      []string         `json:"acceptance,omitempty"`
-	AcceptanceItems []AcceptanceItem `json:"acceptance_items,omitempty"`
-	Constraints     []string         `json:"constraints,omitempty"`
-	Revisions       []GoalRevision   `json:"revisions,omitempty"`
+	OriginalPrompt  string `json:"original_prompt"`
+	Objective       string `json:"objective,omitempty"`
+	ContractVersion int    `json:"contract_version,omitempty"`
+	// EvidenceProtocol 是任务契约的证据协议版本：0 为旧协议（仅防矛盾校验），
+	// >= currentEvidenceProtocol 要求逐项验收覆盖与真实程序验证证据（v1.14.1）。
+	EvidenceProtocol int              `json:"evidence_protocol,omitempty"`
+	Acceptance       []string         `json:"acceptance,omitempty"`
+	AcceptanceItems  []AcceptanceItem `json:"acceptance_items,omitempty"`
+	Constraints      []string         `json:"constraints,omitempty"`
+	Revisions        []GoalRevision   `json:"revisions,omitempty"`
 }
 
 // FileEvidence 记录跨模块文件的读取/修改版本轨迹。
@@ -128,6 +131,7 @@ type EvidenceLedger struct {
 	workspaceRoot string
 	lastWS        WorkspaceSnapshot
 	hasWSBaseline bool
+	taskID        string // 当前绑定的任务 ID（不落盘，由检查点恢复时重新绑定）
 }
 
 // NewEvidenceLedger 创建空账本。
@@ -151,6 +155,7 @@ func (l *EvidenceLedger) Reset() {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.spec = TaskSpec{}
+	l.taskID = ""
 	l.files = map[string]*FileEvidence{}
 	l.fileOrder = nil
 	l.validations = nil
@@ -531,6 +536,9 @@ func (l *EvidenceLedger) SetTaskSpec(spec TaskSpec) {
 	if spec.ContractVersion > merged.ContractVersion {
 		merged.ContractVersion = spec.ContractVersion
 	}
+	if spec.EvidenceProtocol > merged.EvidenceProtocol {
+		merged.EvidenceProtocol = spec.EvidenceProtocol
+	}
 	for _, a := range spec.Acceptance {
 		merged.Acceptance = appendUniqueTrimmed(merged.Acceptance, a)
 	}
@@ -546,6 +554,56 @@ func (l *EvidenceLedger) SetTaskSpec(spec TaskSpec) {
 	l.spec = NormalizeTaskSpec(merged)
 	if l.spec.ContractVersion > 0 {
 		l.checkpoint.ContractVersion = l.spec.ContractVersion
+	}
+}
+
+// TaskID 返回账本当前绑定的任务 ID（用于区分同任务续跑与新的独立任务，P1-03）。
+func (l *EvidenceLedger) TaskID() string {
+	if l == nil {
+		return ""
+	}
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	return l.taskID
+}
+
+// bindTaskID 绑定账本归属任务。
+func (l *EvidenceLedger) bindTaskID(id string) {
+	if l == nil {
+		return
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.taskID = strings.TrimSpace(id)
+}
+
+// SetEvidenceProtocol 将任务证据协议升级到至少 v（只升不降，旧检查点保持旧协议）。
+func (l *EvidenceLedger) SetEvidenceProtocol(v int) {
+	if l == nil {
+		return
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if v > l.spec.EvidenceProtocol {
+		l.spec.EvidenceProtocol = v
+	}
+}
+
+// ApplyAcceptanceEvaluation 把统一验收闸门的逐项结果写回 AcceptanceItem 的显式字段。
+func (l *EvidenceLedger) ApplyAcceptanceEvaluation(statuses, evidence map[string]string) {
+	if l == nil {
+		return
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for i := range l.spec.AcceptanceItems {
+		id := strings.ToUpper(strings.TrimSpace(l.spec.AcceptanceItems[i].ID))
+		if st, ok := statuses[id]; ok && st != "" {
+			l.spec.AcceptanceItems[i].Status = st
+		}
+		if ref, ok := evidence[id]; ok && ref != "" {
+			l.spec.AcceptanceItems[i].EvidenceRef = clampInline(ref, 120)
+		}
 	}
 }
 
@@ -577,15 +635,17 @@ func (l *EvidenceLedger) CaptureUserPrompt(prompt string) {
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	// 只在首次锁定原始目标时抽取约束/验收线索；后续轮次由任务引擎注入的修复/修订提示
+	// 属于合成消息，绝不能把“新增必达验收项：”“不可变约束：”等提示词文本污染进任务契约（v1.14.1）。
 	if l.spec.OriginalPrompt == "" {
 		l.spec.OriginalPrompt = clampInline(p, 600)
-	}
-	acc, cons := extractSpecHints(p)
-	for _, a := range acc {
-		l.spec.Acceptance = appendUniqueTrimmed(l.spec.Acceptance, a)
-	}
-	for _, c := range cons {
-		l.spec.Constraints = appendUniqueTrimmed(l.spec.Constraints, c)
+		acc, cons := extractSpecHints(p)
+		for _, a := range acc {
+			l.spec.Acceptance = appendUniqueTrimmed(l.spec.Acceptance, a)
+		}
+		for _, c := range cons {
+			l.spec.Constraints = appendUniqueTrimmed(l.spec.Constraints, c)
+		}
 	}
 	if l.checkpoint.Phase == "init" {
 		l.checkpoint.Phase = "running"
@@ -875,13 +935,14 @@ func (l *EvidenceLedger) Snapshot() EvidenceSnapshot {
 	defer l.mu.RUnlock()
 	snap := EvidenceSnapshot{
 		Spec: TaskSpec{
-			OriginalPrompt:  l.spec.OriginalPrompt,
-			Objective:       l.spec.Objective,
-			ContractVersion: l.spec.ContractVersion,
-			Acceptance:      append([]string(nil), l.spec.Acceptance...),
-			AcceptanceItems: append([]AcceptanceItem(nil), l.spec.AcceptanceItems...),
-			Constraints:     append([]string(nil), l.spec.Constraints...),
-			Revisions:       append([]GoalRevision(nil), l.spec.Revisions...),
+			OriginalPrompt:   l.spec.OriginalPrompt,
+			Objective:        l.spec.Objective,
+			ContractVersion:  l.spec.ContractVersion,
+			EvidenceProtocol: l.spec.EvidenceProtocol,
+			Acceptance:       append([]string(nil), l.spec.Acceptance...),
+			AcceptanceItems:  append([]AcceptanceItem(nil), l.spec.AcceptanceItems...),
+			Constraints:      append([]string(nil), l.spec.Constraints...),
+			Revisions:        append([]GoalRevision(nil), l.spec.Revisions...),
 		},
 		Validations: append([]ValidationEvidence(nil), l.validations...),
 		Decisions:   append([]DecisionEvidence(nil), l.decisions...),

@@ -149,7 +149,7 @@ func TestV114_GoalRevisionInvalidatesOldPASSAndSurvivesCompaction(t *testing.T) 
 	// M10：恢复已完成检查点并追加新必达项与约束 -> 旧 PASS 与旧 check 缓存立即失效，重跑 v2
 	main2 := &recordingContractModel{name: "main", replies: []string{"v2 done with role filter"}}
 	judge2 := &recordingContractModel{name: "judge", replies: []string{
-		"<loop_review>\nverdict: PASS\nsummary: v2 verified\nissues:\n</loop_review>",
+		"<loop_review>\nverdict: PASS\nsummary: v2 verified\ncriteria:\n- R1: PASS\n- R2: PASS\n- C1: PASS\n- C2: PASS\nissues:\n</loop_review>",
 	}}
 	sess2 := NewSession(LoopConfig{Model: main2, JudgeModel: judge2, Tools: noopContractTools{}, WorkspaceRoot: ws})
 	res2, cp2, err := sess2.RunResumableTask(context.Background(), ResumableTaskConfig{
