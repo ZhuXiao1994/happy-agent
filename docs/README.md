@@ -119,6 +119,7 @@ docs/
 | [30-v1.14-mode-convergence-acceptance-report.md](acceptance/30-v1.14-mode-convergence-acceptance-report.md) | `v1.14` 三模式收敛、M01–M15 矩阵、Build vs Loop 基准与 OpenKodo 小样本（§4.1） |
 | [31-v1.14.1-evidence-gate-acceptance-report.md](acceptance/31-v1.14.1-evidence-gate-acceptance-report.md) | `v1.14.1` 统一 PassGate 与任务契约隔离验收 |
 | [32-v1.14.2-pass-gate-hardening-acceptance-report.md](acceptance/32-v1.14.2-pass-gate-hardening-acceptance-report.md) | `v1.14.2` PassGate 作用域/最新结果/约束覆盖/可信引用收口验收 |
+| [33-v1.14.4-release-acceptance-card.md](acceptance/33-v1.14.4-release-acceptance-card.md) | `v1.14.4`（`cc2e55f`）封板验收卡片：Windows 本机与 Linux 独立复验对照、已知缺口 |
 
 ---
 

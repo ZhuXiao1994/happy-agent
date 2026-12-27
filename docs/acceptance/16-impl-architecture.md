@@ -16,7 +16,7 @@
 | 包 | 职责 | 关键文件 |
 |---|---|---|
 | `attachments` | 外部文件上传解析与安全校验 | `attachments.go` |
-| `core` | 系统心脏：会话状态机、主循环、上下文压缩、事件/消息类型、证据账本、统一用量账本、正交模式 v2、任务契约与 PassGate、测试审计、检查点、subagent、goal、loop、cost、stall、redact | `loop.go`（`Session`/`LoopConfig`/`Run`，<500 行）、`session_stream.go`、`stop_reason.go`、`thinking.go`、`compact.go`、`evidence.go`、`workspace_version.go`、`usage_ledger.go`、`mode_v2.go`、`task_contract.go`、`pass_gate.go`、`review_audit.go`、`verifier.go`、`checkpoint.go`、`goal.go`、`loop_refine.go`、`subagent.go` |
+| `core` | 系统心脏：会话状态机、主循环、上下文压缩、事件/消息类型、证据账本、统一用量账本、正交模式 v2、任务契约与 PassGate、测试审计、检查点、subagent、goal、loop、cost、stall、redact | `loop.go`（`Session`/`LoopConfig`/`Run`，<500 行）、`session_stream.go`、`session_compact.go`、`stop_reason.go`、`thinking.go`、`compact.go`、`summary.go`、`evidence.go`、`workspace_version.go`、`usage_ledger.go`、`mode_v2.go`、`task_contract.go`、`pass_gate.go`、`review_audit.go`、`verifier.go`、`checkpoint.go`、`checkpoint_persist.go`、`goal.go`、`loop_refine.go`、`subagent.go` |
 | `homedir` | 用户数据根 `~/.happy` 解析 | `homedir.go` |
 | `llm` | Provider 抽象 + OpenAI 兼容实现 + 测试用 fake | `provider.go`（接口）、`adapter.go`、`openai/client.go`（手写 SSE）、`openai/models.go` |
 | `tools` | 6 个工具 + 输出截断 + 参数提示 + 密钥扫描 | `tool.go`（接口/Registry）、`read/glob/grep/edit/write/bash.go`、`truncate.go`、`adapter.go` |
@@ -194,11 +194,25 @@ type Session interface { Run(ctx, text) core.TurnResult; Mode() string; Boundary
 - **Web 宿主**（`--web`）：`http.Server`（每 SSE 连接独立协程写事件 + 20s 心跳）+ `startTurn` 单回合工作协程（`h.running` 互斥，同一时刻只跑一轮）+ `Approve` 阻塞等前端 `POST /api/approve` 通道。
 - **Ctrl+C**：`run()` 装 `signal.Notify`；`liveSession.CancelTurn()` 第一次取消当前 turn，第二次退进程（Web 模式走 `web.Shutdown()` 优雅收尾）。
 
-`-race` 全量通过（见 `15-acceptance.md §6.4`）。
+核心包 `-race` 实测记录见 [`15-acceptance.md`](15-acceptance.md) §6.4、[`30`](30-v1.14-mode-convergence-acceptance-report.md) §3 及 [`33`](33-v1.14.4-release-acceptance-card.md)。
 
 ---
 
-## 8. 想改某功能，去哪找
+## 8. 核心主题源码、测试与入口地图
+
+> 文件名与测试名均已对照 `v1.14.4` 源码及 `go test -list` 核对；改动前先跑对应核心测试定位回归。
+
+| 主题 | 关键源文件 | 核心测试（`go test -list` 实测名） | 实际入口 |
+|---|---|---|---|
+| **Loop / 任务契约 / PassGate / 证据** | `internal/core/{task_contract,checkpoint,checkpoint_persist,pass_gate,evidence,review_audit,loop_refine}.go`、`cmd/happy/task_runner.go` | `core`: `TestIndependentV114*`（含 `1141`/`1142`/`1143`）、`TestPassGate*`、`TestV114_StageC_*`、`TestV114_TaskContractDefaultR1AndEarlyPersistence`、`TestV114_GoalRevisionInvalidatesOldPASSAndSurvivesCompaction`；`cmd/happy`: `TestV1141_CLIMultiPackagePassGate`、`TestV114_StageD_BuildVsLoopEngineeringBenchmark` | CLI `--mode loop --check` / `--resume-task`；TUI `/mode loop` / `/resume-task`；Web `#mode-seg` / `#loop-menu` / `POST /api/checkpoint/resume` |
+| **模式与正交权限 / 路径守卫** | `internal/core/mode_v2.go`、`internal/perm/{pipeline,guard,command,readonly}.go`、`internal/policy/hook.go`、`cmd/happy/{main,live,subagent,web_providers,web_approval}.go` | `core`: `TestV114_CanonicalModeAndTransitions`、`TestV114_FullApprovalLevelAndTransitions`；`perm`: `TestV114_PermissionMatrix`、`TestPermissionMatrix`、`TestGateModeMatrix`、`TestPhase4_OrthogonalApprovalLevelOverride`、`TestR01_MustApproveNeverBypassedByAnyMode`、`TestBypass_*`、`TestS2_JunctionEscape`；`cmd/happy`: `TestV114_LiveSessionApprovalOrthogonality`、`TestV114_TUIPermAndModeAliases`、`TestV114_WebModeAndApprovalConvergence`、`TestV114_FullApprovalSurfaceAndClamp`、`TestV114_GrantedDirsVisibleInTUIAndWeb`、`TestV113A_RealPermPolicyToolsBashCheckChain` | CLI `--mode` / `--approval` / `--boundary` / `--plan`；TUI `/mode` / `/perm`；Web `#perm-menu` / `POST /api/approval` / `POST /api/boundary` |
+| **角色路由 / 预算账单 / 强杀恢复** | `cmd/happy/{roles,usage_store,task_runner}.go`、`internal/core/{usage_ledger,cost,checkpoint,checkpoint_persist}.go`、`internal/session/{store,trash}.go` | `core`: `TestReview1131CheckpointWriteFailurePreventsTool`、`TestReview1131RecoveredLedgerNewerThanCheckpoint`、`TestReview1131CheckSideEffectRepeatedAfterCancel`、`TestReviewFixtureGoalUsage`、`TestReviewFixtureSummaryUsage`；`cmd/happy`: `TestV1131_RealProcessKillAndResumeSafety`、`TestV1131_ThreeSurfaceDriftPermissionAndCrossSessionIsolation`、`TestV1132_BillingReconcileAndCheckRetryCLI`、`TestIndependentV1132StrictPartialReceiptsCLI`、`TestV113C_UsageLifecycleClearRestartSwitchAndTrashSidecars`、`TestV113D_I01_ResumableCheckpointWebTUIAndSafetyGuards`、`TestV113E_E6_FourStageInterruptAndRealEntrypointResume`、`TestV113E_E7_MultiRoleCostControlAndUnknownUsage`、`TestV114_ResolveResumePermission`、`TestV114_ResumeRespectsPersistentConfigClamping` | 配置 `[roles.*]` / `[limits]`；CLI `--resume-task`（`--allow-drift` / `--force-resume` / `--confirm-check-retry` / `--confirm-budget`）；TUI `/resume-task`；Web `GET /api/roles` / `GET /api/usage` / `GET /api/checkpoint` / `POST /api/checkpoint/resume` |
+| **上下文压缩与证据保留** | `internal/core/{compact,session_compact,summary,evidence,workspace_version}.go`、`cmd/happy/evidence_store.go` | `core`: `TestCompactKeepsValidSequence`、`TestReviewFixtureSummaryUsage`、`TestV114_GoalRevisionInvalidatesOldPASSAndSurvivesCompaction`；`cmd/happy`: `TestV113D_I02_EvidenceRestoreIsolationDriftAndCorruption`、`TestV113E_E2_ContextCompactionPreservesConstraints` | 主循环 `NeedsCompact` 自动触发；TUI `/compact`；Web `POST /api/compact` |
+| **三端渲染与 Web / TUI 入口** | `internal/tui/{repl,screen,cmdcomplete,approver,statusbar}.go`、`cmd/happy/{main,web_host,web_sse,web_providers,web_rounds,web_projects,web_approval}.go`、`cmd/happy/webui/` | `cmd/happy`: `TestWebEventFromCoreCoversAll12Kinds`、`TestV113A_WebAndTUIAndCLIStopReasonConsistency`、`TestV114_InspectEnvWriteStatusAndWebState`、`TestV114_ContractPassthroughAndWebRevision` | 单次 `renderEvent`；TUI `repl.EventSink()`；Web `webEventFromCore`（SSE `GET /api/events`） |
+
+---
+
+## 9. 想改某功能，去哪找
 
 | 想改什么 | 去这里 |
 |---|---|

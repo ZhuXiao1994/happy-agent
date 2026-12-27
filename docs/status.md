@@ -3,7 +3,7 @@
 > 本文件是项目当前版本、冻结规则与已知限制的**唯一权威入口**；其他文档不再各自维护版本号或“全部通过”声明。历史设计、验收记录和开发讨论不代表当前计划。
 >
 > - **当前基准版本**：`v1.14.4`（commit `cc2e55f05cae689ac67a3fa8f6615ed774c4cd79` / `cc2e55f`，2026-12-27）
-> - **近期验收证据**：[`30` (`v1.14`)](acceptance/30-v1.14-mode-convergence-acceptance-report.md) · [`31` (`v1.14.1`)](acceptance/31-v1.14.1-evidence-gate-acceptance-report.md) · [`32` (`v1.14.2`)](acceptance/32-v1.14.2-pass-gate-hardening-acceptance-report.md)（`v1.14.3` 提交 `31e0475`、`v1.14.4` 提交 `cc2e55f`）
+> - **封板验收卡片与近期证据**：[`33` (`v1.14.4` 封板卡片)](acceptance/33-v1.14.4-release-acceptance-card.md) · [`30` (`v1.14`)](acceptance/30-v1.14-mode-convergence-acceptance-report.md) · [`31` (`v1.14.1`)](acceptance/31-v1.14.1-evidence-gate-acceptance-report.md) · [`32` (`v1.14.2`)](acceptance/32-v1.14.2-pass-gate-hardening-acceptance-report.md)
 
 ## 当前阶段
 
@@ -19,13 +19,16 @@
 - 每次只修一个阻塞问题，并运行完整测试
 - 不因为模拟基准题已经通过就继续扩充功能
 
-## 记录重点
+## 真实使用记录表
 
-每次真实任务记录以下信息：
+优先在日常真实任务中手工累积 **5–10 条**记录（不新增统计程序，不自行触发未授权付费模型调用）；真实费用未配置单价或无账单时直接写`未知`。
 
-| 日期 | 任务 | 使用的 agent | 结果 | 切换原因 | 备注 |
-|---|---|---|---|---|---|
-|  |  |  |  |  |  |
+> **已有小样本参考**：[`30` §4.1](acceptance/30-v1.14-mode-convergence-acceptance-report.md#41-真实低成本模型小样本实测用户授权) 记录了 2026-12-26 一组用户授权的真实 OpenKodo 小样本（3 个临时 Go 任务，用于验证 Build vs Loop 架构行为），**仅作单次观测参考，不可当作成功率或成本统计**。
+
+| 日期 | 项目 / 任务类型 | 模式 | 主 / Judge 模型 | 耗时 | 输入 / 输出 token | 真实费用 | 验证命令 / 结果 | 人工接管 / 切换原因 |
+|---|---|---|---|---|---|---|---|---|
+| 2026-12-26 | `orderapp` 临时 Go 工程 · 简单修复与跨模块 `DeleteOrder`（小样本，见 [`30` §4.1](acceptance/30-v1.14-mode-convergence-acceptance-report.md#41-真实低成本模型小样本实测用户授权)） | `build` / `loop` | `openkodo / deepseek-v4.1-flash-1214`（同模型） | `25.1s–31.4s`（build） / `104.1s`（loop） | build `13.6k–17.9k` / `623–1088`；loop `41.5k` / `2686` | 未知（`cost_known=false`） | `go test` 全绿；loop `PASS`（`programmatic+review`） | 无（受限目录初启改用 `.gotmp/`） |
+|  |  |  |  |  |  |  |  |  |
 
 切换原因使用固定分类：`模型效果`、`扩展缺失`、`交互体验`、`稳定性`、`权限摩擦`、`习惯`。
 
@@ -50,5 +53,5 @@
 - `docs/status.md`：唯一当前状态、版本基准与冻结规则
 - `docs/design/24-modes-reference.md`：三模式、正交权限与 PassGate 唯一权威参考
 - `docs/acceptance/16-impl-architecture.md`：代码实现结构、入口与修改定位
-- `docs/acceptance/15,17,26–32`：历史验收报告与性能基线
+- `docs/acceptance/15,17,26–33`：历史验收报告、性能基线与 `v1.14.4` 封板验收卡片
 - `PROGRESS.md`、`docs/TODO-NEW.md`、`docs/design/01,10,14,21,23,25`：历史记录与决策溯源（不进 AI 默认上下文）
