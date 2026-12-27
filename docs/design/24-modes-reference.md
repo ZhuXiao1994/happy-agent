@@ -16,7 +16,7 @@
 |---|---|---|---|---|---|
 | **`plan`** | 只读规划与调研，先出方案不动盘 | 只读过滤：`Read`/`Glob`/`Grep` + 只读 `Bash`（隐藏 `Write`/`Edit` 等） | 无（单次 `Session.Run`） | 强制 **`ReadOnly`**（覆盖已保存 `Auto`/`Global`，写操作与非只读命令硬拒且 0 弹窗） | 自然完成或通用终止条件 |
 | **`build`** | 日常开发执行（学习、修复、CRUD），最快直通交付 | 全部工具 | **无**（单次 `Session.Run`，**0 次额外 Goal/Judge 调用**） | 使用当前保存的 `Ask`/`Auto` 与 `Workspace`/`Global` | 自然完成（`VerifyNone`，不冒充 Loop PASS） |
-| **`loop`** | 生产交付级验证与迭代（Goal 契约 + Check + Judge） | 主会话全部工具；Judge 仅暴露受限只读工具（`Read`/`Glob`/`Grep`） | `RunResumableTask`：固定 `TaskSpec`（默认 `R1` + 约束）→ 主执行 → 可选 `--check` →（Check PASS 才调）独立 Judge → 定向修复 | 使用当前保存的 `Ask`/`Auto` 与 `Workspace`/`Global` | 显式四态 `PASS / FAIL / UNKNOWN / BLOCKED`，与 `StopReason` 分离；默认 **5 轮**（上限 **20 轮**），停滞自动收敛 |
+| **`loop`** | 生产交付级验证与迭代（Goal 契约 + Check + Judge） | 主会话全部工具；Judge 仅暴露受限只读工具（`Read`/`Glob`/`Grep`） | `RunResumableTask`：固定 `TaskSpec`（默认 `R1` + 约束）→ 主执行 → 可选 `--check` →（Check PASS 才调）独立 Judge → 定向修复 | 会话内切换保留当前 `Ask`/`Auto` 与边界；未显式指定审批直接启动 `--mode loop` 仍兼容默认 `Auto` | 显式四态 `PASS / FAIL / UNKNOWN / BLOCKED`，与 `StopReason` 分离（CLI 退出码 `0` 不代表 `PASS`，需看验证状态）；默认 **5 轮**（上限 **20 轮**），停滞自动收敛 |
 
 ### 旧模式与命令兼容映射（`internal/core/mode_v2.go`）
 
@@ -46,7 +46,7 @@
 
 - **「本目录允许」（`ChoiceAlwaysDir`）硬化**：通过 `g.resolve` 解析相对路径、符号链接与 Windows Junction，拒绝工作区外与系统保护目录，去重且**绝不豁免外部写、敏感命令、硬禁止与 Bash**。当前已授权目录通过 TUI `/perm` 与 Web `/api/state`（`grantedDirs`）可见。
 - **单次非交互 CLI 安全红线**：`happy --mode build --approval ask "prompt"` 等单次非交互调用强制默认拒绝工作区写操作，绝不从管道 stdin 静默放行。
-- **`Full`（完全自动）的边界声明**：`Full` 是会话级显式授权，开启后会**绕过 `Auto` 原本必须人工审批的高风险操作**（`Global` 越界写、不可逆/敏感/副作用不确定命令、`EnvVarPaths`、MCP 外部工具）；硬禁止命令、系统保护目录、`Workspace` 越界写与 `Plan` 只读锁仍严格拒绝。不要把 `Full` 当作学习或生产默认档位；工具级 `Guard` 不是 OS 沙箱，不等价于操作系统隔离（显式 `Full` 授权也不能被混同为现有 `Ask`/`Auto` 约束）。
+- **`Full`（完全自动）的边界声明**：`Full` 开启后会**绕过 `Auto` 原本必须人工审批的高风险操作**（`Global` 越界写、不可逆/敏感/副作用不确定命令、`EnvVarPaths`、MCP 外部工具）；硬禁止命令、系统保护目录、`Workspace` 越界写与 `Plan` 只读锁仍严格拒绝。TUI `/perm full` 与 Web 菜单切换不写入配置文件，但手工写入配置 / `HAPPY_APPROVAL=full` 或恢复未显式收紧的原 `Full` 检查点时仍会继续生效（恢复降权需显式传 `--approval ask` 或 `auto`）。不要把 `Full` 当作学习或生产默认档位；工具级 `Guard` 不是 OS 沙箱，不等价于操作系统隔离（显式 `Full` 授权也不能被混同为现有 `Ask`/`Auto` 约束）。
 
 ---
 
