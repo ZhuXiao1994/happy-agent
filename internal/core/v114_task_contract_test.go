@@ -49,7 +49,7 @@ func TestV114_TaskContractDefaultR1AndEarlyPersistence(t *testing.T) {
 
 	mainM := &recordingContractModel{name: "main", replies: []string{"implemented crud"}}
 	judgeM := &recordingContractModel{name: "judge", replies: []string{
-		"<loop_review>\nverdict: PASS\nsummary: ok\nissues:\n</loop_review>",
+		"<loop_review>\nverdict: PASS\nsummary: ok\ncriteria:\n- R1: PASS\n- C1: PASS\n- C2: PASS\nissues:\n</loop_review>",
 	}}
 	sess := NewSession(LoopConfig{
 		Model:         mainM,
@@ -120,7 +120,7 @@ func TestV114_GoalRevisionInvalidatesOldPASSAndSurvivesCompaction(t *testing.T) 
 	// 第一轮：v1 契约通过 check+judge -> PASS (VerifiedContractVersion=1)
 	main1 := &recordingContractModel{name: "main", replies: []string{"v1 done"}}
 	judge1 := &recordingContractModel{name: "judge", replies: []string{
-		"<loop_review>\nverdict: PASS\nsummary: v1 verified\nissues:\n</loop_review>",
+		"<loop_review>\nverdict: PASS\nsummary: v1 verified\ncriteria:\n- R1: PASS\n- C1: PASS\nissues:\n</loop_review>",
 	}}
 	checkCalls := 0
 	runner := func(_ context.Context, spec CheckSpec) CheckResult {

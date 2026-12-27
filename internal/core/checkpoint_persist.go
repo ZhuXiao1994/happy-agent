@@ -61,6 +61,8 @@ type PassedCheckRecord struct {
 	ID                   string           `json:"id,omitempty"`
 	Round                int              `json:"round"`
 	Command              string           `json:"command"`
+	CWD                  string           `json:"cwd,omitempty"`
+	LogRef               string           `json:"log_ref,omitempty"`
 	CodeVersion          string           `json:"code_version,omitempty"`
 	ContractVersion      int              `json:"contract_version,omitempty"`
 	WorkspaceFingerprint string           `json:"workspace_fingerprint,omitempty"`

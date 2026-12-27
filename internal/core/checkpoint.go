@@ -576,6 +576,8 @@ func (s *Session) RunResumableTask(ctx context.Context, cfg ResumableTaskConfig)
 					ID:                   cp.InFlightCheck.ID,
 					Round:                round,
 					Command:              spec.Command,
+					CWD:                  cr.CWD,
+					LogRef:               cr.LogRef,
 					CodeVersion:          cr.CodeVersion,
 					ContractVersion:      cp.ContractVersion,
 					WorkspaceFingerprint: cr.WorkspaceFingerprint,
@@ -823,6 +825,8 @@ func (s *Session) RunResumableTask(ctx context.Context, cfg ResumableTaskConfig)
 			if canReusePassed {
 				cr = CheckResult{
 					Command:              cp.LastPassedCheck.Command,
+					CWD:                  cp.LastPassedCheck.CWD,
+					LogRef:               cp.LastPassedCheck.LogRef,
 					Passed:               true,
 					Executed:             true,
 					Status:               CheckPassed,

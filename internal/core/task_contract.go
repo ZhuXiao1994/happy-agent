@@ -9,15 +9,28 @@ import (
 	"time"
 )
 
+// VerificationRequirement 描述一条验收项的结构化程序化验证要求。
+type VerificationRequirement struct {
+	RawText       string   `json:"raw_text"`
+	Command       string   `json:"command,omitempty"`
+	CommandFamily string   `json:"command_family,omitempty"`
+	Root          string   `json:"root,omitempty"`
+	Scope         []string `json:"scope,omitempty"`
+	ExactCommand  bool     `json:"exact_command,omitempty"`
+	RequireExit0  bool     `json:"require_exit0,omitempty"`
+	RequireLogRef bool     `json:"require_log_ref,omitempty"`
+}
+
 // AcceptanceItem 描述单条必达验收项及其稳定 ID 与证据引用。
 type AcceptanceItem struct {
 	ID       string `json:"id"`
 	Text     string `json:"text"`
 	Required bool   `json:"required"`
 	// Verification 显式区分验证类型："programmatic"（必须真实运行测试/构建/检查）| "review"（人工/文档审查）。
-	Verification string `json:"verification,omitempty"`
-	Status       string `json:"status,omitempty"`       // "" | "met" | "unmet" | "unknown" | "blocked"
-	EvidenceRef  string `json:"evidence_ref,omitempty"` // log_ref / diff_ref / review ref
+	Verification string                   `json:"verification,omitempty"`
+	Requirement  *VerificationRequirement `json:"requirement,omitempty"`
+	Status       string                   `json:"status,omitempty"`       // "" | "met" | "unmet" | "unknown" | "blocked"
+	EvidenceRef  string                   `json:"evidence_ref,omitempty"` // log_ref / diff_ref / review ref
 }
 
 // GoalRevision 记录一次来自用户的显式目标修订，用于版本化追踪并使旧 PASS 失效。
@@ -79,6 +92,9 @@ func NormalizeTaskSpec(spec TaskSpec) TaskSpec {
 		if strings.TrimSpace(it.Verification) == "" {
 			it.Verification = classifyAcceptanceVerification(txt)
 		}
+		if it.Verification == AcceptanceVerifyProgrammatic && it.Requirement == nil {
+			it.Requirement = parseVerificationRequirement(txt)
+		}
 		existingByText[txt] = it
 		if !seen[txt] {
 			seen[txt] = true
@@ -88,11 +104,17 @@ func NormalizeTaskSpec(spec TaskSpec) TaskSpec {
 
 	// 确保 Objective 默认作为 R1 存在（若尚未收录任何条目）
 	if spec.Objective != "" && !seen[spec.Objective] {
+		verif := classifyAcceptanceVerification(spec.Objective)
+		var req *VerificationRequirement
+		if verif == AcceptanceVerifyProgrammatic {
+			req = parseVerificationRequirement(spec.Objective)
+		}
 		r1 := AcceptanceItem{
 			ID:           fmt.Sprintf("R%d", nextIdx),
 			Text:         spec.Objective,
 			Required:     true,
-			Verification: classifyAcceptanceVerification(spec.Objective),
+			Verification: verif,
+			Requirement:  req,
 		}
 		if len(items) == 0 {
 			r1.ID = "R1"
@@ -119,11 +141,17 @@ func NormalizeTaskSpec(spec TaskSpec) TaskSpec {
 			continue
 		}
 		seen[txt] = true
+		verif := classifyAcceptanceVerification(txt)
+		var req *VerificationRequirement
+		if verif == AcceptanceVerifyProgrammatic {
+			req = parseVerificationRequirement(txt)
+		}
 		items = append(items, AcceptanceItem{
 			ID:           fmt.Sprintf("R%d", nextIdx),
 			Text:         txt,
 			Required:     true,
-			Verification: classifyAcceptanceVerification(txt),
+			Verification: verif,
+			Requirement:  req,
 		})
 		nextIdx++
 	}
@@ -186,11 +214,17 @@ func ApplyGoalRevision(spec TaskSpec, reason, amendObjective string, addAcceptan
 
 	var recAddedAcc []string
 	if amendObjective != "" && !hasAcc(amendObjective) {
+		verif := classifyAcceptanceVerification(amendObjective)
+		var req *VerificationRequirement
+		if verif == AcceptanceVerifyProgrammatic {
+			req = parseVerificationRequirement(amendObjective)
+		}
 		spec.AcceptanceItems = append(spec.AcceptanceItems, AcceptanceItem{
 			ID:           fmt.Sprintf("R%d", nextIdx),
 			Text:         amendObjective,
 			Required:     true,
-			Verification: classifyAcceptanceVerification(amendObjective),
+			Verification: verif,
+			Requirement:  req,
 		})
 		spec.Acceptance = append(spec.Acceptance, amendObjective)
 		nextIdx++
@@ -199,11 +233,17 @@ func ApplyGoalRevision(spec TaskSpec, reason, amendObjective string, addAcceptan
 		if hasAcc(a) {
 			continue
 		}
+		verif := classifyAcceptanceVerification(a)
+		var req *VerificationRequirement
+		if verif == AcceptanceVerifyProgrammatic {
+			req = parseVerificationRequirement(a)
+		}
 		spec.AcceptanceItems = append(spec.AcceptanceItems, AcceptanceItem{
 			ID:           fmt.Sprintf("R%d", nextIdx),
 			Text:         a,
 			Required:     true,
-			Verification: classifyAcceptanceVerification(a),
+			Verification: verif,
+			Requirement:  req,
 		})
 		spec.Acceptance = append(spec.Acceptance, a)
 		recAddedAcc = append(recAddedAcc, a)

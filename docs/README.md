@@ -79,6 +79,7 @@ docs/
 | [29-v1.13.2-fault-boundary-acceptance-report.md](acceptance/29-v1.13.2-fault-boundary-acceptance-report.md) | **v1.13.2 最后的故障边界收口验收报告**：3 独立反例红→绿、pre-tool fail-closed 保旧、账单与检查点精确对账、check 重试策略契约、`-race` 与 9/9 门禁 |
 | [30-v1.14-mode-convergence-acceptance-report.md](acceptance/30-v1.14-mode-convergence-acceptance-report.md) | **v1.14 Mode 收敛与生产交付契约验收报告**：A1–D 提交、M01–M15 验收矩阵、Build vs Loop 模拟基准对照与未验证项 |
 | [31-v1.14.1-evidence-gate-acceptance-report.md](acceptance/31-v1.14.1-evidence-gate-acceptance-report.md) | **v1.14.1 验收判定可信性收口报告**：P0-01/P0-02/P1-03 修复、统一验收闸门、任务契约隔离、权限 fixture 与 gate 退出码门禁 |
+| [32-v1.14.2-pass-gate-hardening-acceptance-report.md](acceptance/32-v1.14.2-pass-gate-hardening-acceptance-report.md) | **v1.14.2 PassGate 收口验收报告**：P0-01 作用域/目录/shell 链校验、P0-02 最新匹配结果优先、P1-03 约束覆盖、P1-04 可信引用分离与 CLI 多包测试 |
 | [compaction-vs-dsh.md](acceptance/compaction-vs-dsh.md) | 上下文压缩实现与 DSH 的对比记录 |
 ## 技术栈一览
 

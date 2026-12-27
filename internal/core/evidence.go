@@ -92,6 +92,7 @@ type TaskCheckpoint struct {
 	Phase                string  `json:"phase"`
 	CandidateVersion     string  `json:"candidate_version"`
 	ContractVersion      int     `json:"contract_version,omitempty"`
+	WorkspaceRoot        string  `json:"workspace_root,omitempty"`
 	WorkspaceFingerprint string  `json:"workspace_fingerprint,omitempty"`
 	WorkspaceUnknown     bool    `json:"workspace_unknown,omitempty"`
 	WorkspaceUnknownWhy  string  `json:"workspace_unknown_why,omitempty"`
@@ -188,6 +189,7 @@ func (l *EvidenceLedger) BindWorkspace(root string) {
 
 func (l *EvidenceLedger) bindWorkspaceLocked(root string) {
 	l.workspaceRoot = strings.TrimSpace(root)
+	l.checkpoint.WorkspaceRoot = l.workspaceRoot
 	snap := SnapshotWorkspace(l.workspaceRoot)
 	if snap.Unknown {
 		l.hasWSBaseline = false
@@ -240,6 +242,7 @@ func (l *EvidenceLedger) SyncRestoredWorkspace(root string) (drifted bool, unkno
 	savedFP := l.checkpoint.WorkspaceFingerprint
 	savedUnknown := l.checkpoint.WorkspaceUnknown
 	l.workspaceRoot = strings.TrimSpace(root)
+	l.checkpoint.WorkspaceRoot = l.workspaceRoot
 
 	cur := SnapshotWorkspace(l.workspaceRoot)
 	if cur.Unknown {
@@ -598,11 +601,14 @@ func (l *EvidenceLedger) ApplyAcceptanceEvaluation(statuses, evidence map[string
 	defer l.mu.Unlock()
 	for i := range l.spec.AcceptanceItems {
 		id := strings.ToUpper(strings.TrimSpace(l.spec.AcceptanceItems[i].ID))
-		if st, ok := statuses[id]; ok && st != "" {
+		st, hasStatus := statuses[id]
+		if hasStatus && st != "" {
 			l.spec.AcceptanceItems[i].Status = st
 		}
 		if ref, ok := evidence[id]; ok && ref != "" {
 			l.spec.AcceptanceItems[i].EvidenceRef = clampInline(ref, 120)
+		} else if hasStatus && st != "met" {
+			l.spec.AcceptanceItems[i].EvidenceRef = ""
 		}
 	}
 }

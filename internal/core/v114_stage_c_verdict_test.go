@@ -141,7 +141,7 @@ func TestV114_StageC_M06_CheckFailSkipsJudgeThenPassTriggersJudge(t *testing.T) 
 			if len(req.Messages) > 0 {
 				judgeSawCheckCtx = req.Messages[0].Text
 			}
-			return ModelDelta{Text: "<loop_review>\nverdict: PASS\nsummary: verified\ncriteria:\n- R1: PASS [log:log-2]\nissues:\n</loop_review>"}
+			return ModelDelta{Text: "<loop_review>\nverdict: PASS\nsummary: verified\ncriteria:\n- R1: PASS [log:log-002]\nissues:\n</loop_review>"}
 		},
 	}
 	checkCalls := 0

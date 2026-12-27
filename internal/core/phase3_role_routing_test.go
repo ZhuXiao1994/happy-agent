@@ -160,7 +160,7 @@ func TestPhase3_CompareSingleVsRoleRoutedTaskCostAndVerification(t *testing.T) {
 			provider: prov, model: model,
 			handler: func(call int, req ModelRequest) []ModelDelta {
 				return []ModelDelta{
-					{Text: "<loop_review>\nverdict: PASS\nsummary: 改动与测试证据完整\n</loop_review>"},
+					{Text: "<loop_review>\nverdict: PASS\nsummary: 改动与测试证据完整\ncriteria:\n- R1: PASS\n</loop_review>"},
 					{HasUsage: true, UsageIn: 2000, UsageOut: 150},
 					{Stop: "stop"},
 				}

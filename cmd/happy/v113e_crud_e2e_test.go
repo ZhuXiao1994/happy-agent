@@ -999,7 +999,7 @@ func TestV113E_E5_CheckFailThenRepairMatchesFinalVersion(t *testing.T) {
 		},
 		"strong-judge": func(call int, req v113eSSERequest) v113eMockReply {
 			return v113eMockReply{
-				Text:    "<loop_review>\nverdict: PASS\nsummary: 修复后真实 go test 全绿\n</loop_review>",
+				Text:    "<loop_review>\nverdict: PASS\nsummary: 修复后真实 go test 全绿\ncriteria:\n- R1: PASS\n</loop_review>",
 				UsageIn: 300, UsageOut: 30,
 			}
 		},

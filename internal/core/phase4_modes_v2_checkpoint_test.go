@@ -320,7 +320,7 @@ func TestPhase4_InterruptAndResumeAcrossFourStages(t *testing.T) {
 		provider: "judge", model: "judge-pro",
 		handler: func(call int, req ModelRequest) []ModelDelta {
 			return []ModelDelta{
-				{Text: "<loop_review>\nverdict: PASS\nsummary: 恢复后验证通过\n</loop_review>"},
+				{Text: "<loop_review>\nverdict: PASS\nsummary: 恢复后验证通过\ncriteria:\n- R1: PASS\n</loop_review>"},
 				{HasUsage: true, UsageIn: 1000, UsageOut: 200},
 				{Stop: "stop"},
 			}

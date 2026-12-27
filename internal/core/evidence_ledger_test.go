@@ -216,7 +216,7 @@ func TestPhase2_R06_LoopCriticGetsVersionedDiffAndValidationEvidence(t *testing.
 		// 第 1 轮打磨输出定稿
 		{text: "已完成 safeAdd（含 int64 溢出保护）并通过测试。", inTok: 50, outTok: 25},
 		// 第 2 轮 Critic：通过
-		{text: "<loop_review>\nverdict: PASS\nsummary: 改动与测试证据完整\n</loop_review>", inTok: 30, outTok: 15},
+		{text: "<loop_review>\nverdict: PASS\nsummary: 改动与测试证据完整\ncriteria:\n- R1: PASS\n- C1: PASS\n</loop_review>", inTok: 30, outTok: 15},
 	}}
 
 	tools := noopTools{
